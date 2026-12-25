@@ -124,6 +124,7 @@ CREATE TABLE projection_applied_events (
       'community_delisted',
       'community_relisted',
       'community_config_updated',
+      'origin_configured',
       'proof_invalidated',
       'proof_verifier_rotated',
       'proof_revoked',
@@ -179,6 +180,16 @@ CREATE INDEX adverse_holds_active
   ON adverse_holds (deployment_id, scope_kind, community_id, target_id)
   WHERE cleared_at IS NULL;
 
+CREATE TABLE proof_authority_baselines (
+  deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+  proof_type TEXT NOT NULL CHECK (proof_type IN ('web2', 'hns')),
+  verifier TEXT NOT NULL,
+  generation NUMERIC(20,0) NOT NULL CHECK (generation >= 1),
+  invalidated_at BIGINT NOT NULL,
+  block_number NUMERIC(20,0) NOT NULL,
+  PRIMARY KEY (deployment_id, proof_type)
+);
+
 CREATE TABLE proof_authorities (
   deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
   proof_type TEXT NOT NULL CHECK (proof_type IN ('web2', 'hns')),
@@ -233,6 +244,8 @@ CREATE TABLE config_revisions (
   controller TEXT NOT NULL,
   origin_url TEXT,
   origin_sha256 TEXT,
+  origin_revision NUMERIC(20,0) NOT NULL DEFAULT 0,
+  controller_revision NUMERIC(20,0) NOT NULL DEFAULT 0,
   manifest_uri TEXT NOT NULL,
   manifest_sha256 TEXT NOT NULL,
   raw_manifest_bytes BYTEA,
@@ -249,7 +262,7 @@ CREATE TABLE publisher_revocations (
   publisher TEXT NOT NULL,
   from_block NUMERIC(20,0) NOT NULL,
   authorized_config_rev NUMERIC(20,0) NOT NULL,
-  PRIMARY KEY (deployment_id, community_id, posts_address, publisher, from_block),
+  PRIMARY KEY (deployment_id, community_id, posts_address, publisher, from_block, authorized_config_rev),
   FOREIGN KEY (deployment_id, community_id, authorized_config_rev)
     REFERENCES config_revisions(deployment_id, community_id, config_revision)
 );
