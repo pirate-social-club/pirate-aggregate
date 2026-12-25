@@ -4682,14 +4682,73 @@ async function inspectCanonicalScanRangesInTx(
 }
 
 /**
+ * Single set-based SQL check verifying one contiguous, parent-linked canonical block_headers
+ * chain across [startBlock, endBlock], optionally anchored to exact start and end hashes.
+ */
+async function verifyCanonicalHeaderChainInTx(
+  client: PgClient,
+  deploymentId: string,
+  startBlock: bigint,
+  startExpectedHash: string | null,
+  endBlock: bigint,
+  endExpectedHash: string | null,
+): Promise<boolean> {
+  if (endBlock < startBlock) return false;
+  const expectedCount = endBlock - startBlock + 1n;
+  const res = await client.query<{
+    row_count: string;
+    min_block: string | null;
+    max_block: string | null;
+    first_hash: string | null;
+    last_hash: string | null;
+    broken_links: string;
+  }>(
+    `WITH ordered AS (
+       SELECT
+         bh.block_number,
+         bh.block_hash,
+         bh.parent_hash,
+         LAG(bh.block_number) OVER (ORDER BY bh.block_number ASC) AS prev_number,
+         LAG(bh.block_hash) OVER (ORDER BY bh.block_number ASC) AS prev_hash
+       FROM block_headers bh
+       WHERE bh.deployment_id = $1
+         AND bh.canonical = TRUE
+         AND bh.block_number >= $2::numeric
+         AND bh.block_number <= $3::numeric
+     )
+     SELECT
+       COUNT(*)::text AS row_count,
+       MIN(block_number)::text AS min_block,
+       MAX(block_number)::text AS max_block,
+       (SELECT block_hash FROM ordered ORDER BY block_number ASC LIMIT 1) AS first_hash,
+       (SELECT block_hash FROM ordered ORDER BY block_number DESC LIMIT 1) AS last_hash,
+       COUNT(*) FILTER (
+         WHERE prev_number IS NOT NULL
+           AND (block_number <> prev_number + 1 OR parent_hash <> prev_hash)
+       )::text AS broken_links
+     FROM ordered`,
+    [deploymentId, startBlock.toString(), endBlock.toString()],
+  );
+  const row = res.rows[0]!;
+  if (BigInt(row.row_count) !== expectedCount) return false;
+  if (row.min_block !== startBlock.toString() || row.max_block !== endBlock.toString()) return false;
+  if (BigInt(row.broken_links) !== 0n) return false;
+  if (startExpectedHash !== null && row.first_hash !== startExpectedHash) return false;
+  if (endExpectedHash !== null && row.last_hash !== endExpectedHash) return false;
+  return true;
+}
+
+/**
  * Atomically reduces and publishes a new safe reconciled/served block (deriving its
  * timestamp from canonical block_headers), checking expectedReconciliationVersion,
  * validating every persisted database anchor (served, reconciled, scanned) BEFORE
- * comparing candidate heights/hashes, requiring contiguous canonical block_headers
- * (from admittedStart on initial publication or served_block on advance) and contiguous
- * boundary-verified scan_ranges for each contract, recording any proven coverage-break
- * freeze under the already-held deployments FOR UPDATE lock, verifying complete Directory
- * configuration reduction independently of the callback, and resolving each named hold.
+ * comparing candidate heights/hashes, proving one contiguous parent-linked canonical
+ * block_headers chain all the way through scanned_block_hash (including initial
+ * publication and same-height retries) plus contiguous boundary- and log-count-verified
+ * scan_ranges for each started contract through scanned_block, recording any proven
+ * coverage-break freeze under the already-held deployments FOR UPDATE lock, keeping
+ * reduction limited to safeBlockNumber while verifying complete Directory configuration
+ * reduction independently of the callback, and resolving each named hold.
  */
 export async function publishSafeStateAndResolveHolds(
   pool: PgPool,
@@ -4847,9 +4906,45 @@ export async function publishSafeStateAndResolveHolds(
         );
       }
 
-      // 3. Verify canonical header at safeBlockNumber: a missing canonical header at <= scanned_block
-      //    is a proven database coverage break (freeze under lock), whereas a stale caller hash
-      //    against an intact canonical header remains a normal rejection without freezing.
+      // 3. Verify one contiguous parent-linked canonical block_headers chain all the way through
+      //    the persisted scanned_block_hash BEFORE comparing the candidate safeBlockHash or running
+      //    any reducer callback:
+      //    - When served_block is set: verify [served_block, scanned_block] from served_block_hash
+      //      to scanned_block_hash (covers both advancing publication and same-height retries).
+      //    - When served_block is NULL: verify [admittedStart, scanned_block] through
+      //      scanned_block_hash (ignoring unrelated headers predating both contracts).
+      const scannedHeight = BigInt(dep.scanned_block!);
+      const scannedHash = dep.scanned_block_hash!;
+      const chainStart =
+        dep.served_block !== null
+          ? BigInt(dep.served_block)
+          : dep.reconciled_block !== null && BigInt(dep.reconciled_block) < admittedStart
+            ? BigInt(dep.reconciled_block)
+            : admittedStart;
+      const chainStartHash =
+        dep.served_block !== null
+          ? dep.served_block_hash
+          : dep.reconciled_block !== null && chainStart === BigInt(dep.reconciled_block)
+            ? dep.reconciled_block_hash
+            : null;
+      const chainIntact = await verifyCanonicalHeaderChainInTx(
+        client,
+        input.deploymentId,
+        chainStart,
+        chainStartHash,
+        scannedHeight,
+        scannedHash,
+      );
+      if (!chainIntact) {
+        return await freezeUnderLock(
+          "canonical_header_coverage_break",
+          `Canonical block_headers gap or parent mismatch across [${chainStart}, ${scannedHeight}] through scanned_block_hash`,
+        );
+      }
+
+      // 4. Verify the candidate safeBlockHash against the now-proven intact canonical chain:
+      //    a mismatch here is guaranteed to be a stale caller hash against an intact chain,
+      //    so reject normally without freezing.
       const canonAtSafeRes = await client.query<{ block_hash: string; block_timestamp: string }>(
         `SELECT block_hash, block_timestamp FROM block_headers
           WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE`,
@@ -4866,98 +4961,10 @@ export async function publishSafeStateAndResolveHolds(
       }
       const safeBlockTs = Number(canonAtSafeRes.rows[0]!.block_timestamp);
 
-      // 4. Verify contiguous parent-linked canonical block_headers using qualified numeric ordering
-      //    (bh.block_number ASC):
-      //    - When served_block is set and advancing: walk (served_block, safeBlockNumber].
-      //    - When served_block is NULL: walk strictly [admittedStart, safeBlockNumber], ignoring
-      //      any unrelated earlier headers predating both contracts.
-      if (dep.served_block !== null && input.safeBlockNumber > BigInt(dep.served_block)) {
-        const prevServed = BigInt(dep.served_block);
-        const expectedCount = input.safeBlockNumber - prevServed;
-        const chainHeaders = await client.query<{
-          block_number_text: string;
-          block_hash: string;
-          parent_hash: string;
-        }>(
-          `SELECT bh.block_number::text AS block_number_text, bh.block_hash, bh.parent_hash
-             FROM block_headers bh
-            WHERE bh.deployment_id = $1
-              AND bh.canonical = TRUE
-              AND bh.block_number > $2
-              AND bh.block_number <= $3
-            ORDER BY bh.block_number ASC`,
-          [input.deploymentId, dep.served_block, input.safeBlockNumber.toString()],
-        );
-        let prevHash = dep.served_block_hash;
-        let expectedHeight = prevServed + 1n;
-        let chainIntact = BigInt(chainHeaders.rows.length) === expectedCount && prevHash !== null;
-        if (chainIntact) {
-          for (const hdr of chainHeaders.rows) {
-            if (BigInt(hdr.block_number_text) !== expectedHeight || hdr.parent_hash !== prevHash) {
-              chainIntact = false;
-              break;
-            }
-            prevHash = hdr.block_hash;
-            expectedHeight += 1n;
-          }
-          if (prevHash !== input.safeBlockHash) {
-            chainIntact = false;
-          }
-        }
-        if (!chainIntact) {
-          return await freezeUnderLock(
-            "canonical_header_coverage_break",
-            `Canonical block_headers gap or parent mismatch between served_block ${dep.served_block} and safeBlockNumber ${input.safeBlockNumber}`,
-          );
-        }
-      } else if (dep.served_block === null) {
-        const expectedCount = input.safeBlockNumber - admittedStart + 1n;
-        const initHeaders = await client.query<{
-          block_number_text: string;
-          block_hash: string;
-          parent_hash: string;
-        }>(
-          `SELECT bh.block_number::text AS block_number_text, bh.block_hash, bh.parent_hash
-             FROM block_headers bh
-            WHERE bh.deployment_id = $1
-              AND bh.canonical = TRUE
-              AND bh.block_number >= $2
-              AND bh.block_number <= $3
-            ORDER BY bh.block_number ASC`,
-          [input.deploymentId, admittedStart.toString(), input.safeBlockNumber.toString()],
-        );
-        let chainIntact = BigInt(initHeaders.rows.length) === expectedCount;
-        if (chainIntact) {
-          let prevHash: string | null = null;
-          let expectedHeight = admittedStart;
-          for (const hdr of initHeaders.rows) {
-            if (
-              BigInt(hdr.block_number_text) !== expectedHeight ||
-              (prevHash !== null && hdr.parent_hash !== prevHash)
-            ) {
-              chainIntact = false;
-              break;
-            }
-            prevHash = hdr.block_hash;
-            expectedHeight += 1n;
-          }
-          if (prevHash !== input.safeBlockHash) {
-            chainIntact = false;
-          }
-        }
-        if (!chainIntact) {
-          return await freezeUnderLock(
-            "canonical_header_coverage_break",
-            `Initial canonical block_headers gap or parent mismatch across [${admittedStart}, ${input.safeBlockNumber}]`,
-          );
-        }
-      }
-
       // 5. Verify contiguous, non-overlapping, boundary- and log-count-verified canonical scan_ranges
       //    for EACH started contract all the way through the persisted scanned_block height (not just
       //    safeBlockNumber), freezing under lock on any gap, overlap, boundary break, or log-count
       //    discrepancy before invoking the reducer callback.
-      const scannedHeight = BigInt(dep.scanned_block!);
       for (const [contractLabel, contractAddr, contractStart] of [
         ["directory", dep.directory_address, dirStart],
         ["posts", dep.posts_address, postsStart],
@@ -4982,9 +4989,9 @@ export async function publishSafeStateAndResolveHolds(
         }
       }
 
-      // 4. Verify every canonical raw_log and config_revisions row at <= safeBlockNumber
+      // 6. Verify every canonical raw_log and config_revisions row through scanned_block
       //    has a consistent canonical block header (LEFT JOIN so missing/mismatched headers
-      //    can never hide an unreduced configuration).
+      //    can never hide an unreduced configuration or misattribute a counted range log).
       const brokenLogHeader = await client.query<{
         block_number_text: string;
         block_hash: string;
@@ -5008,7 +5015,7 @@ export async function publishSafeStateAndResolveHolds(
             )
           ORDER BY rl.block_number ASC, rl.tx_index ASC, rl.log_index ASC
           LIMIT 1`,
-        [input.deploymentId, dep.directory_address, dep.posts_address, input.safeBlockNumber.toString()],
+        [input.deploymentId, dep.directory_address, dep.posts_address, scannedHeight.toString()],
       );
       if (brokenLogHeader.rowCount !== 0) {
         const b = brokenLogHeader.rows[0]!;
@@ -5033,7 +5040,7 @@ export async function publishSafeStateAndResolveHolds(
             AND cr.block_number <= $2
             AND (bh.block_hash IS NULL OR bh.block_hash <> cr.block_hash)
           LIMIT 1`,
-        [input.deploymentId, input.safeBlockNumber.toString()],
+        [input.deploymentId, scannedHeight.toString()],
       );
       if (brokenCfgHeader.rowCount !== 0) {
         const b = brokenCfgHeader.rows[0]!;
@@ -5744,6 +5751,63 @@ export async function rollbackDeploymentToAncestor(
     const scannedMeta = await lookupHeader(nextScanned);
     const reconciledMeta = await lookupHeader(nextReconciled);
     const servedMeta = await lookupHeader(nextServed);
+
+    // Verify any retained head kept at its prior height still matches its persisted hash,
+    // and prove one unbroken parent-linked canonical chain from the lowest retained head
+    // (or earliestStart when no served/reconciled head is retained) through nextScanned and
+    // the rollback ancestorBlockHash before committing retained heads.
+    if (nextServed !== null && dep.served_block !== null && nextServed === BigInt(dep.served_block)) {
+      insist(
+        servedMeta.hash === dep.served_block_hash,
+        "rollback_header_chain_broken",
+        `Retained served_block ${nextServed} canonical hash (${servedMeta.hash}) disagrees with persisted served_block_hash (${dep.served_block_hash})`,
+        409,
+      );
+    }
+    if (nextReconciled !== null && dep.reconciled_block !== null && nextReconciled === BigInt(dep.reconciled_block)) {
+      insist(
+        reconciledMeta.hash === dep.reconciled_block_hash,
+        "rollback_header_chain_broken",
+        `Retained reconciled_block ${nextReconciled} canonical hash (${reconciledMeta.hash}) disagrees with persisted reconciled_block_hash (${dep.reconciled_block_hash})`,
+        409,
+      );
+    }
+    if (nextScanned !== null && dep.scanned_block !== null && nextScanned === BigInt(dep.scanned_block)) {
+      insist(
+        scannedMeta.hash === dep.scanned_block_hash,
+        "rollback_header_chain_broken",
+        `Retained scanned_block ${nextScanned} canonical hash (${scannedMeta.hash}) disagrees with persisted scanned_block_hash (${dep.scanned_block_hash})`,
+        409,
+      );
+    }
+    if (nextScanned !== null) {
+      const chainLow =
+        nextServed !== null
+          ? nextServed
+          : nextReconciled !== null && nextReconciled < earliestStart
+            ? nextReconciled
+            : earliestStart;
+      const chainLowHash =
+        nextServed !== null
+          ? servedMeta.hash
+          : nextReconciled !== null && chainLow === nextReconciled
+            ? reconciledMeta.hash
+            : null;
+      const retainedChainOk = await verifyCanonicalHeaderChainInTx(
+        client,
+        input.deploymentId,
+        chainLow,
+        chainLowHash,
+        input.ancestorBlockNumber,
+        input.ancestorBlockHash,
+      );
+      insist(
+        retainedChainOk,
+        "rollback_header_chain_broken",
+        `Canonical block_headers chain is broken between retained head ${chainLow} and rollback ancestor ${input.ancestorBlockNumber}`,
+        409,
+      );
+    }
 
     // 3. Clear feed snapshots and invalidate local discovery joins across the frozen deployment.
     await client.query(`DELETE FROM feed_snapshots WHERE deployment_id = $1`, [input.deploymentId]);

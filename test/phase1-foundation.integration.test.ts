@@ -3313,27 +3313,222 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(BigInt(afterTailGapAboveSafe.reconciliation_version), test2FenceVer + 1n);
     test2FenceVer = BigInt(afterTailGapAboveSafe.reconciliation_version);
 
-    // Clean up temporary block 116 and restore scanned_block=115 with [114,115] intact for broken scanned_block_hash test!
-    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 116`, [depLowTest.deploymentId]);
-    await pool.query(
-      `UPDATE deployments SET freeze_reason = NULL, scanned_block = 115, scanned_block_hash = $2 WHERE deployment_id = $1`,
-      [depLowTest.deploymentId, h(115)],
-    );
-
-    // R13 High 2 (divergent stored scanned_block_hash at empty scanned block 115 ahead of served 113):
-    // Submitting stored hash A, replacement hash B, OR lower target 114 MUST ALL freeze under lock!
+    // R15 High 1: Prove candidate lies on the parent-linked canonical chain through scanned_block_hash
+    // (including intact interval stale-caller rejection, replaced interior header inside a complete
+    // zero-log range, same-height retry under a broken suffix, missing interior header above a lower
+    // safe target, and positive advance on the intact interval)!
     const h115Alt = `0x${"c".repeat(62)}15` as Hex;
-    // Replace canonical header at 115 (h(115) -> parent-linked h115Alt) while deployments.scanned_block_hash still holds h(115)!
+    const h116Alt = `0x${"c".repeat(62)}16` as Hex;
+    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1 AND from_block >= 114`, [depLowTest.deploymentId]);
+    await pool.query(
+      `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count, canonical)
+       VALUES
+         ($1,$2,114,116,$3,$4,0,TRUE),
+         ($1,$5,114,116,$3,$4,0,TRUE)`,
+      [depLowTest.deploymentId, depLowTest.directory.address, h(114), h(116), depLowTest.posts.address],
+    );
+    await pool.query(
+      `UPDATE tip_watcher_state SET observed_tip_block = 116, observed_tip_hash = $2, covered_from_block = 98, last_ok_at = now(), last_error = NULL
+        WHERE deployment_id = $1`,
+      [depLowTest.deploymentId, h(116)],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
+
+    // (a) Intact interval [113, 116]: stale caller hash at 115 rejects normally with NO freeze!
+    let stale115CbCalled = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: depLowTest.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 115n,
+          safeBlockHash: h115Alt,
+          applyReduction: async () => {
+            stale115CbCalled = true;
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "safe_header_not_canonical",
+    );
+    assert.equal(stale115CbCalled, false, "Stale caller hash must not invoke callback");
+    const afterStale115 = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterStale115.served_block, "113");
+    assert.equal(afterStale115.freeze_reason, null, "Stale caller hash against intact chain must not freeze");
+    assert.equal(BigInt(afterStale115.reconciliation_version), test2FenceVer);
+    const watcherAfterStale115 = (
+      await pool.query<{ last_ok_at: unknown; last_error: string | null }>(
+        `SELECT last_ok_at, last_error FROM tip_watcher_state WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.notEqual(watcherAfterStale115.last_ok_at, null, "Stale caller hash must leave watcher intact");
+    assert.equal(watcherAfterStale115.last_error, null);
+
+    // (b) Exact R15 branch-split attack: replace only canonical header 115 with h115Alt (parent h(114))
+    // while canonical header 116 still names original h(115) as its parent, and request (115, h115Alt)!
     await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 115`, [depLowTest.deploymentId]);
     await pool.query(
       `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
        VALUES ($1,115,$2,$3,1766660415,TRUE)`,
       [depLowTest.deploymentId, h115Alt, h(114)],
     );
+    let splitBranchCbCalled = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: depLowTest.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 115n,
+          safeBlockHash: h115Alt,
+          applyReduction: async () => {
+            splitBranchCbCalled = true;
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+    );
+    assert.equal(splitBranchCbCalled, false, "Interior branch replacement must freeze before callback");
+    const afterSplit115 = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterSplit115.served_block, "113");
+    assert.equal(afterSplit115.freeze_reason, "canonical_header_coverage_break");
+    assert.equal(BigInt(afterSplit115.reconciliation_version), test2FenceVer + 1n);
+    const watcherAfterSplit115 = (
+      await pool.query<{ last_ok_at: unknown; last_error: string | null }>(
+        `SELECT last_ok_at, last_error FROM tip_watcher_state WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(watcherAfterSplit115.last_ok_at, null);
+    assert.equal(watcherAfterSplit115.last_error, "canonical_header_coverage_break");
+    test2FenceVer = BigInt(afterSplit115.reconciliation_version);
+
+    // Same-height retry at 113 while suffix 115 -> 116 is broken must ALSO freeze before callback!
+    await pool.query(
+      `UPDATE tip_watcher_state SET observed_tip_block = 116, observed_tip_hash = $2, covered_from_block = 98, last_ok_at = now(), last_error = NULL
+        WHERE deployment_id = $1`,
+      [depLowTest.deploymentId, h(116)],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
+    let sameHeightBrokenCbCalled = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: depLowTest.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 113n,
+          safeBlockHash: h(113),
+          applyReduction: async () => {
+            sameHeightBrokenCbCalled = true;
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+    );
+    assert.equal(sameHeightBrokenCbCalled, false, "Same-height retry with broken suffix must freeze before callback");
+    const afterSameHeightBroken = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterSameHeightBroken.served_block, "113");
+    assert.equal(afterSameHeightBroken.freeze_reason, "canonical_header_coverage_break");
+    assert.equal(BigInt(afterSameHeightBroken.reconciliation_version), test2FenceVer + 1n);
+    const watcherAfterSameHeightBroken = (
+      await pool.query<{ last_ok_at: unknown; last_error: string | null }>(
+        `SELECT last_ok_at, last_error FROM tip_watcher_state WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(watcherAfterSameHeightBroken.last_ok_at, null);
+    assert.equal(watcherAfterSameHeightBroken.last_error, "canonical_header_coverage_break");
+    test2FenceVer = BigInt(afterSameHeightBroken.reconciliation_version);
+
+    // (c) Missing interior header 115 above a lower safe target 114 must freeze before callback!
+    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 115`, [depLowTest.deploymentId]);
+    await pool.query(
+      `UPDATE tip_watcher_state SET observed_tip_block = 116, observed_tip_hash = $2, covered_from_block = 98, last_ok_at = now(), last_error = NULL
+        WHERE deployment_id = $1`,
+      [depLowTest.deploymentId, h(116)],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
+    let missingInterior115CbCalled = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: depLowTest.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 114n,
+          safeBlockHash: h(114),
+          applyReduction: async () => {
+            missingInterior115CbCalled = true;
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+    );
+    assert.equal(missingInterior115CbCalled, false, "Missing interior header above lower safe target must freeze before callback");
+    const afterMissing115 = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterMissing115.served_block, "113");
+    assert.equal(afterMissing115.freeze_reason, "canonical_header_coverage_break");
+    assert.equal(BigInt(afterMissing115.reconciliation_version), test2FenceVer + 1n);
+    const watcherAfterMissing115 = (
+      await pool.query<{ last_ok_at: unknown; last_error: string | null }>(
+        `SELECT last_ok_at, last_error FROM tip_watcher_state WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(watcherAfterMissing115.last_ok_at, null);
+    assert.equal(watcherAfterMissing115.last_error, "canonical_header_coverage_break");
+    test2FenceVer = BigInt(afterMissing115.reconciliation_version);
+
+    // (d) Restore genuine header 115 and verify intact interval advances served_block 113 -> 114 while scanned stays 116!
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,115,$2,$3,1766660415,TRUE)`,
+      [depLowTest.deploymentId, h(115), h(114)],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: depLowTest.deploymentId,
+      expectedReconciliationVersion: test2FenceVer,
+      safeBlockNumber: 114n,
+      safeBlockHash: h(114),
+      resolutions: [],
+    });
+    assert.equal(
+      (await pool.query<{ served_block: string | null }>(`SELECT served_block FROM deployments WHERE deployment_id = $1`, [depLowTest.deploymentId])).rows[0]?.served_block,
+      "114",
+      "Intact canonical chain through scanned_block 116 must advance served_block cleanly to 114",
+    );
+
+    // R13 High 2 (divergent stored scanned_block_hash at empty scanned block 116 ahead of served 114):
+    // Submitting stored hash A, replacement hash B, OR lower target 115 MUST ALL freeze under lock!
+    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 116`, [depLowTest.deploymentId]);
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,116,$2,$3,1766660416,TRUE)`,
+      [depLowTest.deploymentId, h116Alt, h(115)],
+    );
     for (const [label, targetBlk, targetHash] of [
-      ["old scanned hash A", 115n, h(115)],
-      ["replacement scanned hash B", 115n, h115Alt],
-      ["lower target 114 below broken scanned head", 114n, h(114)],
+      ["old scanned hash A", 116n, h(116)],
+      ["replacement scanned hash B", 116n, h116Alt],
+      ["lower target 115 below broken scanned head", 115n, h(115)],
     ] as const) {
       await assert.rejects(
         () =>
@@ -3353,18 +3548,18 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           [depLowTest.deploymentId],
         )
       ).rows[0]!;
-      assert.equal(depAfterBrokenScan.served_block, "113");
+      assert.equal(depAfterBrokenScan.served_block, "114");
       assert.equal(depAfterBrokenScan.freeze_reason, "canonical_header_coverage_break");
       assert.equal(BigInt(depAfterBrokenScan.reconciliation_version), test2FenceVer + 1n);
       test2FenceVer = BigInt(depAfterBrokenScan.reconciliation_version);
       await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
     }
-    // Restore canonical header at 115 so trailing backward/version tests run cleanly against an intact anchor!
-    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 115`, [depLowTest.deploymentId]);
+    // Restore canonical header at 116 so trailing cleanup/rollback runs cleanly against an intact anchor!
+    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 116`, [depLowTest.deploymentId]);
     await pool.query(
       `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
-       VALUES ($1,115,$2,$3,1766660415,TRUE)`,
-      [depLowTest.deploymentId, h(115), h(114)],
+       VALUES ($1,116,$2,$3,1766660416,TRUE)`,
+      [depLowTest.deploymentId, h(116), h(115)],
     );
 
     // Clean up test-2 synthetic posts, revocations, configs, sibling COMMUNITY_B, authorities, and restore COMMUNITY_A baseline.
@@ -3446,9 +3641,66 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       `UPDATE deployments SET freeze_reason = NULL, scanned_block = 100, scanned_block_hash = $2 WHERE deployment_id = $1`,
       [depLowTest.deploymentId, h100Rec],
     );
+    // Also verify initial publication (served_block=NULL) catches a broken header link ABOVE safeBlockNumber
+    // (block 99 replaced breaking 99 -> 100 while requesting initial safe target 98)!
+    const h99Broken = `0x${"2".repeat(62)}f9` as Hex;
+    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 99`, [depLowTest.deploymentId]);
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,99,$2,$3,1766660399,TRUE)`,
+      [depLowTest.deploymentId, h99Broken, h98Rec],
+    );
+    await pool.query(
+      `UPDATE tip_watcher_state SET observed_tip_block = 100, observed_tip_hash = $2, covered_from_block = 98, last_ok_at = now(), last_error = NULL
+        WHERE deployment_id = $1`,
+      [depLowTest.deploymentId, h100Rec],
+    );
+    let initSuffixBrokenCbCalled = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: depLowTest.deploymentId,
+          expectedReconciliationVersion: rolledPreStart.reconciliationVersion,
+          safeBlockNumber: 98n,
+          safeBlockHash: h98Rec,
+          applyReduction: async () => {
+            initSuffixBrokenCbCalled = true;
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+    );
+    assert.equal(initSuffixBrokenCbCalled, false, "Initial publication with broken suffix above safe target must freeze before callback");
+    const afterInitSuffixBroken = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterInitSuffixBroken.served_block, null);
+    assert.equal(afterInitSuffixBroken.freeze_reason, "canonical_header_coverage_break");
+    assert.equal(BigInt(afterInitSuffixBroken.reconciliation_version), rolledPreStart.reconciliationVersion + 1n);
+    const watcherAfterInitSuffixBroken = (
+      await pool.query<{ last_ok_at: unknown; last_error: string | null }>(
+        `SELECT last_ok_at, last_error FROM tip_watcher_state WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(watcherAfterInitSuffixBroken.last_ok_at, null);
+    assert.equal(watcherAfterInitSuffixBroken.last_error, "canonical_header_coverage_break");
+    const postInitSuffixVer = BigInt(afterInitSuffixBroken.reconciliation_version);
+
+    // Restore genuine header 99, unfreeze, and complete recovery publication 98..100 without header 97!
+    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 99`, [depLowTest.deploymentId]);
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,99,$2,$3,1766660399,TRUE)`,
+      [depLowTest.deploymentId, h99Rec, h98Rec],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: depLowTest.deploymentId,
-      expectedReconciliationVersion: rolledPreStart.reconciliationVersion,
+      expectedReconciliationVersion: postInitSuffixVer,
       safeBlockNumber: 100n,
       safeBlockHash: h100Rec,
       resolutions: [],
@@ -3458,7 +3710,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       "100",
       "Recovery from 98..100 after pre-start rollback to 96 must succeed without header 97",
     );
-    test2FenceVer = rolledPreStart.reconciliationVersion;
+    test2FenceVer = postInitSuffixVer;
 
     // Reject a late lower canonical head (99 after 100) and wrong expectedReconciliationVersion!
     await assert.rejects(
@@ -6006,6 +6258,54 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         hb(0),
       ],
     );
+    // R15 High 1 (rollback retained-head chain check): breaking the parent link between retained
+    // served head (baseB+4) and retained scanned/ancestor head (baseB+5) MUST reject rollback
+    // with rollback_header_chain_broken, leaving Phase 1 freeze committed and heads unchanged!
+    const preBrokenRollbackRow = (
+      await pool.query<{ reconciliation_version: string; projection_version: string }>(
+        `SELECT reconciliation_version, projection_version FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    await pool.query(
+      `UPDATE block_headers SET parent_hash = $2
+        WHERE deployment_id = $1 AND block_number = $3 AND block_hash = $4 AND canonical = TRUE`,
+      [dep6343.deploymentId, `0x${"f".repeat(64)}`, String(baseB + 5), hb(5)],
+    );
+    await assert.rejects(
+      () =>
+        rollbackDeploymentToAncestor(pool, {
+          deploymentId: dep6343.deploymentId,
+          ancestorBlockNumber: BigInt(baseB + 5),
+          ancestorBlockHash: hb(5),
+          freezeReason: "broken_retained_path_reorg",
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "rollback_header_chain_broken",
+    );
+    const afterBrokenRollback = (
+      await pool.query<{
+        freeze_reason: string | null;
+        scanned_block: string | null;
+        served_block: string | null;
+        reconciliation_version: string;
+        projection_version: string;
+      }>(
+        `SELECT freeze_reason, scanned_block, served_block, reconciliation_version, projection_version
+           FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterBrokenRollback.freeze_reason, "broken_retained_path_reorg");
+    assert.equal(afterBrokenRollback.scanned_block, String(baseB + 6), "Failed rollback must not commit split scanned_block");
+    assert.equal(afterBrokenRollback.served_block, String(baseB + 4), "Failed rollback must not commit split served_block");
+    assert.equal(BigInt(afterBrokenRollback.reconciliation_version), BigInt(preBrokenRollbackRow.reconciliation_version) + 1n);
+    assert.equal(afterBrokenRollback.projection_version, preBrokenRollbackRow.projection_version);
+    await pool.query(
+      `UPDATE block_headers SET parent_hash = $2
+        WHERE deployment_id = $1 AND block_number = $3 AND block_hash = $4 AND canonical = TRUE`,
+      [dep6343.deploymentId, hb(4), String(baseB + 5), hb(5)],
+    );
+
     const rolledLagging = await rollbackDeploymentToAncestor(pool, {
       deploymentId: dep6343.deploymentId,
       ancestorBlockNumber: BigInt(baseB + 5),
@@ -6041,9 +6341,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
        VALUES
          ($1,$2,$3,$4,$5,$6,0),
-         ($1,$2,$7,$8,$9,$10,0),
+         ($1,$2,$7,$8,$9,$10,3),
          ($1,$11,$12,$4,$13,$6,0),
-         ($1,$11,$7,$8,$9,$10,0)`,
+         ($1,$11,$7,$8,$9,$10,2)`,
       [
         dep6343.deploymentId,
         dep6343.directory.address,
