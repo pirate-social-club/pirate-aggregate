@@ -250,6 +250,9 @@ CREATE TABLE config_revisions (
   manifest_sha256 TEXT NOT NULL,
   raw_manifest_bytes BYTEA,
   parsed_manifest_json JSONB,
+  verified_revocations_json JSONB CHECK (
+    verified_revocations_json IS NULL OR jsonb_typeof(verified_revocations_json) = 'array'
+  ),
   validation_state TEXT NOT NULL CHECK (validation_state IN ('ok', 'missing', 'invalid')),
   PRIMARY KEY (deployment_id, community_id, config_revision),
   FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)

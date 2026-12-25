@@ -1,4 +1,4 @@
-import { keccak256, type Address, type Hex } from "viem";
+import { keccak256, toBytes, type Address, type Hex } from "viem";
 import {
   AggregateError,
   GIT_COMMIT_RE,
@@ -17,6 +17,14 @@ export const MAX_PRODUCTION_SAFE_AGE_SECONDS = 600;
 export const MAX_PRODUCTION_WATCHER_STALE_SECONDS = 30;
 export const MAX_PRODUCTION_LOCAL_GRANT_SECONDS = 30;
 export const MAX_PRODUCTION_POLL_INTERVAL_SECONDS = 30;
+
+// Exact CommunityDirectoryV3 event topic0 hashes from the pinned ABI.
+export const DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED: Hex = keccak256(
+  toBytes("ConfigurationPublished(bytes32,uint64,address,address,address,address,bytes32,string)"),
+);
+export const DIRECTORY_TOPIC_ORIGIN_CONFIGURED: Hex = keccak256(
+  toBytes("OriginConfigured(bytes32,uint64,(bytes32,uint64,uint64))"),
+);
 
 export interface DirectoryPin {
   readonly contract: "CommunityDirectoryV3";
