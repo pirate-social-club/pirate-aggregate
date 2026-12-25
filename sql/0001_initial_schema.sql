@@ -268,6 +268,11 @@ CREATE TABLE posts (
   first_log_index INTEGER NOT NULL,
   first_block_ts BIGINT NOT NULL,
   CHECK ((kind = 'song' AND song_key IS NOT NULL) OR (kind = 'video' AND song_key IS NULL)),
+  CHECK (
+    (recovery_state = 'ok' AND displayed_rev IS NOT NULL AND displayed_rev = chain_latest_rev)
+    OR (recovery_state = 'recovered' AND kind = 'song' AND displayed_rev IS NOT NULL AND displayed_rev < chain_latest_rev)
+    OR (recovery_state IN ('quarantined', 'policy_pending', 'hidden', 'pending') AND displayed_rev IS NULL)
+  ),
   PRIMARY KEY (deployment_id, community_id, post_id),
   FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)
 );

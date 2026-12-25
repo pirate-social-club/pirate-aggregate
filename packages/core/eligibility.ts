@@ -403,8 +403,11 @@ export function evaluatePostVisibility(input: PostVisibilityInput): PostVisibili
 
   let backingDeadlineMs: number | null = null;
   if (input.kind === "song") {
+    const validSongRecovery =
+      (input.recoveryState === "ok" && input.displayedRev === input.chainLatestRev) ||
+      (input.recoveryState === "recovered" && input.displayedRev < input.chainLatestRev);
     if (
-      (input.recoveryState !== "ok" && input.recoveryState !== "recovered") ||
+      !validSongRecovery ||
       input.rating !== "general" ||
       (input.catalogState !== "waiting" && input.catalogState !== "published")
     ) {

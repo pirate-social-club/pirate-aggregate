@@ -20,7 +20,7 @@ import type {
   ValidatedSnapshotResponse,
 } from "../core/discovery.ts";
 import { SNAPSHOT_LIFETIME_MS } from "../core/discovery.ts";
-import { AggregateError, hashJson, insist } from "../core/identity.ts";
+import { AggregateError, HEX_ADDRESS_RE, hashJson, insist, requireHexAddress } from "../core/identity.ts";
 
 export type PgPool = pg.Pool;
 export type PgClient = pg.PoolClient;
@@ -781,24 +781,20 @@ export async function stageDiscoverySnapshotPage(
           tombRes.rows[0]!.restored_at_seq === null ? null : BigInt(tombRes.rows[0]!.restored_at_seq);
         let conflict = page.baseSeq === removedAt;
         if (!conflict && page.baseSeq > removedAt && (restoredAt === null || page.baseSeq < restoredAt)) {
-          if (active !== null && active.generation === page.generation && page.baseSeq <= BigInt(active.active_seq)) {
+          const obsRes = await client.query<{ cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt FROM discovery_observed_event_digests
+              WHERE deployment_id = $1 AND community_id = $2 AND generation = $3
+                AND event_seq > $4 AND event_seq <= $5`,
+            [
+              verifiedBinding.deploymentId,
+              verifiedBinding.communityId,
+              page.generation,
+              removedAt.toString(),
+              page.baseSeq.toString(),
+            ],
+          );
+          if (BigInt(obsRes.rows[0]!.cnt) === page.baseSeq - removedAt) {
             conflict = true;
-          } else {
-            const obsRes = await client.query<{ cnt: string }>(
-              `SELECT COUNT(*)::text AS cnt FROM discovery_observed_event_digests
-                WHERE deployment_id = $1 AND community_id = $2 AND generation = $3
-                  AND event_seq > $4 AND event_seq <= $5`,
-              [
-                verifiedBinding.deploymentId,
-                verifiedBinding.communityId,
-                page.generation,
-                removedAt.toString(),
-                page.baseSeq.toString(),
-              ],
-            );
-            if (BigInt(obsRes.rows[0]!.cnt) === page.baseSeq - removedAt) {
-              conflict = true;
-            }
           }
         }
         if (conflict) {
@@ -1425,7 +1421,10 @@ export async function stageDiscoveryDeltaPage(
 
     // Two-pass cross-attempt canonical event replay check: verify ALL events against observed
     // digests before inserting any new digests so a conflicting page never records partial digests.
+    // Track exact replayed sequences so identical historical edit-then-remove retries do not
+    // falsely conflict with an already-recorded later removal.
     const pendingDigests: { readonly seq: string; readonly digest: Hex }[] = [];
+    const replayedSeqs = new Set<string>();
     for (const evt of serializedEvents) {
       const digest = hashJson(evt);
       const existingEvt = await client.query<{ event_sha256: string }>(
@@ -1454,6 +1453,7 @@ export async function stageDiscoveryDeltaPage(
             ),
           };
         }
+        replayedSeqs.add(evt.seq);
       } else {
         pendingDigests.push({ seq: evt.seq, digest });
       }
@@ -1468,8 +1468,10 @@ export async function stageDiscoveryDeltaPage(
       );
     }
 
-    // Update per-post removal/restoration tombstones across resync for this generation.
+    // Update per-post removal/restoration tombstones for newly observed events only.
+    // Verified identical historical replays keep their already-recorded tombstone state intact.
     for (const evt of serializedEvents) {
+      if (replayedSeqs.has(evt.seq)) continue;
       const evtSeq = BigInt(evt.seq);
       if (evt.type === "post_removed" || (evt.type === "post_upsert" && isNegativePost(evt.post))) {
         const postId = evt.type === "post_removed" ? evt.postId : evt.post.postId;
@@ -1690,12 +1692,13 @@ export async function stageDiscoveryDeltaPage(
         }
       }
 
-      // Verify no positive effective post violates an un-restored removal tombstone, and keep
-      // tombstones synchronized with promoted snapshot state.
-      const positiveEffectiveIds: Hex[] = [];
+      // Enforce SPEC.md:125 on snapshot promotion: never infer restoration from missing history
+      // or a snapshot alone. Reject contradictory observed history and suppress any tombstoned
+      // post (and its dependent openDraws) until an explicit higher-sequence positive post_upsert
+      // has been accepted.
+      const suppressedTombstonedIds: Hex[] = [];
       for (const post of effectivePosts.values()) {
         if (isNegativePost(post)) continue;
-        positiveEffectiveIds.push(post.postId);
         const tomb = await client.query<{ removed_at_seq: string; restored_at_seq: string | null }>(
           `SELECT removed_at_seq, restored_at_seq FROM discovery_post_tombstones
             WHERE deployment_id = $1 AND community_id = $2 AND generation = $3 AND post_id = $4`,
@@ -1704,54 +1707,43 @@ export async function stageDiscoveryDeltaPage(
         if (tomb.rowCount === 1) {
           const removedAt = BigInt(tomb.rows[0]!.removed_at_seq);
           const restoredAt = tomb.rows[0]!.restored_at_seq === null ? null : BigInt(tomb.rows[0]!.restored_at_seq);
-          let conflict = page.seq <= removedAt && (restoredAt === null || page.seq < restoredAt);
-          if (!conflict && page.seq > removedAt && (restoredAt === null || page.seq < restoredAt)) {
-            const obsRes = await client.query<{ cnt: string }>(
-              `SELECT COUNT(*)::text AS cnt FROM discovery_observed_event_digests
-                WHERE deployment_id = $1 AND community_id = $2 AND generation = $3
-                  AND event_seq > $4 AND event_seq <= $5`,
-              [binding.deploymentId, binding.communityId, page.generation, removedAt.toString(), page.seq.toString()],
-            );
-            if (BigInt(obsRes.rows[0]!.cnt) === page.seq - removedAt) {
-              conflict = true;
+          const hasVerifiedRestoration =
+            restoredAt !== null && restoredAt > removedAt && page.seq >= restoredAt;
+          if (!hasVerifiedRestoration) {
+            let conflict = page.seq <= removedAt;
+            if (!conflict) {
+              const obsRes = await client.query<{ cnt: string }>(
+                `SELECT COUNT(*)::text AS cnt FROM discovery_observed_event_digests
+                  WHERE deployment_id = $1 AND community_id = $2 AND generation = $3
+                    AND event_seq > $4 AND event_seq <= $5`,
+                [binding.deploymentId, binding.communityId, page.generation, removedAt.toString(), page.seq.toString()],
+              );
+              if (BigInt(obsRes.rows[0]!.cnt) === page.seq - removedAt) {
+                conflict = true;
+              }
             }
-          }
-          if (conflict) {
-            await revokeCommunityDiscoveryUnderLock(client, binding.deploymentId, binding.communityId, "conflicting_snapshot_post", true);
-            await retireChainOwnRows(input.chainId);
-            await retireAttemptOwnRows(attemptRow.attempt_id);
-            return {
-              ok: false,
-              error: new AggregateError(
-                "conflicting_snapshot_post",
-                `Snapshot promotion at seq ${page.seq} conflicts with prior removal of ${post.postId} at seq ${removedAt}`,
-                409,
-              ),
-            };
-          }
-          if (page.seq > removedAt) {
-            await client.query(
-              `UPDATE discovery_post_tombstones
-                  SET restored_at_seq = COALESCE(LEAST(restored_at_seq, $5::numeric), $5::numeric)
-                WHERE deployment_id = $1 AND community_id = $2 AND generation = $3 AND post_id = $4`,
-              [binding.deploymentId, binding.communityId, page.generation, post.postId, page.seq.toString()],
-            );
+            if (conflict) {
+              await revokeCommunityDiscoveryUnderLock(client, binding.deploymentId, binding.communityId, "conflicting_snapshot_post", true);
+              await retireChainOwnRows(input.chainId);
+              await retireAttemptOwnRows(attemptRow.attempt_id);
+              return {
+                ok: false,
+                error: new AggregateError(
+                  "conflicting_snapshot_post",
+                  `Snapshot promotion at seq ${page.seq} conflicts with prior removal of ${post.postId} at seq ${removedAt}`,
+                  409,
+                ),
+              };
+            }
+            // Missing history between removedAt and page.seq proves nothing about restoration:
+            // keep this post and its dependent items suppressed without altering the tombstone.
+            suppressedTombstonedIds.push(post.postId);
           }
         }
       }
-      // Advance removal sequence on any tombstoned posts still absent/negative at promoted page.seq.
-      await client.query(
-        `UPDATE discovery_post_tombstones
-            SET removed_at_seq = GREATEST(removed_at_seq, $4::numeric),
-                restored_at_seq = CASE
-                  WHEN restored_at_seq IS NOT NULL AND restored_at_seq > GREATEST(removed_at_seq, $4::numeric)
-                  THEN restored_at_seq
-                  ELSE NULL
-                END
-          WHERE deployment_id = $1 AND community_id = $2 AND generation = $3
-            AND NOT (post_id = ANY($5::text[]))`,
-        [binding.deploymentId, binding.communityId, page.generation, page.seq.toString(), positiveEffectiveIds],
-      );
+      for (const suppressedId of suppressedTombstonedIds) {
+        effectivePosts.delete(suppressedId);
+      }
 
       const bindingOrGenerationChanged =
         active === null || active.generation !== page.generation || !activeMatchesLive(active, live);
@@ -1902,16 +1894,59 @@ export async function stageDiscoveryDeltaPage(
         );
       }
     } else {
+      // Reduce allEvents per postId into final resulting disposition so historical edit-then-remove
+      // replays resolve cleanly to removal, while verifying resulting positive states against tombstones.
+      const finalPostState = new Map<
+        Hex,
+        | { readonly type: "removed" }
+        | { readonly type: "upsert"; readonly seq: bigint; readonly post: StagedPostPayload }
+      >();
       for (const evt of allEvents) {
         if (evt.type === "post_removed") {
+          finalPostState.set(evt.postId, { type: "removed" });
+        } else if (evt.type === "post_upsert") {
+          finalPostState.set(evt.post.postId, { type: "upsert", seq: BigInt(evt.seq), post: evt.post });
+        }
+      }
+      for (const [postId, disp] of finalPostState.entries()) {
+        if (disp.type === "removed") {
           await client.query(
             `DELETE FROM community_post_overlays
               WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
-            [binding.deploymentId, binding.communityId, evt.postId],
+            [binding.deploymentId, binding.communityId, postId],
           );
-        } else if (evt.type === "post_upsert") {
-          await upsertOverlayRow(client, binding.deploymentId, binding.communityId, page.generation, evt.post);
+          continue;
         }
+        if (!isNegativePost(disp.post)) {
+          const tomb = await client.query<{ removed_at_seq: string; restored_at_seq: string | null }>(
+            `SELECT removed_at_seq, restored_at_seq FROM discovery_post_tombstones
+              WHERE deployment_id = $1 AND community_id = $2 AND generation = $3 AND post_id = $4`,
+            [binding.deploymentId, binding.communityId, page.generation, postId],
+          );
+          if (tomb.rowCount === 1) {
+            const removedAt = BigInt(tomb.rows[0]!.removed_at_seq);
+            const restoredAt = tomb.rows[0]!.restored_at_seq === null ? null : BigInt(tomb.rows[0]!.restored_at_seq);
+            if (disp.seq <= removedAt || restoredAt === null || restoredAt <= removedAt) {
+              await revokeCommunityDiscoveryUnderLock(
+                client,
+                binding.deploymentId,
+                binding.communityId,
+                "conflicting_delta_event",
+                true,
+              );
+              await retireChainOwnRows(input.chainId);
+              return {
+                ok: false,
+                error: new AggregateError(
+                  "conflicting_delta_event",
+                  `Resulting positive state for ${postId} at seq ${disp.seq} violates removal at seq ${removedAt}`,
+                  409,
+                ),
+              };
+            }
+          }
+        }
+        await upsertOverlayRow(client, binding.deploymentId, binding.communityId, page.generation, disp.post);
       }
 
       await client.query(`DELETE FROM community_live_cards WHERE deployment_id = $1 AND community_id = $2`, [binding.deploymentId, binding.communityId]);
@@ -2461,8 +2496,15 @@ export async function applyProofAuthorityInvalidationInTx(
   },
 ): Promise<{ readonly applied: boolean }> {
   insist(input.newGeneration >= 1n, "invalid_generation", "Proof authority generation must be >= 1", 400);
+  insist(
+    typeof input.verifier === "string" && /^0x[0-9a-fA-F]{40}$/.test(input.verifier),
+    "invalid_address",
+    "Invalid 20-byte hex verifier address",
+  );
+  const normalizedVerifier = requireHexAddress(input.verifier.toLowerCase(), "verifier");
   const effectJson = {
     proofType: input.proofType,
+    verifier: normalizedVerifier,
     generation: input.newGeneration.toString(),
     invalidatedAtSec: input.invalidatedAtSec,
   };
@@ -2526,7 +2568,7 @@ export async function applyProofAuthorityInvalidationInTx(
     [
       ctx.deploymentId,
       input.proofType,
-      input.verifier,
+      normalizedVerifier,
       input.newGeneration.toString(),
       input.invalidatedAtSec,
       input.blockNumber.toString(),
@@ -2554,9 +2596,127 @@ export async function applyProofAuthorityInvalidationInTx(
   return { applied: true };
 }
 
+export type PostRecoveryState =
+  | "ok"
+  | "recovered"
+  | "quarantined"
+  | "policy_pending"
+  | "hidden"
+  | "pending";
+
 /**
- * Atomically applies a canonical Posts PostRevisionPublished update to posts AND
- * records its scoped checkpoint tied to the exact post_revisions row.
+ * Atomically selects displayed_rev and recovery_state for a post under SPEC.md:817-820:
+ * - Songs select the highest validated non-quarantined revision <= chain_latest_rev:
+ *   'ok' iff latest revision is hydrated 'ok' and not quarantined (displaying latest);
+ *   'recovered' when latest failed/quarantined (not pending/hidden) and an older valid
+ *   revision exists (displaying that older revision); otherwise displayed_rev = NULL.
+ * - Videos accept only valid non-quarantined revision 1 with no successor; any successor
+ *   is 'hidden', 'pending', or 'quarantined' with displayed_rev = NULL (no fallback).
+ */
+async function recomputePostEditionSelectionInTx(
+  client: PgClient,
+  deploymentId: string,
+  communityId: Hex,
+  postId: Hex,
+  nextChainLatestRev?: bigint,
+): Promise<{ readonly displayedRev: bigint | null; readonly recoveryState: PostRecoveryState }> {
+  const postRes = await client.query<{
+    kind: "song" | "video";
+    chain_latest_rev: string;
+    policy_state: "ok" | "pending" | "invalid";
+  }>(
+    `SELECT p.kind, p.chain_latest_rev, c.policy_state
+       FROM posts p
+       JOIN communities c
+         ON c.deployment_id = p.deployment_id AND c.community_id = p.community_id
+      WHERE p.deployment_id = $1 AND p.community_id = $2 AND p.post_id = $3
+      FOR UPDATE OF p`,
+    [deploymentId, communityId, postId],
+  );
+  insist(postRes.rowCount === 1, "hold_projection_not_applied", "Post row missing for edition selection", 409);
+  const post = postRes.rows[0]!;
+  const currentLatest = BigInt(post.chain_latest_rev);
+  const latestRev = nextChainLatestRev ?? currentLatest;
+  insist(latestRev >= currentLatest, "hold_projection_not_applied", "Post row ahead of target revision", 409);
+
+  const revs = await client.query<{
+    revision: string;
+    hydration_state: "pending" | "ok" | "invalid" | "missing" | "hidden" | "suppressed";
+    quarantined: boolean;
+  }>(
+    `SELECT revision, hydration_state, quarantined
+       FROM post_revisions
+      WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND revision <= $4
+      ORDER BY revision DESC`,
+    [deploymentId, communityId, postId, latestRev.toString()],
+  );
+  const latestRow = revs.rows.find((r) => BigInt(r.revision) === latestRev);
+  insist(latestRow !== undefined, "post_revision_row_missing", "Latest post_revisions row missing", 409);
+
+  let displayedRev: bigint | null = null;
+  let recoveryState: PostRecoveryState;
+
+  if (post.policy_state !== "ok") {
+    displayedRev = null;
+    recoveryState = "policy_pending";
+  } else if (post.kind === "song") {
+    if (latestRow.hydration_state === "hidden") {
+      displayedRev = null;
+      recoveryState = "hidden";
+    } else if (latestRow.hydration_state === "ok" && !latestRow.quarantined) {
+      displayedRev = latestRev;
+      recoveryState = "ok";
+    } else if (latestRow.hydration_state === "pending") {
+      displayedRev = null;
+      recoveryState = "pending";
+    } else {
+      const bestValid = revs.rows.find((r) => r.hydration_state === "ok" && !r.quarantined);
+      if (bestValid !== undefined && BigInt(bestValid.revision) < latestRev) {
+        displayedRev = BigInt(bestValid.revision);
+        recoveryState = "recovered";
+      } else if (
+        latestRow.quarantined ||
+        latestRow.hydration_state === "invalid" ||
+        latestRow.hydration_state === "suppressed"
+      ) {
+        displayedRev = null;
+        recoveryState = "quarantined";
+      } else {
+        displayedRev = null;
+        recoveryState = "pending";
+      }
+    }
+  } else {
+    if (latestRev === 1n && latestRow.hydration_state === "ok" && !latestRow.quarantined) {
+      displayedRev = 1n;
+      recoveryState = "ok";
+    } else if (latestRow.hydration_state === "hidden") {
+      displayedRev = null;
+      recoveryState = "hidden";
+    } else if (latestRow.hydration_state === "pending") {
+      displayedRev = null;
+      recoveryState = "pending";
+    } else {
+      displayedRev = null;
+      recoveryState = "quarantined";
+    }
+  }
+
+  await client.query(
+    `UPDATE posts
+        SET chain_latest_rev = $4,
+            displayed_rev = $5,
+            recovery_state = $6
+      WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
+    [deploymentId, communityId, postId, latestRev.toString(), displayedRev?.toString() ?? null, recoveryState],
+  );
+  return { displayedRev, recoveryState };
+}
+
+/**
+ * Atomically applies a canonical Posts PostRevisionPublished update to posts,
+ * recomputes displayed_rev and recovery_state from post_revisions under SPEC.md:817,
+ * and records its scoped checkpoint tied to the exact post_revisions row.
  */
 export async function applyPostRevisionUpdateInTx(
   ctx: SafeReductionContext,
@@ -2568,9 +2728,12 @@ export async function applyPostRevisionUpdateInTx(
     readonly communityId: Hex;
     readonly postId: Hex;
     readonly revision: bigint;
-    readonly recoveryState: "ok" | "recovered" | "quarantined" | "policy_pending" | "hidden" | "pending";
   },
-): Promise<{ readonly applied: boolean }> {
+): Promise<{
+  readonly applied: boolean;
+  readonly displayedRev: bigint | null;
+  readonly recoveryState: PostRecoveryState;
+}> {
   const effectJson = { revision: input.revision.toString() };
   const check = await verifyCanonicalLogAndReplay(ctx, {
     contractAddress: ctx.postsAddress,
@@ -2583,7 +2746,19 @@ export async function applyPostRevisionUpdateInTx(
     targetId: input.postId,
     effectJson,
   });
-  if (check.alreadyApplied) return { applied: false };
+  if (check.alreadyApplied) {
+    const cur = await ctx.client.query<{ displayed_rev: string | null; recovery_state: PostRecoveryState }>(
+      `SELECT displayed_rev, recovery_state FROM posts
+        WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
+      [ctx.deploymentId, input.communityId, input.postId],
+    );
+    insist(cur.rowCount === 1, "hold_projection_not_applied", "Post row missing on replay", 409);
+    return {
+      applied: false,
+      displayedRev: cur.rows[0]!.displayed_rev === null ? null : BigInt(cur.rows[0]!.displayed_rev),
+      recoveryState: cur.rows[0]!.recovery_state,
+    };
+  }
 
   const latest = await ctx.client.query<{ block_number: string; tx_index: number; log_index: number }>(
     `SELECT block_number, tx_index, log_index
@@ -2607,8 +2782,8 @@ export async function applyPostRevisionUpdateInTx(
     );
   }
 
-  const revRow = await ctx.client.query<{ hydration_state: string }>(
-    `SELECT hydration_state FROM post_revisions
+  const revRow = await ctx.client.query(
+    `SELECT 1 FROM post_revisions
       WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND revision = $4
         AND block_number = $5 AND block_hash = $6 AND tx_hash = $7 AND log_index = $8`,
     [
@@ -2623,21 +2798,14 @@ export async function applyPostRevisionUpdateInTx(
     ],
   );
   insist(revRow.rowCount === 1, "post_revision_row_missing", "Matching post_revisions row required for post revision update", 409);
-  insist(
-    input.recoveryState !== "ok" || revRow.rows[0]!.hydration_state === "ok",
-    "post_revision_not_hydrated",
-    "Cannot set recoveryState=ok before target post_revisions row is hydrated ok",
-    409,
-  );
 
-  const postUpdated = await ctx.client.query(
-    `UPDATE posts
-        SET chain_latest_rev = $4,
-            recovery_state = $5
-      WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND chain_latest_rev <= $4`,
-    [ctx.deploymentId, input.communityId, input.postId, input.revision.toString(), input.recoveryState],
+  const selection = await recomputePostEditionSelectionInTx(
+    ctx.client,
+    ctx.deploymentId,
+    input.communityId,
+    input.postId,
+    input.revision,
   );
-  insist(postUpdated.rowCount === 1, "hold_projection_not_applied", "Post row missing or ahead of revision", 409);
 
   await ctx.client.query(
     `INSERT INTO projection_applied_events (
@@ -2658,7 +2826,7 @@ export async function applyPostRevisionUpdateInTx(
       ctx.reconciliationVersion.toString(),
     ],
   );
-  return { applied: true };
+  return { applied: true, displayedRev: selection.displayedRev, recoveryState: selection.recoveryState };
 }
 
 /**
@@ -3018,24 +3186,28 @@ export async function publishSafeStateAndResolveHolds(
             409,
           );
           const cpGenRaw = cp.effect_json.generation;
+          const cpVerifierRaw = cp.effect_json.verifier;
           insist(
             cp.effect_json.proofType === hold.proof_type &&
+              typeof cpVerifierRaw === "string" &&
+              HEX_ADDRESS_RE.test(cpVerifierRaw) &&
               typeof cpGenRaw === "string" &&
               /^\d+$/.test(cpGenRaw) &&
               BigInt(cpGenRaw) >= 1n,
             "hold_projection_not_applied",
-            "Checkpoint missing matching proofType or positive proof generation",
+            "Checkpoint missing matching proofType, verifier, or positive proof generation",
             409,
           );
           const cpGen = BigInt(cpGenRaw);
-          const authRow = await client.query<{ generation: string; block_number: string }>(
-            `SELECT generation, block_number FROM proof_authorities WHERE deployment_id = $1 AND proof_type = $2`,
+          const authRow = await client.query<{ verifier: string; generation: string; block_number: string }>(
+            `SELECT verifier, generation, block_number FROM proof_authorities WHERE deployment_id = $1 AND proof_type = $2`,
             [input.deploymentId, hold.proof_type],
           );
           insist(
             authRow.rowCount === 1 &&
               BigInt(authRow.rows[0]!.generation) >= cpGen &&
-              BigInt(authRow.rows[0]!.block_number) >= BigInt(cp.block_number),
+              BigInt(authRow.rows[0]!.block_number) >= BigInt(cp.block_number) &&
+              (BigInt(authRow.rows[0]!.generation) > cpGen || authRow.rows[0]!.verifier === cpVerifierRaw),
             "hold_projection_not_applied",
             "Global proof invalidation hold cannot clear without updated proof_authorities row",
             409,
@@ -3407,13 +3579,103 @@ export async function rollbackDeploymentToAncestor(
       [input.deploymentId],
     );
 
-    // 4. Clean derived on-chain state strictly above derivedCutoff (or all if nextScanned is null).
+    // 4. Clean derived on-chain state strictly above derivedCutoff (or all if nextScanned is null),
+    //    restoring listing and proof authority state from surviving canonical ordered checkpoints.
     const cutoffStr = nextScanned === null ? "-1" : nextScanned.toString();
+
+    const affectedListingComms =
+      nextScanned === null
+        ? (
+            await client.query<{ community_id: Hex }>(
+              `SELECT community_id FROM communities WHERE deployment_id = $1`,
+              [input.deploymentId],
+            )
+          ).rows.map((r) => r.community_id)
+        : (
+            await client.query<{ community_id: Hex }>(
+              `SELECT DISTINCT community_id FROM projection_applied_events
+                WHERE deployment_id = $1
+                  AND block_number > $2
+                  AND community_id IS NOT NULL
+                  AND event_kind IN ('community_delisted', 'community_relisted')`,
+              [input.deploymentId, cutoffStr],
+            )
+          ).rows.map((r) => r.community_id);
+
+    const affectedProofTypes: ("web2" | "hns")[] =
+      nextScanned === null
+        ? ["web2", "hns"]
+        : (
+            await client.query<{ target_id: "web2" | "hns" }>(
+              `SELECT DISTINCT target_id FROM projection_applied_events
+                WHERE deployment_id = $1
+                  AND block_number > $2
+                  AND community_id IS NULL
+                  AND event_kind = 'proof_invalidated'
+                  AND target_id IN ('web2', 'hns')`,
+              [input.deploymentId, cutoffStr],
+            )
+          ).rows.map((r) => r.target_id);
 
     await client.query(
       `DELETE FROM projection_applied_events WHERE deployment_id = $1 AND block_number > $2`,
       [input.deploymentId, cutoffStr],
     );
+
+    for (const commId of affectedListingComms) {
+      const survivingListing = await client.query<{
+        event_kind: "community_delisted" | "community_relisted";
+        effect_json: Record<string, unknown>;
+      }>(
+        `SELECT pae.event_kind, pae.effect_json
+           FROM projection_applied_events pae
+           JOIN raw_logs rl
+             ON rl.deployment_id = pae.deployment_id
+            AND rl.contract_address = pae.contract_address
+            AND rl.block_hash = pae.block_hash
+            AND rl.tx_hash = pae.tx_hash
+            AND rl.log_index = pae.log_index
+            AND rl.canonical = TRUE
+           JOIN block_headers bh
+             ON bh.deployment_id = pae.deployment_id
+            AND bh.block_hash = pae.block_hash
+            AND bh.block_number = pae.block_number
+            AND bh.canonical = TRUE
+          WHERE pae.deployment_id = $1
+            AND pae.community_id = $2
+            AND pae.event_kind IN ('community_delisted', 'community_relisted')
+            AND pae.block_number <= $3
+          ORDER BY pae.block_number DESC, pae.tx_index DESC, pae.log_index DESC
+          LIMIT 1`,
+        [input.deploymentId, commId, cutoffStr],
+      );
+      if (survivingListing.rowCount === 1) {
+        const row = survivingListing.rows[0]!;
+        const listed = row.event_kind === "community_relisted";
+        const revRaw = row.effect_json.listingRevision;
+        insist(
+          typeof revRaw === "string" && /^\d+$/.test(revRaw),
+          "rollback_listing_checkpoint_corrupt",
+          "Surviving listing checkpoint missing numeric listingRevision",
+          409,
+        );
+        await client.query(
+          `UPDATE communities
+              SET listed_at_block = $3,
+                  listing_revision = $4
+            WHERE deployment_id = $1 AND community_id = $2`,
+          [input.deploymentId, commId, listed, revRaw],
+        );
+      } else {
+        await client.query(
+          `UPDATE communities
+              SET listed_at_block = FALSE,
+                  listing_revision = 0
+            WHERE deployment_id = $1 AND community_id = $2`,
+          [input.deploymentId, commId],
+        );
+      }
+    }
 
     const orphanedPostIds = await client.query<{ community_id: Hex; post_id: Hex }>(
       `SELECT DISTINCT community_id, post_id FROM post_revisions
@@ -3450,7 +3712,7 @@ export async function rollbackDeploymentToAncestor(
         await client.query(
           `UPDATE posts
               SET chain_latest_rev = $4,
-                  displayed_rev = CASE WHEN displayed_rev IS NOT NULL AND displayed_rev > $4 THEN NULL ELSE displayed_rev END,
+                  displayed_rev = NULL,
                   recovery_state = 'pending'
             WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
           [input.deploymentId, row.community_id, row.post_id, maxRev],
@@ -3508,6 +3770,61 @@ export async function rollbackDeploymentToAncestor(
       `DELETE FROM proof_authorities WHERE deployment_id = $1 AND block_number > $2`,
       [input.deploymentId, cutoffStr],
     );
+    for (const proofType of affectedProofTypes) {
+      const survivingProof = await client.query<{
+        block_number: string;
+        effect_json: Record<string, unknown>;
+      }>(
+        `SELECT pae.block_number, pae.effect_json
+           FROM projection_applied_events pae
+           JOIN raw_logs rl
+             ON rl.deployment_id = pae.deployment_id
+            AND rl.contract_address = pae.contract_address
+            AND rl.block_hash = pae.block_hash
+            AND rl.tx_hash = pae.tx_hash
+            AND rl.log_index = pae.log_index
+            AND rl.canonical = TRUE
+           JOIN block_headers bh
+             ON bh.deployment_id = pae.deployment_id
+            AND bh.block_hash = pae.block_hash
+            AND bh.block_number = pae.block_number
+            AND bh.canonical = TRUE
+          WHERE pae.deployment_id = $1
+            AND pae.community_id IS NULL
+            AND pae.target_id = $2
+            AND pae.event_kind = 'proof_invalidated'
+            AND pae.block_number <= $3
+          ORDER BY pae.block_number DESC, pae.tx_index DESC, pae.log_index DESC
+          LIMIT 1`,
+        [input.deploymentId, proofType, cutoffStr],
+      );
+      if (survivingProof.rowCount === 1) {
+        const sp = survivingProof.rows[0]!;
+        const verifier = sp.effect_json.verifier;
+        const generation = sp.effect_json.generation;
+        const invalidatedAtSec = sp.effect_json.invalidatedAtSec;
+        if (
+          typeof verifier === "string" &&
+          HEX_ADDRESS_RE.test(verifier) &&
+          typeof generation === "string" &&
+          /^\d+$/.test(generation) &&
+          typeof invalidatedAtSec === "number" &&
+          Number.isSafeInteger(invalidatedAtSec)
+        ) {
+          await client.query(
+            `INSERT INTO proof_authorities (
+               deployment_id, proof_type, verifier, generation, invalidated_at, block_number
+             ) VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (deployment_id, proof_type) DO UPDATE SET
+               verifier = EXCLUDED.verifier,
+               generation = EXCLUDED.generation,
+               invalidated_at = EXCLUDED.invalidated_at,
+               block_number = EXCLUDED.block_number`,
+            [input.deploymentId, proofType, verifier, generation, invalidatedAtSec, sp.block_number],
+          );
+        }
+      }
+    }
 
     const updated = await client.query<{ reconciliation_version: string; projection_version: string }>(
       `UPDATE deployments
@@ -3551,7 +3868,8 @@ export async function rollbackDeploymentToAncestor(
 /**
  * Fenced worker write guard: commits a post revision hydration result only if
  * reconciliation_version matches AND the target block header AND raw log are
- * still marked canonical = TRUE at matching block height.
+ * still marked canonical = TRUE at matching block height, then atomically
+ * recomputes posts.displayed_rev and posts.recovery_state under SPEC.md:817.
  */
 export async function commitFencedHydration(
   pool: PgPool,
@@ -3566,15 +3884,20 @@ export async function commitFencedHydration(
     readonly revision: bigint;
     readonly hydrationState: "ok" | "invalid" | "missing" | "hidden" | "suppressed";
     readonly hydrationReason: string | null;
+    readonly quarantined?: boolean;
   },
-): Promise<{ readonly applied: boolean }> {
+): Promise<{
+  readonly applied: boolean;
+  readonly displayedRev: bigint | null;
+  readonly recoveryState: PostRecoveryState | null;
+}> {
   return withTransaction(pool, async (client) => {
     const dep = await client.query<{ reconciliation_version: string; posts_address: string }>(
       `SELECT reconciliation_version, posts_address FROM deployments WHERE deployment_id = $1 FOR SHARE`,
       [input.deploymentId],
     );
     if (dep.rowCount !== 1 || BigInt(dep.rows[0]!.reconciliation_version) !== input.expectedReconciliationVersion) {
-      return { applied: false };
+      return { applied: false, displayedRev: null, recoveryState: null };
     }
     const postsAddr = dep.rows[0]!.posts_address;
 
@@ -3583,7 +3906,7 @@ export async function commitFencedHydration(
         WHERE deployment_id = $1 AND block_hash = $2 AND canonical = TRUE`,
       [input.deploymentId, input.expectedBlockHash],
     );
-    if (canonicalHeader.rowCount !== 1) return { applied: false };
+    if (canonicalHeader.rowCount !== 1) return { applied: false, displayedRev: null, recoveryState: null };
     const blockNumber = canonicalHeader.rows[0]!.block_number;
 
     const canonicalLog = await client.query(
@@ -3592,12 +3915,21 @@ export async function commitFencedHydration(
           AND block_number = $4 AND tx_hash = $5 AND log_index = $6 AND canonical = TRUE`,
       [input.deploymentId, postsAddr, input.expectedBlockHash, blockNumber, input.expectedTxHash, input.expectedLogIndex],
     );
-    if (canonicalLog.rowCount !== 1) return { applied: false };
+    if (canonicalLog.rowCount !== 1) return { applied: false, displayedRev: null, recoveryState: null };
+
+    const postLock = await client.query(
+      `SELECT 1 FROM posts
+        WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3
+        FOR UPDATE`,
+      [input.deploymentId, input.communityId, input.postId],
+    );
+    if (postLock.rowCount !== 1) return { applied: false, displayedRev: null, recoveryState: null };
 
     const res = await client.query(
       `UPDATE post_revisions
           SET hydration_state = $8,
-              hydration_reason = $9
+              hydration_reason = $9,
+              quarantined = COALESCE($11, quarantined)
         WHERE deployment_id = $1
           AND community_id = $2
           AND post_id = $3
@@ -3617,8 +3949,18 @@ export async function commitFencedHydration(
         input.hydrationState,
         input.hydrationReason,
         blockNumber,
+        input.quarantined ?? null,
       ],
     );
-    return { applied: (res.rowCount ?? 0) === 1 };
+    if ((res.rowCount ?? 0) !== 1) {
+      return { applied: false, displayedRev: null, recoveryState: null };
+    }
+    const selection = await recomputePostEditionSelectionInTx(
+      client,
+      input.deploymentId,
+      input.communityId,
+      input.postId,
+    );
+    return { applied: true, displayedRev: selection.displayedRev, recoveryState: selection.recoveryState };
   });
 }
