@@ -105,6 +105,24 @@ export function buildSimulated4326Deployment(
 }
 
 /**
+ * Test-only factory for an isolated low-block synthetic deployment (e.g. startBlock = 98n)
+ * so decimal-boundary and synthetic block fixtures run against a real admitted start without
+ * polluting the production-height 6343 test deployment.
+ */
+export function buildSyntheticLowStartDeployment(
+  base6343: AdmittedDeploymentConfig,
+  startBlock = 98n,
+): AdmittedDeploymentConfig {
+  return {
+    ...base6343,
+    deploymentId: "megaeth-6343-low-test",
+    networkLabel: "Synthetic Low-Start MegaETH Testnet 6343",
+    directory: { ...base6343.directory, deploymentBlock: startBlock },
+    posts: { ...base6343.posts, deploymentBlock: startBlock },
+  };
+}
+
+/**
  * Validates that a DATABASE_URL explicitly targets a disposable test database
  * (database name ending with _test and explicit opt-in env), creates an isolated
  * per-run schema (never touching public), and returns a scoped pool plus cleanup.

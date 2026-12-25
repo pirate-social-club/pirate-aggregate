@@ -4527,14 +4527,106 @@ export interface HoldResolutionInput {
   readonly logIndex?: number;
 }
 
+type ScanRangeInspectionResult =
+  | { readonly ok: true; readonly covered: bigint | null }
+  | { readonly ok: false; readonly code: "scan_range_boundary_mismatch" | "scan_range_overlap_detected"; readonly message: string };
+
+/**
+ * Verifies every canonical scan_ranges row for a contract against canonical block_headers
+ * (checking both start and end boundary hashes and rejecting any overlap) and computes
+ * proven contiguous coverage starting at or before startBlock.
+ */
+async function inspectCanonicalScanRangesInTx(
+  client: PgClient,
+  deploymentId: string,
+  contractAddr: string,
+  startBlock: bigint,
+): Promise<ScanRangeInspectionResult> {
+  const ranges = await client.query<{
+    from_block_text: string;
+    to_block_text: string;
+    from_block_hash: string;
+    to_block_hash: string;
+  }>(
+    `SELECT sr.from_block::text AS from_block_text,
+            sr.to_block::text AS to_block_text,
+            sr.from_block_hash,
+            sr.to_block_hash
+       FROM scan_ranges sr
+      WHERE sr.deployment_id = $1 AND sr.contract_address = $2 AND sr.canonical = TRUE
+      ORDER BY sr.from_block ASC, sr.to_block ASC`,
+    [deploymentId, contractAddr],
+  );
+  if (ranges.rowCount === 0) return { ok: true, covered: null };
+
+  let prevTo: bigint | null = null;
+  let covered: bigint | null = null;
+  let gapSeen = false;
+
+  for (const r of ranges.rows) {
+    const fromHdr = await client.query<{ block_hash: string }>(
+      `SELECT block_hash FROM block_headers
+        WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE`,
+      [deploymentId, r.from_block_text],
+    );
+    if (fromHdr.rowCount !== 1 || fromHdr.rows[0]!.block_hash !== r.from_block_hash) {
+      return {
+        ok: false,
+        code: "scan_range_boundary_mismatch",
+        message: `Canonical range start boundary mismatch at block ${r.from_block_text} for ${contractAddr}`,
+      };
+    }
+    const toHdr = await client.query<{ block_hash: string }>(
+      `SELECT block_hash FROM block_headers
+        WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE`,
+      [deploymentId, r.to_block_text],
+    );
+    if (toHdr.rowCount !== 1 || toHdr.rows[0]!.block_hash !== r.to_block_hash) {
+      return {
+        ok: false,
+        code: "scan_range_boundary_mismatch",
+        message: `Canonical range end boundary mismatch at block ${r.to_block_text} for ${contractAddr}`,
+      };
+    }
+
+    const from = BigInt(r.from_block_text);
+    const to = BigInt(r.to_block_text);
+    if (prevTo !== null && from <= prevTo) {
+      return {
+        ok: false,
+        code: "scan_range_overlap_detected",
+        message: `Overlapping canonical scan ranges detected at block ${from} <= ${prevTo} for ${contractAddr}`,
+      };
+    }
+    prevTo = to;
+
+    if (!gapSeen) {
+      if (covered === null) {
+        if (to < startBlock) continue;
+        if (from <= startBlock) {
+          covered = to;
+        } else {
+          gapSeen = true;
+        }
+      } else if (from === covered + 1n) {
+        covered = to;
+      } else {
+        gapSeen = true;
+      }
+    }
+  }
+  return { ok: true, covered };
+}
+
 /**
  * Atomically reduces and publishes a new safe reconciled/served block (deriving its
  * timestamp from canonical block_headers), checking expectedReconciliationVersion,
- * refusing backward publication outside rollback, verifying canonical header coverage
- * (including initial publication, stored anchors, and decimal-safe numeric ordering)
- * BEFORE any reduction writes, recording any proven coverage-break freeze under the
- * already-held deployments FOR UPDATE lock, verifying complete Directory configuration
- * reduction independently of the callback, and resolving each named adverse hold individually.
+ * validating every persisted database anchor (served, reconciled, scanned) BEFORE
+ * comparing candidate heights/hashes, requiring contiguous canonical block_headers
+ * (from admittedStart on initial publication or served_block on advance) and contiguous
+ * boundary-verified scan_ranges for each contract, recording any proven coverage-break
+ * freeze under the already-held deployments FOR UPDATE lock, verifying complete Directory
+ * configuration reduction independently of the callback, and resolving each named hold.
  */
 export async function publishSafeStateAndResolveHolds(
   pool: PgPool,
@@ -4562,6 +4654,7 @@ export async function publishSafeStateAndResolveHolds(
         posts_start_block: string;
         reconciliation_version: string;
         scanned_block: string | null;
+        scanned_block_hash: string | null;
         reconciled_block: string | null;
         reconciled_block_hash: string | null;
         served_block: string | null;
@@ -4569,7 +4662,7 @@ export async function publishSafeStateAndResolveHolds(
         freeze_reason: string | null;
       }>(
         `SELECT directory_address, posts_address, directory_start_block, posts_start_block,
-                reconciliation_version, scanned_block,
+                reconciliation_version, scanned_block, scanned_block_hash,
                 reconciled_block, reconciled_block_hash, served_block, served_block_hash,
                 freeze_reason
            FROM deployments
@@ -4584,6 +4677,84 @@ export async function publishSafeStateAndResolveHolds(
         BigInt(dep.reconciliation_version) === input.expectedReconciliationVersion,
         "reconciliation_version_mismatch",
         "Expected reconciliation_version does not match live deployment",
+        409,
+      );
+
+      // Helper committing a durable freeze + watcher reset + worker fence bump UNDER the
+      // already-held deployments FOR UPDATE lock before any reducer mutation has occurred.
+      const freezeUnderLock = async (
+        reason: string,
+        message: string,
+      ): Promise<{ readonly ok: false; readonly error: AggregateError }> => {
+        await client.query(
+          `UPDATE deployments
+              SET freeze_reason = $2,
+                  reconciliation_version = reconciliation_version + 1
+            WHERE deployment_id = $1`,
+          [input.deploymentId, reason],
+        );
+        await client.query(
+          `UPDATE tip_watcher_state
+              SET observed_tip_block = NULL,
+                  observed_tip_hash = NULL,
+                  covered_from_block = NULL,
+                  last_ok_at = NULL,
+                  last_error = $2
+            WHERE deployment_id = $1`,
+          [input.deploymentId, reason],
+        );
+        return { ok: false, error: new AggregateError(reason, message, 409) };
+      };
+
+      // 1. Validate EVERY persisted database anchor (served, reconciled, scanned) against
+      //    canonical block_headers BEFORE comparing candidate heights/hashes, so a replaced or
+      //    missing stored anchor always freezes under lock regardless of candidate input.
+      const persistedAnchors: { readonly label: string; readonly height: string; readonly hash: string | null }[] = [];
+      if (dep.served_block !== null) {
+        persistedAnchors.push({ label: "served_block", height: dep.served_block, hash: dep.served_block_hash });
+      }
+      if (
+        dep.reconciled_block !== null &&
+        !persistedAnchors.some((a) => a.height === dep.reconciled_block && a.hash === dep.reconciled_block_hash)
+      ) {
+        persistedAnchors.push({
+          label: "reconciled_block",
+          height: dep.reconciled_block,
+          hash: dep.reconciled_block_hash,
+        });
+      }
+      if (
+        dep.scanned_block !== null &&
+        !persistedAnchors.some((a) => a.height === dep.scanned_block && a.hash === dep.scanned_block_hash)
+      ) {
+        persistedAnchors.push({
+          label: "scanned_block",
+          height: dep.scanned_block,
+          hash: dep.scanned_block_hash,
+        });
+      }
+      for (const anchor of persistedAnchors) {
+        const anchorCheck = await client.query(
+          `SELECT 1 FROM block_headers
+            WHERE deployment_id = $1 AND block_number = $2 AND block_hash = $3 AND canonical = TRUE`,
+          [input.deploymentId, anchor.height, anchor.hash],
+        );
+        if (anchorCheck.rowCount !== 1) {
+          return await freezeUnderLock(
+            "canonical_header_coverage_break",
+            `Persisted ${anchor.label} ${anchor.height} (${anchor.hash ?? "null"}) lacks a matching canonical block header`,
+          );
+        }
+      }
+
+      // 2. Validate candidate height bounds and monotonicity against the now-verified anchors.
+      const dirStart = BigInt(dep.directory_start_block);
+      const postsStart = BigInt(dep.posts_start_block);
+      const admittedStart = dirStart < postsStart ? dirStart : postsStart;
+      insist(
+        input.safeBlockNumber >= admittedStart,
+        "safe_below_admitted_start",
+        `Safe block ${input.safeBlockNumber} precedes admitted start ${admittedStart}`,
         409,
       );
       insist(
@@ -4613,67 +4784,7 @@ export async function publishSafeStateAndResolveHolds(
         );
       }
 
-      // Helper committing a durable freeze + watcher reset + worker fence bump UNDER the
-      // already-held deployments FOR UPDATE lock before any reducer mutation has occurred.
-      const freezeUnderLock = async (
-        reason: string,
-        message: string,
-      ): Promise<{ readonly ok: false; readonly error: AggregateError }> => {
-        await client.query(
-          `UPDATE deployments
-              SET freeze_reason = $2,
-                  reconciliation_version = reconciliation_version + 1
-            WHERE deployment_id = $1`,
-          [input.deploymentId, reason],
-        );
-        await client.query(
-          `UPDATE tip_watcher_state
-              SET observed_tip_block = NULL,
-                  observed_tip_hash = NULL,
-                  covered_from_block = NULL,
-                  last_ok_at = NULL,
-                  last_error = $2
-            WHERE deployment_id = $1`,
-          [input.deploymentId, reason],
-        );
-        return { ok: false, error: new AggregateError(reason, message, 409) };
-      };
-
-      // 1. Verify stored database anchor headers BEFORE validating candidate safeBlockHash,
-      //    so a disappeared served/reconciled header always freezes even on same-height retry.
-      if (dep.served_block !== null) {
-        const servedHeaderCheck = await client.query(
-          `SELECT 1 FROM block_headers
-            WHERE deployment_id = $1 AND block_number = $2 AND block_hash = $3 AND canonical = TRUE`,
-          [input.deploymentId, dep.served_block, dep.served_block_hash],
-        );
-        if (servedHeaderCheck.rowCount !== 1) {
-          return await freezeUnderLock(
-            "canonical_header_coverage_break",
-            `Current served_block ${dep.served_block} lacks its canonical block header`,
-          );
-        }
-      }
-      if (
-        dep.reconciled_block !== null &&
-        (dep.served_block === null ||
-          dep.reconciled_block !== dep.served_block ||
-          dep.reconciled_block_hash !== dep.served_block_hash)
-      ) {
-        const reconciledHeaderCheck = await client.query(
-          `SELECT 1 FROM block_headers
-            WHERE deployment_id = $1 AND block_number = $2 AND block_hash = $3 AND canonical = TRUE`,
-          [input.deploymentId, dep.reconciled_block, dep.reconciled_block_hash],
-        );
-        if (reconciledHeaderCheck.rowCount !== 1) {
-          return await freezeUnderLock(
-            "canonical_header_coverage_break",
-            `Current reconciled_block ${dep.reconciled_block} lacks its canonical block header`,
-          );
-        }
-      }
-
-      // 2. Verify canonical header at safeBlockNumber: a missing canonical header at <= scanned_block
+      // 3. Verify canonical header at safeBlockNumber: a missing canonical header at <= scanned_block
       //    is a proven database coverage break (freeze under lock), whereas a stale caller hash
       //    against an intact canonical header remains a normal rejection without freezing.
       const canonAtSafeRes = await client.query<{ block_hash: string; block_timestamp: string }>(
@@ -4692,9 +4803,11 @@ export async function publishSafeStateAndResolveHolds(
       }
       const safeBlockTs = Number(canonAtSafeRes.rows[0]!.block_timestamp);
 
-      // 3. Verify contiguous parent-linked canonical block_headers using qualified numeric ordering
-      //    (bh.block_number ASC) across BOTH initial publication (served_block IS NULL) and
-      //    subsequent advances (served_block, safeBlockNumber].
+      // 4. Verify contiguous parent-linked canonical block_headers using qualified numeric ordering
+      //    (bh.block_number ASC):
+      //    - When served_block is set and advancing: walk (served_block, safeBlockNumber].
+      //    - When served_block is NULL: walk strictly [admittedStart, safeBlockNumber], ignoring
+      //      any unrelated earlier headers predating both contracts.
       if (dep.served_block !== null && input.safeBlockNumber > BigInt(dep.served_block)) {
         const prevServed = BigInt(dep.served_block);
         const expectedCount = input.safeBlockNumber - prevServed;
@@ -4735,41 +4848,7 @@ export async function publishSafeStateAndResolveHolds(
           );
         }
       } else if (dep.served_block === null) {
-        const dirStart = BigInt(dep.directory_start_block);
-        const postsStart = BigInt(dep.posts_start_block);
-        const admittedStart = dirStart < postsStart ? dirStart : postsStart;
-        const minKnownRes = await client.query<{ min_h: string | null }>(
-          `SELECT MIN(h)::text AS min_h FROM (
-             SELECT MIN(bh.block_number) AS h
-               FROM block_headers bh
-              WHERE bh.deployment_id = $1 AND bh.canonical = TRUE AND bh.block_number <= $2
-             UNION ALL
-             SELECT MIN(rl.block_number) AS h
-               FROM raw_logs rl
-              WHERE rl.deployment_id = $1 AND rl.contract_address IN ($3, $4)
-                AND rl.canonical = TRUE AND rl.block_number <= $2
-             UNION ALL
-             SELECT MIN(cr.block_number) AS h
-               FROM config_revisions cr
-              WHERE cr.deployment_id = $1 AND cr.block_number <= $2
-             UNION ALL
-             SELECT MIN(sr.from_block) AS h
-               FROM scan_ranges sr
-              WHERE sr.deployment_id = $1 AND sr.contract_address IN ($3, $4)
-                AND sr.canonical = TRUE AND sr.from_block <= $2
-           ) t`,
-          [input.deploymentId, input.safeBlockNumber.toString(), dep.directory_address, dep.posts_address],
-        );
-        const minKnown = minKnownRes.rows[0]?.min_h !== null && minKnownRes.rows[0]?.min_h !== undefined
-          ? BigInt(minKnownRes.rows[0]!.min_h)
-          : null;
-        const walkStart =
-          input.safeBlockNumber >= admittedStart
-            ? minKnown !== null && minKnown < admittedStart
-              ? minKnown
-              : admittedStart
-            : minKnown ?? input.safeBlockNumber;
-        const expectedCount = input.safeBlockNumber - walkStart + 1n;
+        const expectedCount = input.safeBlockNumber - admittedStart + 1n;
         const initHeaders = await client.query<{
           block_number_text: string;
           block_hash: string;
@@ -4782,12 +4861,12 @@ export async function publishSafeStateAndResolveHolds(
               AND bh.block_number >= $2
               AND bh.block_number <= $3
             ORDER BY bh.block_number ASC`,
-          [input.deploymentId, walkStart.toString(), input.safeBlockNumber.toString()],
+          [input.deploymentId, admittedStart.toString(), input.safeBlockNumber.toString()],
         );
         let chainIntact = BigInt(initHeaders.rows.length) === expectedCount;
         if (chainIntact) {
           let prevHash: string | null = null;
-          let expectedHeight = walkStart;
+          let expectedHeight = admittedStart;
           for (const hdr of initHeaders.rows) {
             if (
               BigInt(hdr.block_number_text) !== expectedHeight ||
@@ -4806,7 +4885,34 @@ export async function publishSafeStateAndResolveHolds(
         if (!chainIntact) {
           return await freezeUnderLock(
             "canonical_header_coverage_break",
-            `Initial canonical block_headers gap or parent mismatch across [${walkStart}, ${input.safeBlockNumber}]`,
+            `Initial canonical block_headers gap or parent mismatch across [${admittedStart}, ${input.safeBlockNumber}]`,
+          );
+        }
+      }
+
+      // 5. Verify contiguous, non-overlapping, boundary-hash-verified canonical scan_ranges for
+      //    each contract from its own start through safeBlockNumber; freeze under lock if the
+      //    scanned pointer claims coverage across a missing range, gap, overlap, or boundary break.
+      for (const [contractLabel, contractAddr, contractStart] of [
+        ["directory", dep.directory_address, dirStart],
+        ["posts", dep.posts_address, postsStart],
+      ] as const) {
+        const scanCheck = await inspectCanonicalScanRangesInTx(
+          client,
+          input.deploymentId,
+          contractAddr,
+          contractStart,
+        );
+        if (!scanCheck.ok) {
+          return await freezeUnderLock(scanCheck.code, scanCheck.message);
+        }
+        if (
+          input.safeBlockNumber >= contractStart &&
+          (scanCheck.covered === null || scanCheck.covered < input.safeBlockNumber)
+        ) {
+          return await freezeUnderLock(
+            "scan_range_coverage_gap",
+            `Missing contiguous canonical ${contractLabel} scan_ranges coverage from ${contractStart} through ${input.safeBlockNumber} (covered=${scanCheck.covered ?? "none"})`,
           );
         }
       }
@@ -5508,64 +5614,11 @@ export async function rollbackDeploymentToAncestor(
     // 2. Verify canonical range boundaries & non-overlap and compute proven contiguous coverage.
     //    Missing required ranges are treated as unproven (NULL), never assumed covered.
     const maxContiguousForContract = async (contractAddr: string, startBlock: bigint): Promise<bigint | null> => {
-      const ranges = await client.query<{
-        from_block: string;
-        to_block: string;
-        from_block_hash: string;
-        to_block_hash: string;
-      }>(
-        `SELECT from_block, to_block, from_block_hash, to_block_hash
-           FROM scan_ranges
-          WHERE deployment_id = $1 AND contract_address = $2 AND canonical = TRUE
-          ORDER BY from_block ASC, to_block ASC`,
-        [input.deploymentId, contractAddr],
-      );
-      if (ranges.rowCount === 0) return null;
-
-      let covered: bigint | null = null;
-      for (const r of ranges.rows) {
-        const fromHdr = await client.query<{ block_hash: string }>(
-          `SELECT block_hash FROM block_headers
-            WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE`,
-          [input.deploymentId, r.from_block],
-        );
-        insist(
-          fromHdr.rowCount === 1 && fromHdr.rows[0]!.block_hash === r.from_block_hash,
-          "scan_range_boundary_mismatch",
-          `Canonical range start boundary mismatch at block ${r.from_block}`,
-          409,
-        );
-        const toHdr = await client.query<{ block_hash: string }>(
-          `SELECT block_hash FROM block_headers
-            WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE`,
-          [input.deploymentId, r.to_block],
-        );
-        insist(
-          toHdr.rowCount === 1 && toHdr.rows[0]!.block_hash === r.to_block_hash,
-          "scan_range_boundary_mismatch",
-          `Canonical range end boundary mismatch at block ${r.to_block}`,
-          409,
-        );
-
-        const from = BigInt(r.from_block);
-        const to = BigInt(r.to_block);
-        if (covered === null) {
-          if (from > startBlock) return null;
-          if (to < startBlock) continue;
-          covered = to;
-        } else if (from <= covered) {
-          throw new AggregateError(
-            "scan_range_overlap_detected",
-            `Overlapping canonical scan ranges detected at block ${from} <= ${covered}`,
-            409,
-          );
-        } else if (from === covered + 1n) {
-          covered = to;
-        } else {
-          break;
-        }
+      const inspection = await inspectCanonicalScanRangesInTx(client, input.deploymentId, contractAddr, startBlock);
+      if (!inspection.ok) {
+        throw new AggregateError(inspection.code, inspection.message, 409);
       }
-      return covered;
+      return inspection.covered;
     };
 
     const dirStart = BigInt(dep.directory_start_block);
