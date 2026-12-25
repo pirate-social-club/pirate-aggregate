@@ -125,6 +125,7 @@ CREATE TABLE projection_applied_events (
       'community_relisted',
       'community_config_updated',
       'proof_invalidated',
+      'proof_verifier_rotated',
       'proof_revoked',
       'post_revision_applied'
     )

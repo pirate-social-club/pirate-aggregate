@@ -38,10 +38,12 @@ import {
 } from "../packages/core/identity.ts";
 import {
   admitDeployment,
+  applyCommunityConfigAndRevocationsInTx,
   applyCommunityListingChangeInTx,
   applyDiscoveryDeltaChain,
   applyPostRevisionUpdateInTx,
   applyProofAuthorityInvalidationInTx,
+  applyProofVerifierRotationInTx,
   commitFencedHydration,
   commitSnapshotAttemptWithDeltaChain,
   invalidateCommunityDiscovery,
@@ -66,6 +68,7 @@ const CONFIG_HASH_C = `0x${"5".repeat(64)}` as Hex;
 const SONG_POST_A = `0x${"a".repeat(64)}` as Hex;
 const SONG_POST_B = `0x${"6".repeat(64)}` as Hex;
 const SONG_POST_C = `0x${"b".repeat(64)}` as Hex;
+const SONG_POST_Q = `0x${"7".repeat(63)}9` as Hex;
 const VIDEO_UUID_A = "550e8400-e29b-41d4-a716-446655440000";
 const VIDEO_UUID_OTHER = "660e8400-e29b-41d4-a716-446655440001";
 const EXPECTED_SONG_KEY_A = "0x1b314f4a89c1847b945863c8e37dfe08ac4c42035d2e16f0a0f9bca2a9e2bb78" as Hex;
@@ -81,6 +84,8 @@ const CONTROLLER_A = `0x${"9".repeat(40)}` as Address;
 const PUBLISHER_A = `0x${"8".repeat(40)}` as Address;
 const VERIFIER_LOWER = "0xabcdef0123456789abcdef0123456789abcdef01" as Address;
 const VERIFIER_MIXED = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01";
+const VERIFIER_ROTATED = "0x1234567890abcdef1234567890abcdef12345678" as Address;
+const PUBLISHER_B = `0x${"7".repeat(40)}` as Address;
 
 const NOW_MS = 1_766_660_405_000;
 const GEN_1 = "b9f44d0e-3f47-4a38-8d2e-9b4f1b0a1c7d";
@@ -368,7 +373,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
 
     const h = (n: number) => `0x${"1".repeat(62)}${n.toString(16).padStart(2, "0")}` as Hex;
     const orphanH105 = `0x${"e".repeat(64)}` as Hex;
-    for (let b = 100; b <= 106; b++) {
+    for (let b = 100; b <= 107; b++) {
       await pool.query(
         `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp)
          VALUES ($1,$2,$3,$4,$5)`,
@@ -376,30 +381,48 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       );
     }
     await pool.query(
-      `UPDATE deployments SET scanned_block = 106, scanned_block_hash = $2 WHERE deployment_id = $1`,
-      [dep6343.deploymentId, h(106)],
+      `UPDATE deployments SET scanned_block = 107, scanned_block_hash = $2 WHERE deployment_id = $1`,
+      [dep6343.deploymentId, h(107)],
     );
+    const txPostARev1 = `0x${"1".repeat(63)}a` as Hex;
+    const txPostBRev1 = `0x${"1".repeat(63)}b` as Hex;
+    const txPostQRev1 = `0x${"1".repeat(63)}c` as Hex;
     const txApplied = `0x${"9".repeat(64)}` as Hex;
     const txDelist2 = `0x${"8".repeat(64)}` as Hex;
     const txRelist104 = `0x${"6".repeat(64)}` as Hex;
     const txRelist106 = `0x${"7".repeat(64)}` as Hex;
     const txWeb2Inv = `0x${"5".repeat(64)}` as Hex;
+    const txWeb2Rot = `0x${"5".repeat(63)}1` as Hex;
     const txPostRev2 = `0x${"4".repeat(64)}` as Hex;
     const txUnsupported = `0x${"3".repeat(64)}` as Hex;
     const txPostRev3 = `0x${"2".repeat(64)}` as Hex;
     const txSongBRev2 = `0x${"1".repeat(64)}` as Hex;
+    const txSongCRev1 = `0x${"1".repeat(63)}d` as Hex;
+    const txSongQRev2 = `0x${"1".repeat(63)}e` as Hex;
+    const txCfgRev5 = `0x${"2".repeat(63)}5` as Hex;
+    const txCfgRev6 = `0x${"2".repeat(63)}6` as Hex;
+    const txCfgRev7 = `0x${"2".repeat(63)}7` as Hex;
     await pool.query(
       `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex)
        VALUES
+         ($1,$11,$18,$19,0,100,$20,0,$6,'[]'::jsonb,'0x'),
+         ($1,$11,$18,$21,0,100,$20,1,$6,'[]'::jsonb,'0x'),
+         ($1,$11,$18,$22,0,100,$20,2,$6,'[]'::jsonb,'0x'),
          ($1,$2,$3,$4,0,104,$5,0,$6,'[]'::jsonb,'0x'),
          ($1,$2,$7,$8,0,105,$3,0,$6,'[]'::jsonb,'0x'),
          ($1,$2,$7,$9,0,105,$3,1,$6,'[]'::jsonb,'0x'),
          ($1,$2,$7,$10,0,105,$3,2,$6,'[]'::jsonb,'0x'),
          ($1,$11,$7,$12,0,105,$3,3,$6,'[]'::jsonb,'0x'),
          ($1,$2,$7,$13,0,105,$3,4,$6,'[]'::jsonb,'0x'),
+         ($1,$2,$7,$23,0,105,$3,5,$6,'[]'::jsonb,'0x'),
          ($1,$2,$14,$15,0,106,$7,0,$6,'[]'::jsonb,'0x'),
          ($1,$11,$14,$16,0,106,$7,1,$6,'[]'::jsonb,'0x'),
-         ($1,$11,$14,$17,0,106,$7,2,$6,'[]'::jsonb,'0x')`,
+         ($1,$11,$14,$17,0,106,$7,2,$6,'[]'::jsonb,'0x'),
+         ($1,$11,$14,$24,0,106,$7,3,$6,'[]'::jsonb,'0x'),
+         ($1,$11,$25,$26,0,107,$14,0,$6,'[]'::jsonb,'0x'),
+         ($1,$2,$25,$27,0,107,$14,1,$6,'[]'::jsonb,'0x'),
+         ($1,$2,$25,$28,0,107,$14,2,$6,'[]'::jsonb,'0x'),
+         ($1,$2,$25,$29,0,107,$14,3,$6,'[]'::jsonb,'0x')`,
       [
         dep6343.deploymentId,
         dep6343.directory.address,
@@ -418,12 +441,26 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         txRelist106,
         txPostRev3,
         txSongBRev2,
+        h(100),
+        txPostARev1,
+        `0x${"0".repeat(64)}`,
+        txPostBRev1,
+        txPostQRev1,
+        txWeb2Rot,
+        txSongCRev1,
+        h(107),
+        txSongQRev2,
+        txCfgRev5,
+        txCfgRev6,
+        txCfgRev7,
       ],
     );
 
     // Seed an existing proof_authorities row (gen 1 at block 100) and existing songs:
-    // - SONG_POST_A: rev 1 ok + rev 2 pending (block 105) + rev 3 pending (block 106) for delayed hydration & recovery tests
-    // - SONG_POST_B: rev 1 ok + rev 2 already hydrated ok (block 106) for immediate hydration display switch test
+    // - SONG_POST_A: rev 1 ok (applied at 100) + rev 2 pending (105) + rev 3 pending (106)
+    // - SONG_POST_B: rev 1 ok (applied at 100) + rev 2 already hydrated ok (106)
+    // - SONG_POST_C: brand-new scanned song at 106 (not yet applied at served_block=105) for R6 High 2
+    // - SONG_POST_Q: rev 1 ok (applied at 100) + rev 2 pending (107) for R6 Blocking 1 publisher quarantine
     await pool.query(
       `INSERT INTO proof_authorities (deployment_id, proof_type, verifier, generation, invalidated_at, block_number)
        VALUES ($1,'web2',$2,1,1766600000,100)`,
@@ -438,6 +475,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       [dep6343.deploymentId, COMMUNITY_A, h(100), txRelist104, PUBLISHER_A, CONTROLLER_A, sha256Hex("https://community-a.example.invalid"), CONFIG_HASH_A],
     );
     const songKeyBTest2 = songKeyOf({ chainId: 6343, posts: dep6343.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_B });
+    const songKeyCTest2 = songKeyOf({ chainId: 6343, posts: dep6343.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_C });
+    const songKeyQTest2 = songKeyOf({ chainId: 6343, posts: dep6343.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_Q });
     await withTransaction(pool, async (client) => {
       await client.query(
         `INSERT INTO posts (
@@ -446,8 +485,22 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
            first_tx_index, first_log_index, first_block_ts
          ) VALUES
            ($1,$2,$3,$4,$5,'song',1,1,'ok',100,0,0,1766660400),
-           ($1,$2,$6,$7,$5,'song',1,1,'ok',100,0,1,1766660400)`,
-        [dep6343.deploymentId, COMMUNITY_A, SONG_POST_A, EXPECTED_SONG_KEY_A, AUTHOR_A, SONG_POST_B, songKeyBTest2],
+           ($1,$2,$6,$7,$5,'song',1,1,'ok',100,1,0,1766660400),
+           ($1,$2,$8,$9,$5,'song',1,NULL,'pending',106,3,0,1766660406),
+           ($1,$2,$10,$11,$5,'song',1,1,'ok',100,2,0,1766660400)`,
+        [
+          dep6343.deploymentId,
+          COMMUNITY_A,
+          SONG_POST_A,
+          EXPECTED_SONG_KEY_A,
+          AUTHOR_A,
+          SONG_POST_B,
+          songKeyBTest2,
+          SONG_POST_C,
+          songKeyCTest2,
+          SONG_POST_Q,
+          songKeyQTest2,
+        ],
       );
       await client.query(
         `INSERT INTO post_revisions (
@@ -457,14 +510,17 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
            ($1,$2,$3,1,1,100,$4,$5,0,0,'ipfs://bafy-r1',$6,'ok'),
            ($1,$2,$3,2,1,105,$7,$8,3,0,'ipfs://bafy-r2',$9,'pending'),
            ($1,$2,$3,3,1,106,$10,$11,1,0,'ipfs://bafy-r3',$12,'pending'),
-           ($1,$2,$13,1,1,100,$4,$5,0,1,'ipfs://bafy-b1',$6,'ok'),
-           ($1,$2,$13,2,1,106,$10,$14,2,0,'ipfs://bafy-b2',$9,'ok')`,
+           ($1,$2,$13,1,1,100,$4,$14,1,0,'ipfs://bafy-b1',$6,'ok'),
+           ($1,$2,$13,2,1,106,$10,$15,2,0,'ipfs://bafy-b2',$9,'ok'),
+           ($1,$2,$16,1,1,106,$10,$17,3,0,'ipfs://bafy-c1',$6,'pending'),
+           ($1,$2,$18,1,1,100,$4,$19,2,0,'ipfs://bafy-q1',$6,'ok'),
+           ($1,$2,$18,2,1,107,$20,$21,0,0,'ipfs://bafy-q2',$9,'pending')`,
         [
           dep6343.deploymentId,
           COMMUNITY_A,
           SONG_POST_A,
           h(100),
-          txRelist104,
+          txPostARev1,
           MANIFEST_HASH_SONG,
           h(105),
           txPostRev2,
@@ -473,7 +529,36 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           txPostRev3,
           AUDIO_HASH_SONG,
           SONG_POST_B,
+          txPostBRev1,
           txSongBRev2,
+          SONG_POST_C,
+          txSongCRev1,
+          SONG_POST_Q,
+          txPostQRev1,
+          h(107),
+          txSongQRev2,
+        ],
+      );
+      // Record canonical applied checkpoints for the baseline block-100 rev-1 songs.
+      await client.query(
+        `INSERT INTO projection_applied_events (
+           deployment_id, contract_address, block_hash, tx_hash, log_index,
+           block_number, tx_index, event_kind, community_id, target_id, effect_json, reconciliation_version
+         ) VALUES
+           ($1,$2,$3,$4,0,100,0,'post_revision_applied',$5,$6,'{"revision":"1"}'::jsonb,0),
+           ($1,$2,$3,$7,0,100,1,'post_revision_applied',$5,$8,'{"revision":"1"}'::jsonb,0),
+           ($1,$2,$3,$9,0,100,2,'post_revision_applied',$5,$10,'{"revision":"1"}'::jsonb,0)`,
+        [
+          dep6343.deploymentId,
+          dep6343.posts.address,
+          h(100),
+          txPostARev1,
+          COMMUNITY_A,
+          SONG_POST_A,
+          txPostBRev1,
+          SONG_POST_B,
+          txPostQRev1,
+          SONG_POST_Q,
         ],
       );
     });
@@ -815,6 +900,17 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           newGeneration: 2n,
           invalidatedAtSec: 1_766_660_405,
         });
+        // R6 Medium 4: ordinary verifier rotation in the SAME generation after invalidation
+        // updates proof_authorities.verifier -> VERIFIER_ROTATED while still allowing the
+        // original invalidation hold (txWeb2Inv) to clear via ordered rotation evidence!
+        await applyProofVerifierRotationInTx(ctx, {
+          blockHash: h(105),
+          txHash: txWeb2Rot,
+          logIndex: 0,
+          blockNumber: 105n,
+          proofType: "web2",
+          verifier: VERIFIER_ROTATED,
+        });
         const postUpdateRes = await applyPostRevisionUpdateInTx(ctx, {
           blockHash: h(105),
           txHash: txPostRev2,
@@ -861,6 +957,11 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       resolutions: [],
     });
     assert.equal(proofReplayApplied, false, "Identical proof invalidation replay (case-normalized verifier) must be a no-op");
+    assert.equal(
+      (await pool.query<{ verifier: string; generation: string }>(`SELECT verifier, generation FROM proof_authorities WHERE deployment_id = $1 AND proof_type = 'web2'`, [dep6343.deploymentId])).rows[0]?.verifier,
+      VERIFIER_ROTATED,
+      "Same-generation verifier rotation must remain installed after clearing invalidation hold",
+    );
     await assert.rejects(
       () =>
         publishSafeStateAndResolveHolds(pool, {
@@ -884,6 +985,72 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         }),
       (err: unknown) => err instanceof AggregateError && err.code === "conflicting_event_replay",
     );
+    // Tampering proof_authorities.verifier without an ordered rotation checkpoint blocks clearing a web2_invalidated hold!
+    const holdTamperedWeb2 = await recordAdverseHold(pool, {
+      deploymentId: dep6343.deploymentId,
+      scopeKind: "proof_type",
+      proofType: "web2",
+      reasonCode: "web2_invalidated",
+      observedBlockNumber: 105n,
+      observedBlockHash: h(105),
+      logIdentity: `${txWeb2Inv}:0`,
+    });
+    await pool.query(
+      `UPDATE proof_authorities SET verifier = $2 WHERE deployment_id = $1 AND proof_type = 'web2'`,
+      [dep6343.deploymentId, PUBLISHER_B],
+    );
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: 0n,
+          safeBlockNumber: 105n,
+          safeBlockHash: h(105),
+          resolutions: [
+            { holdId: holdTamperedWeb2.holdId, outcome: "applied", contractAddress: dep6343.directory.address, txHash: txWeb2Inv, logIndex: 0 },
+          ],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "hold_projection_not_applied",
+    );
+    await pool.query(
+      `UPDATE proof_authorities SET verifier = $2 WHERE deployment_id = $1 AND proof_type = 'web2'`,
+      [dep6343.deploymentId, VERIFIER_ROTATED],
+    );
+    // Delayed resolution of holdTamperedWeb2 succeeds once verifier matches ordered rotation evidence!
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: 0n,
+      safeBlockNumber: 105n,
+      safeBlockHash: h(105),
+      resolutions: [
+        { holdId: holdTamperedWeb2.holdId, outcome: "applied", contractAddress: dep6343.directory.address, txHash: txWeb2Inv, logIndex: 0 },
+      ],
+    });
+
+    // R6 High 2: Unfrozen early hydration of brand-new SONG_POST_C at scanned block 106 (ahead of served_block 105)
+    // stores hydration_state='ok' verification evidence WITHOUT promoting displayed_rev or recovery_state!
+    const earlySongCHydr = await commitFencedHydration(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: 0n,
+      expectedBlockHash: h(106),
+      expectedTxHash: txSongCRev1,
+      expectedLogIndex: 0,
+      communityId: COMMUNITY_A,
+      postId: SONG_POST_C,
+      revision: 1n,
+      hydrationState: "ok",
+      hydrationReason: null,
+    });
+    assert.equal(earlySongCHydr.applied, true);
+    assert.equal(earlySongCHydr.displayedRev, null, "Early hydration ahead of served_block must not display post");
+    assert.equal(earlySongCHydr.recoveryState, "pending");
+    const earlySongCRevState = (
+      await pool.query<{ hydration_state: string }>(
+        `SELECT hydration_state FROM post_revisions WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND revision = 1`,
+        [dep6343.deploymentId, COMMUNITY_A, SONG_POST_C],
+      )
+    ).rows[0]!;
+    assert.equal(earlySongCRevState.hydration_state, "ok", "Early hydration verification evidence must be persisted");
 
     // R5 High 3: SQL CHECK forbids recovery_state='ok' with stale displayed_rev < chain_latest_rev,
     // and delayed hydration transitions pending SONG_POST_A rev 2 -> displayed_rev=2, recovery_state='ok'!
@@ -1067,6 +1234,21 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         assert.equal(immSongB.displayedRev, 2n);
         assert.equal(immSongB.recoveryState, "ok");
 
+        // R6 High 2: Safe reduction of pre-hydrated first publication SONG_POST_C at block 106
+        // now selects displayed_rev=1 and recovery_state='ok' without another fetch!
+        const safeSongC = await applyPostRevisionUpdateInTx(ctx, {
+          blockHash: h(106),
+          txHash: txSongCRev1,
+          logIndex: 0,
+          blockNumber: 106n,
+          communityId: COMMUNITY_A,
+          postId: SONG_POST_C,
+          revision: 1n,
+        });
+        assert.equal(safeSongC.applied, true);
+        assert.equal(safeSongC.displayedRev, 1n);
+        assert.equal(safeSongC.recoveryState, "ok");
+
         const pendSongA3 = await applyPostRevisionUpdateInTx(ctx, {
           blockHash: h(106),
           txHash: txPostRev3,
@@ -1200,15 +1382,184 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(evaluatePostVisibility({ ...songVisBase, postId: SONG_POST_A, overlayPostId: SONG_POST_A, chainLatestRev: 3n, displayedRev: 2n, recoveryState: "recovered", overlayChainRev: 1n, overlayManifestSha256: MANIFEST_HASH_SONG }).visible, false, "Old rev-1 overlay must be denied when rev 2 is recovered");
     assert.equal(evaluatePostVisibility({ ...songVisBase, postId: SONG_POST_A, overlayPostId: SONG_POST_A, chainLatestRev: 3n, displayedRev: 2n, recoveryState: "ok" }).visible, false, "recoveryState='ok' must be denied when displayedRev < chainLatestRev");
 
-    // Clean up test-2 synthetic post & config_revision so Test 4 starts from a clean post table on 6343.
+    // R6 Blocking 1: Late hydration MUST NOT undo publisher quarantine (covering BOTH latest AND fallback candidates)!
+    // 1. Reduce SONG_POST_Q rev 2 (block 107, pending) and config rev 5 revoking PUBLISHER_A from block 107 inclusive.
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: 0n,
+      safeBlockNumber: 107n,
+      safeBlockHash: h(107),
+      applyReduction: async (ctx) => {
+        const qRev2 = await applyPostRevisionUpdateInTx(ctx, {
+          blockHash: h(107),
+          txHash: txSongQRev2,
+          logIndex: 0,
+          blockNumber: 107n,
+          communityId: COMMUNITY_A,
+          postId: SONG_POST_Q,
+          revision: 2n,
+        });
+        assert.equal(qRev2.displayedRev, null);
+        assert.equal(qRev2.recoveryState, "pending");
+
+        await applyCommunityConfigAndRevocationsInTx(ctx, {
+          blockHash: h(107),
+          txHash: txCfgRev5,
+          logIndex: 0,
+          blockNumber: 107n,
+          communityId: COMMUNITY_A,
+          configRevision: 5n,
+          publisher: PUBLISHER_B,
+          controller: CONTROLLER_A,
+          originUrl: "https://community-a.example.invalid",
+          originSha256: sha256Hex("https://community-a.example.invalid"),
+          manifestUri: "ipfs://bafy-cfg5",
+          manifestSha256: CONFIG_HASH_B,
+          rawManifestBytes: new Uint8Array([123, 125]),
+          validationState: "ok",
+          revocations: [{ publisher: PUBLISHER_A, fromBlock: 107n }],
+        });
+      },
+      resolutions: [],
+    });
+    const qAfterRevokeLatest = (
+      await pool.query<{ displayed_rev: string | null; recovery_state: string }>(
+        `SELECT displayed_rev, recovery_state FROM posts WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
+        [dep6343.deploymentId, COMMUNITY_A, SONG_POST_Q],
+      )
+    ).rows[0]!;
+    assert.equal(qAfterRevokeLatest.displayed_rev, "1", "Unrevoked fallback rev 1 (block 100 < 107) must be recovered");
+    assert.equal(qAfterRevokeLatest.recovery_state, "recovered");
+
+    // 2. Late worker finishes old rev-2 hydration job with 'ok' -> MUST NOT clear quarantine or select rev 2!
+    const lateQHydr = await commitFencedHydration(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: 0n,
+      expectedBlockHash: h(107),
+      expectedTxHash: txSongQRev2,
+      expectedLogIndex: 0,
+      communityId: COMMUNITY_A,
+      postId: SONG_POST_Q,
+      revision: 2n,
+      hydrationState: "ok",
+      hydrationReason: null,
+    });
+    assert.equal(lateQHydr.applied, true);
+    assert.equal(lateQHydr.displayedRev, 1n, "Late worker completion must never undo publisher quarantine of rev 2");
+    assert.equal(lateQHydr.recoveryState, "recovered");
+    assert.equal(
+      (await pool.query<{ quarantined: boolean }>(`SELECT quarantined FROM post_revisions WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND revision = 2`, [dep6343.deploymentId, COMMUNITY_A, SONG_POST_Q])).rows[0]?.quarantined,
+      true,
+    );
+    assert.equal(
+      evaluatePostVisibility({ ...songVisBase, postId: SONG_POST_Q, overlayPostId: SONG_POST_Q, chainLatestRev: 2n, displayedRev: 1n, displayedManifestSha256: MANIFEST_HASH_SONG, recoveryState: "recovered", overlayChainRev: 2n, overlayManifestSha256: ARTWORK_HASH_SONG }).visible,
+      false,
+      "Rev-2 overlay must be denied while rev 2 is quarantined and rev 1 is recovered",
+    );
+
+    // 3. Cumulative revocation extended down to block 100 inclusive quarantines BOTH latest rev 2 AND fallback rev 1!
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: 0n,
+      safeBlockNumber: 107n,
+      safeBlockHash: h(107),
+      applyReduction: async (ctx) => {
+        await applyCommunityConfigAndRevocationsInTx(ctx, {
+          blockHash: h(107),
+          txHash: txCfgRev6,
+          logIndex: 0,
+          blockNumber: 107n,
+          communityId: COMMUNITY_A,
+          configRevision: 6n,
+          publisher: PUBLISHER_B,
+          controller: CONTROLLER_A,
+          originUrl: "https://community-a.example.invalid",
+          originSha256: sha256Hex("https://community-a.example.invalid"),
+          manifestUri: "ipfs://bafy-cfg6",
+          manifestSha256: CONFIG_HASH_C,
+          rawManifestBytes: new Uint8Array([123, 125]),
+          validationState: "ok",
+          revocations: [{ publisher: PUBLISHER_A, fromBlock: 100n }],
+        });
+      },
+      resolutions: [],
+    });
+    const qAfterRevokeFallback = (
+      await pool.query<{ displayed_rev: string | null; recovery_state: string }>(
+        `SELECT displayed_rev, recovery_state FROM posts WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
+        [dep6343.deploymentId, COMMUNITY_A, SONG_POST_Q],
+      )
+    ).rows[0]!;
+    assert.equal(qAfterRevokeFallback.displayed_rev, null, "Revoking fallback candidate publisher at block 100 must clear displayed_rev");
+    assert.equal(qAfterRevokeFallback.recovery_state, "quarantined");
+    const lateQFallbackHydr = await commitFencedHydration(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: 0n,
+      expectedBlockHash: h(100),
+      expectedTxHash: txPostQRev1,
+      expectedLogIndex: 0,
+      communityId: COMMUNITY_A,
+      postId: SONG_POST_Q,
+      revision: 1n,
+      hydrationState: "ok",
+      hydrationReason: null,
+    });
+    assert.equal(lateQFallbackHydr.displayedRev, null);
+    assert.equal(lateQFallbackHydr.recoveryState, "quarantined");
+
+    // Attempting to narrow a prior revocation (100 -> 105) is rejected cleanly.
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: 0n,
+          safeBlockNumber: 107n,
+          safeBlockHash: h(107),
+          applyReduction: async (ctx) => {
+            await applyCommunityConfigAndRevocationsInTx(ctx, {
+              blockHash: h(107),
+              txHash: txCfgRev7,
+              logIndex: 0,
+              blockNumber: 107n,
+              communityId: COMMUNITY_A,
+              configRevision: 7n,
+              publisher: PUBLISHER_B,
+              controller: CONTROLLER_A,
+              originUrl: "https://community-a.example.invalid",
+              originSha256: sha256Hex("https://community-a.example.invalid"),
+              manifestUri: "ipfs://bafy-cfg7",
+              manifestSha256: CONFIG_HASH_A,
+              rawManifestBytes: new Uint8Array([123, 125]),
+              validationState: "ok",
+              revocations: [{ publisher: PUBLISHER_A, fromBlock: 105n }],
+            });
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "non_cumulative_publisher_revocations",
+    );
+
+    // Clean up test-2 synthetic posts, revocations, configs, authorities, and restore COMMUNITY_A baseline for Test 3.
     await withTransaction(pool, async (client) => {
+      await client.query(`DELETE FROM publisher_revocations WHERE deployment_id = $1`, [dep6343.deploymentId]);
       await client.query(`DELETE FROM post_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
       await client.query(`DELETE FROM posts WHERE deployment_id = $1`, [dep6343.deploymentId]);
       await client.query(`DELETE FROM config_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
       await client.query(`DELETE FROM proof_authorities WHERE deployment_id = $1`, [dep6343.deploymentId]);
+      await client.query(`DELETE FROM projection_applied_events WHERE deployment_id = $1`, [dep6343.deploymentId]);
+      await client.query(
+        `UPDATE communities
+            SET config_revision = 4,
+                config_sha256 = $3,
+                publisher = $4,
+                controller = $5,
+                policy_state = 'ok'
+          WHERE deployment_id = $1 AND community_id = $2`,
+        [dep6343.deploymentId, COMMUNITY_A, CONFIG_HASH_A, PUBLISHER_A, CONTROLLER_A],
+      );
     });
 
-    // Reject a late lower canonical head (101 after 106) and wrong expectedReconciliationVersion!
+    // Reject a late lower canonical head (101 after 107) and wrong expectedReconciliationVersion!
     await assert.rejects(
       () =>
         publishSafeStateAndResolveHolds(pool, {
@@ -1225,8 +1576,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
           expectedReconciliationVersion: 99n,
-          safeBlockNumber: 106n,
-          safeBlockHash: h(106),
+          safeBlockNumber: 107n,
+          safeBlockHash: h(107),
           resolutions: [],
         }),
       (err: unknown) => err instanceof AggregateError && err.code === "reconciliation_version_mismatch",
@@ -3221,6 +3572,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         [dep6343.deploymentId, COMMUNITY_A, SONG_POST_A, String(baseB + 7), h7New, txNew, MANIFEST_HASH_SONG],
       );
     });
+    // R6 High 2: While frozen AND served_block (baseB+3) < baseB+7, replacement hydration stores
+    // verification evidence ('ok') in post_revisions without selecting displayed_rev ahead of safe publication!
     const replacedHydr = await commitFencedHydration(pool, {
       deploymentId: dep6343.deploymentId,
       expectedReconciliationVersion: rolled.reconciliationVersion,
@@ -3234,23 +3587,37 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       hydrationReason: null,
     });
     assert.equal(replacedHydr.applied, true);
-    assert.equal(replacedHydr.displayedRev, 1n);
-    assert.equal(replacedHydr.recoveryState, "ok");
+    assert.equal(replacedHydr.displayedRev, null, "Frozen/unpublished block baseB+7 must not become displayed");
+    assert.equal(replacedHydr.recoveryState, "pending");
+    assert.equal(
+      (await pool.query<{ hydration_state: string }>(`SELECT hydration_state FROM post_revisions WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND revision = 1`, [dep6343.deploymentId, COMMUNITY_A, SONG_POST_A])).rows[0]?.hydration_state,
+      "ok",
+    );
 
-    // R5 High 4: Orphaned relist rollback restores surviving delist & revision so a different canonical event
-    // at the same listing_revision (4) succeeds cleanly after recovery!
+    // R5 High 4 + R6 High 3 + R6 Medium 4:
+    // Verify rollback restores:
+    // - surviving community listing (delist rev 3) so a different replacement event at rev 4 applies cleanly;
+    // - surviving proof authority including ordered same-generation verifier rotation (VERIFIER_ROTATED at baseB+5);
+    // - surviving verified song revision 2 (SONG_POST_B) returning immediately to displayed_rev=2, recovery_state='ok'
+    //   without another worker fetch when orphaned rev 3 at baseB+6 is rewound!
     const txDelist3B = `0x${"d".repeat(63)}3` as Hex;
     const txRelist4B = `0x${"d".repeat(63)}4` as Hex;
     const h6Replacement = `0x${"4".repeat(62)}06` as Hex;
     const txReplacement4B = `0x${"d".repeat(63)}5` as Hex;
+    const txWeb2InvB5 = `0x${"d".repeat(63)}6` as Hex;
+    const txWeb2RotB5 = `0x${"d".repeat(63)}7` as Hex;
+    const txWeb2RotB6 = `0x${"d".repeat(63)}8` as Hex;
+    const txSongB4Rev1 = `0x${"e".repeat(63)}1` as Hex;
+    const txSongB4Rev2 = `0x${"e".repeat(63)}2` as Hex;
+    const txSongB4Rev3 = `0x${"e".repeat(63)}3` as Hex;
     await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
        VALUES
-         ($1,$2,$3,$4,$5,$6,1),
-         ($1,$2,$7,$7,$8,$8,1),
-         ($1,$9,$10,$4,$11,$6,0),
-         ($1,$9,$7,$7,$8,$8,0)`,
+         ($1,$2,$3,$4,$5,$6,3),
+         ($1,$2,$7,$7,$8,$8,2),
+         ($1,$9,$10,$4,$11,$6,2),
+         ($1,$9,$7,$7,$8,$8,1)`,
       [
         dep6343.deploymentId,
         dep6343.directory.address,
@@ -3268,8 +3635,14 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     await pool.query(
       `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex, canonical)
        VALUES
+         ($1,$11,$12,$13,0,$14,$15,0,$7,'[]'::jsonb,'0x',TRUE),
          ($1,$2,$3,$4,0,$5,$6,0,$7,'[]'::jsonb,'0x',TRUE),
-         ($1,$2,$8,$9,0,$10,$3,0,$7,'[]'::jsonb,'0x',TRUE)`,
+         ($1,$2,$3,$16,0,$5,$6,1,$7,'[]'::jsonb,'0x',TRUE),
+         ($1,$2,$3,$17,0,$5,$6,2,$7,'[]'::jsonb,'0x',TRUE),
+         ($1,$11,$3,$18,0,$5,$6,3,$7,'[]'::jsonb,'0x',TRUE),
+         ($1,$2,$8,$9,0,$10,$3,0,$7,'[]'::jsonb,'0x',TRUE),
+         ($1,$2,$8,$19,0,$10,$3,1,$7,'[]'::jsonb,'0x',TRUE),
+         ($1,$11,$8,$20,0,$10,$3,2,$7,'[]'::jsonb,'0x',TRUE)`,
       [
         dep6343.deploymentId,
         dep6343.directory.address,
@@ -3281,8 +3654,71 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         hb(6),
         txRelist4B,
         String(baseB + 6),
+        dep6343.posts.address,
+        hb(3),
+        txSongB4Rev1,
+        String(baseB + 3),
+        hb(2),
+        txWeb2InvB5,
+        txWeb2RotB5,
+        txSongB4Rev2,
+        txWeb2RotB6,
+        txSongB4Rev3,
       ],
     );
+    const skBTest4 = songKeyOf({ chainId: 6343, posts: dep6343.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_B });
+    await withTransaction(pool, async (client) => {
+      await client.query(
+        `INSERT INTO posts (
+           deployment_id, community_id, post_id, song_key, author_id, kind,
+           chain_latest_rev, displayed_rev, recovery_state, first_block_number,
+           first_tx_index, first_log_index, first_block_ts
+         ) VALUES ($1,$2,$3,$4,$5,'song',1,1,'ok',$6,0,0,1766660003)`,
+        [dep6343.deploymentId, COMMUNITY_A, SONG_POST_B, skBTest4, AUTHOR_A, String(baseB + 3)],
+      );
+      await client.query(
+        `INSERT INTO post_revisions (
+           deployment_id, community_id, post_id, revision, config_revision, block_number,
+           block_hash, tx_hash, tx_index, log_index, manifest_uri, manifest_sha256, hydration_state
+         ) VALUES
+           ($1,$2,$3,1,1,$4,$5,$6,0,0,'ipfs://bafy-4b1',$7,'ok'),
+           ($1,$2,$3,2,1,$8,$9,$10,3,0,'ipfs://bafy-4b2',$11,'ok'),
+           ($1,$2,$3,3,1,$12,$13,$14,2,0,'ipfs://bafy-4b3',$15,'pending')`,
+        [
+          dep6343.deploymentId,
+          COMMUNITY_A,
+          SONG_POST_B,
+          String(baseB + 3),
+          hb(3),
+          txSongB4Rev1,
+          MANIFEST_HASH_SONG,
+          String(baseB + 5),
+          hb(5),
+          txSongB4Rev2,
+          ARTWORK_HASH_SONG,
+          String(baseB + 6),
+          hb(6),
+          txSongB4Rev3,
+          AUDIO_HASH_SONG,
+        ],
+      );
+      await client.query(
+        `INSERT INTO projection_applied_events (
+           deployment_id, contract_address, block_hash, tx_hash, log_index,
+           block_number, tx_index, event_kind, community_id, target_id, effect_json, reconciliation_version
+         ) VALUES ($1,$2,$3,$4,0,$5,0,'post_revision_applied',$6,$7,'{"revision":"1"}'::jsonb,$8)`,
+        [
+          dep6343.deploymentId,
+          dep6343.posts.address,
+          hb(3),
+          txSongB4Rev1,
+          String(baseB + 3),
+          COMMUNITY_A,
+          SONG_POST_B,
+          rolled.reconciliationVersion.toString(),
+        ],
+      );
+    });
     await pool.query(
       `UPDATE deployments
           SET freeze_reason = NULL,
@@ -3307,6 +3743,35 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           listed: false,
           listingRevision: 3n,
         });
+        await applyProofAuthorityInvalidationInTx(ctx, {
+          blockHash: hb(5),
+          txHash: txWeb2InvB5,
+          logIndex: 0,
+          blockNumber: BigInt(baseB + 5),
+          proofType: "web2",
+          verifier: VERIFIER_LOWER,
+          newGeneration: 2n,
+          invalidatedAtSec: 1_766_660_005,
+        });
+        await applyProofVerifierRotationInTx(ctx, {
+          blockHash: hb(5),
+          txHash: txWeb2RotB5,
+          logIndex: 0,
+          blockNumber: BigInt(baseB + 5),
+          proofType: "web2",
+          verifier: VERIFIER_ROTATED,
+        });
+        const songB2 = await applyPostRevisionUpdateInTx(ctx, {
+          blockHash: hb(5),
+          txHash: txSongB4Rev2,
+          logIndex: 0,
+          blockNumber: BigInt(baseB + 5),
+          communityId: COMMUNITY_A,
+          postId: SONG_POST_B,
+          revision: 2n,
+        });
+        assert.equal(songB2.displayedRev, 2n);
+        assert.equal(songB2.recoveryState, "ok");
       },
       resolutions: [],
     });
@@ -3325,6 +3790,25 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           listed: true,
           listingRevision: 4n,
         });
+        await applyProofVerifierRotationInTx(ctx, {
+          blockHash: hb(6),
+          txHash: txWeb2RotB6,
+          logIndex: 0,
+          blockNumber: BigInt(baseB + 6),
+          proofType: "web2",
+          verifier: PUBLISHER_B,
+        });
+        const songB3 = await applyPostRevisionUpdateInTx(ctx, {
+          blockHash: hb(6),
+          txHash: txSongB4Rev3,
+          logIndex: 0,
+          blockNumber: BigInt(baseB + 6),
+          communityId: COMMUNITY_A,
+          postId: SONG_POST_B,
+          revision: 3n,
+        });
+        assert.equal(songB3.displayedRev, null);
+        assert.equal(songB3.recoveryState, "pending");
       },
       resolutions: [],
     });
@@ -3352,6 +3836,24 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     ).rows[0]!;
     assert.equal(commAfterRewind.listed_at_block, false, "Rollback must restore surviving delist state");
     assert.equal(commAfterRewind.listing_revision, "3", "Rollback must restore surviving listing_revision=3");
+    const authAfterRewind = (
+      await pool.query<{ verifier: string; generation: string; block_number: string }>(
+        `SELECT verifier, generation, block_number FROM proof_authorities WHERE deployment_id = $1 AND proof_type = 'web2'`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(authAfterRewind.verifier, VERIFIER_ROTATED, "R6 Medium 4: rollback must preserve surviving ordered verifier rotation at baseB+5");
+    assert.equal(authAfterRewind.generation, "2");
+    assert.equal(authAfterRewind.block_number, String(baseB + 5));
+    const songBAfterRewind = (
+      await pool.query<{ chain_latest_rev: string; displayed_rev: string | null; recovery_state: string }>(
+        `SELECT chain_latest_rev, displayed_rev, recovery_state FROM posts WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
+        [dep6343.deploymentId, COMMUNITY_A, SONG_POST_B],
+      )
+    ).rows[0]!;
+    assert.equal(songBAfterRewind.chain_latest_rev, "2", "R6 High 3: rewinding rev 3 must restore surviving applied rev 2");
+    assert.equal(songBAfterRewind.displayed_rev, "2", "R6 High 3: verified rev 2 must immediately return to displayed without another fetch");
+    assert.equal(songBAfterRewind.recovery_state, "ok");
 
     // Resume on a replacement canonical block baseB+6 with a different canonical log at the same listing_revision=4!
     await pool.query(
@@ -3415,7 +3917,65 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(commAfterReplacement.listed_at_block, true);
     assert.equal(commAfterReplacement.listing_revision, "4");
 
+    // R6 High 3 (lagging served head): when nextServed (baseB+4) < nextScanned (baseB+5),
+    // rollback MUST reselect against surviving applied rev 1 at baseB+3, NOT advance to scanned rev 2 at baseB+5!
+    await pool.query(
+      `UPDATE deployments
+          SET freeze_reason = NULL,
+              scanned_block = $2, scanned_block_hash = $3,
+              reconciled_block = $4, reconciled_block_hash = $5, reconciled_block_ts = 1766660004,
+              served_block = $4, served_block_hash = $5, served_block_ts = 1766660004
+        WHERE deployment_id = $1`,
+      [dep6343.deploymentId, String(baseB + 6), h6Replacement, String(baseB + 4), hb(4)],
+    );
+    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await pool.query(
+      `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
+       VALUES
+         ($1,$2,$3,$4,$5,$6,3),
+         ($1,$7,$8,$4,$9,$6,2)`,
+      [
+        dep6343.deploymentId,
+        dep6343.directory.address,
+        String(dirStartBlk),
+        String(baseB + 5),
+        hDirStart,
+        hb(5),
+        dep6343.posts.address,
+        String(baseB),
+        hb(0),
+      ],
+    );
+    const rolledLagging = await rollbackDeploymentToAncestor(pool, {
+      deploymentId: dep6343.deploymentId,
+      ancestorBlockNumber: BigInt(baseB + 5),
+      ancestorBlockHash: hb(5),
+      freezeReason: "lagging_served_reorg",
+    });
+    assert.equal(rolledLagging.scannedBlock, BigInt(baseB + 5));
+    assert.equal(rolledLagging.servedBlock, BigInt(baseB + 4));
+    assert.equal(
+      (await pool.query(`SELECT 1 FROM post_revisions WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND revision = 2`, [dep6343.deploymentId, COMMUNITY_A, SONG_POST_B])).rowCount,
+      1,
+      "Scanned rev 2 at baseB+5 <= nextScanned remains in post_revisions",
+    );
+    const songBLagging = (
+      await pool.query<{ chain_latest_rev: string; displayed_rev: string | null; recovery_state: string }>(
+        `SELECT chain_latest_rev, displayed_rev, recovery_state FROM posts WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
+        [dep6343.deploymentId, COMMUNITY_A, SONG_POST_B],
+      )
+    ).rows[0]!;
+    assert.equal(songBLagging.chain_latest_rev, "1", "Lagging served head rollback must not advance chain_latest_rev to unapplied scanned rev 2");
+    assert.equal(songBLagging.displayed_rev, "1");
+    assert.equal(songBLagging.recovery_state, "ok");
+
     // Crossing-range rollback rewinds to proven contiguous coverage baseB+2.
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,$2,$3,$4,1766660006,TRUE)
+       ON CONFLICT (deployment_id, block_hash) DO UPDATE SET canonical = TRUE`,
+      [dep6343.deploymentId, String(baseB + 6), h6Replacement, hb(5)],
+    );
     await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
