@@ -37,7 +37,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Verify specification JSON blocks, deployment config, and ruleset
+      - name: Verify specification JSON blocks, full deployment registry, and ruleset
         run: |
           python3 - <<'PY'
           import hashlib, json, re, pathlib
@@ -46,7 +46,7 @@ jobs:
           blocks = [json.loads(m.group(1)) for m in re.finditer(r"```json\n(.*?)\n```", spec, re.S)]
           assert len(blocks) == 4, f"expected 4 json blocks in docs/SPEC.md, got {len(blocks)}"
           cfg = json.loads(pathlib.Path("config/deployments.v1.json").read_text(encoding="utf-8"))
-          assert cfg["deployments"][0] == blocks[0]["deployments"][0]
+          assert cfg == blocks[0], "config/deployments.v1.json must match Section 3 registry completely"
           vid_obj = {
               "communityId": blocks[1]["binding"]["communityId"],
               "mediaId": blocks[1]["posts"][1]["videoUuid"],
@@ -59,13 +59,14 @@ jobs:
           ruleset = json.loads(pathlib.Path(".github/main-ruleset.json").read_text(encoding="utf-8"))
           assert ruleset["bypass_actors"] == []
           assert ruleset["enforcement"] == "active"
-          print("spec and deployment config checks passed")
+          print("spec and full deployment registry checks passed")
           PY
       - name: Install dependencies
         run: npm install --no-audit --no-fund
       - name: Typecheck
         run: npm run typecheck
-      - name: Run PostgreSQL 17 integration suite
+      - name: Run isolated PostgreSQL 17 integration suite
         env:
           DATABASE_URL: postgres://pirate:pirate_test_password@127.0.0.1:5432/pirate_aggregate_test
+          PIRATE_AGGREGATE_TEST_SCHEMA_ALLOWED: "1"
         run: npm test

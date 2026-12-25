@@ -13,6 +13,11 @@ import {
   sha256Hex,
 } from "./identity.ts";
 
+export const MAX_PRODUCTION_SAFE_AGE_SECONDS = 600;
+export const MAX_PRODUCTION_WATCHER_STALE_SECONDS = 30;
+export const MAX_PRODUCTION_LOCAL_GRANT_SECONDS = 30;
+export const MAX_PRODUCTION_POLL_INTERVAL_SECONDS = 30;
+
 export interface DirectoryPin {
   readonly contract: "CommunityDirectoryV3";
   readonly address: Address;
@@ -60,22 +65,15 @@ export interface DeploymentRegistry {
   readonly deployments: readonly DeploymentConfigEntry[];
 }
 
-export interface RegistryValidationOptions {
-  /**
-   * Isolated test-only escape hatch allowing simulated non-6343 enabled deployments
-   * (SPEC.md Section 10). Never set in production runtimes.
-   */
-  readonly allowNon6343ForIsolatedTest?: boolean;
-}
-
 const DEPLOYMENT_ID_RE = /^[a-z0-9][a-z0-9-]{2,63}$/;
 
-export function parseDeploymentRegistry(
-  raw: string | Uint8Array | unknown,
-  options: RegistryValidationOptions = {},
-): DeploymentRegistry {
-  const parsed =
-    typeof raw === "string" || raw instanceof Uint8Array ? parseStrictJson(raw, 256 * 1024) : raw;
+/**
+ * Production deployment registry parser.
+ * Strictly enforces MegaETH testnet 6343 (isTestnet: true) as the only enabled
+ * chain in v1 and enforces SPEC.md freshness ceilings. No simulation switch exists here.
+ */
+export function parseDeploymentRegistry(raw: string | Uint8Array): DeploymentRegistry {
+  const parsed = parseStrictJson(raw, 256 * 1024);
   const root = requireExactKeys(parsed, ["schema", "deployments"], "deployment registry");
   insist(
     root.schema === "pirate.aggregate-deployments/1",
@@ -112,7 +110,15 @@ export function parseDeploymentRegistry(
         ["deploymentId", "enabled", "networkLabel", "isTestnet", "chainId", "note"],
         `reserved deployment ${item.deploymentId}`,
       );
-      insist(typeof reserved.note === "string" && reserved.note.length > 0 && reserved.note.length <= 512, "invalid_note", "Reserved deployment requires note");
+      insist(
+        typeof reserved.note === "string" && reserved.note.length > 0 && reserved.note.length <= 512,
+        "invalid_note",
+        "Reserved deployment requires note",
+      );
+      if (chainId === 4326) {
+        insist(item.isTestnet === false, "invalid_network_classification", "Chain 4326 must have isTestnet=false");
+        insist(!/testnet/i.test(item.networkLabel), "invalid_network_label", "Mainnet 4326 label must not advertise testnet");
+      }
       deployments.push({
         deploymentId: item.deploymentId,
         enabled: false,
@@ -124,13 +130,21 @@ export function parseDeploymentRegistry(
       continue;
     }
 
-    if (!options.allowNon6343ForIsolatedTest) {
-      insist(
-        chainId === 6343,
-        "unauthorized_chain_enabled",
-        `Chain ${chainId} is not authorized in production v1 (only MegaETH testnet 6343 is enabled)`,
-      );
-    }
+    insist(
+      chainId === 6343,
+      "unauthorized_chain_enabled",
+      `Chain ${chainId} is not authorized in production v1 (only MegaETH testnet 6343 is enabled)`,
+    );
+    insist(
+      item.isTestnet === true,
+      "invalid_network_classification",
+      "MegaETH testnet 6343 must declare isTestnet=true",
+    );
+    insist(
+      /testnet/i.test(item.networkLabel) && !/mainnet/i.test(item.networkLabel),
+      "invalid_network_label",
+      "MegaETH testnet 6343 networkLabel must clearly identify testnet and not mainnet",
+    );
 
     const admitted = requireExactKeys(
       item,
@@ -178,8 +192,8 @@ export function parseDeploymentRegistry(
       deploymentId: item.deploymentId,
       enabled: true,
       networkLabel: item.networkLabel,
-      isTestnet: item.isTestnet,
-      chainId,
+      isTestnet: true,
+      chainId: 6343,
       genesisHash: requireBytes32(admitted.genesisHash, "genesisHash"),
       directory: {
         contract: "CommunityDirectoryV3",
@@ -195,10 +209,30 @@ export function parseDeploymentRegistry(
         deploymentBlock: postsStart,
         runtimeHash: requireBytes32(postsObj.runtimeHash, "posts.runtimeHash"),
       },
-      maxSafeBlockAgeSeconds: requireFiniteInt(admitted.maxSafeBlockAgeSeconds, 1, 86400, "maxSafeBlockAgeSeconds"),
-      maxWatcherStaleSeconds: requireFiniteInt(admitted.maxWatcherStaleSeconds, 1, 300, "maxWatcherStaleSeconds"),
-      maxLocalGrantAgeSeconds: requireFiniteInt(admitted.maxLocalGrantAgeSeconds, 1, 30, "maxLocalGrantAgeSeconds"),
-      pollIntervalSeconds: requireFiniteInt(admitted.pollIntervalSeconds, 1, 60, "pollIntervalSeconds"),
+      maxSafeBlockAgeSeconds: requireFiniteInt(
+        admitted.maxSafeBlockAgeSeconds,
+        1,
+        MAX_PRODUCTION_SAFE_AGE_SECONDS,
+        "maxSafeBlockAgeSeconds",
+      ),
+      maxWatcherStaleSeconds: requireFiniteInt(
+        admitted.maxWatcherStaleSeconds,
+        1,
+        MAX_PRODUCTION_WATCHER_STALE_SECONDS,
+        "maxWatcherStaleSeconds",
+      ),
+      maxLocalGrantAgeSeconds: requireFiniteInt(
+        admitted.maxLocalGrantAgeSeconds,
+        1,
+        MAX_PRODUCTION_LOCAL_GRANT_SECONDS,
+        "maxLocalGrantAgeSeconds",
+      ),
+      pollIntervalSeconds: requireFiniteInt(
+        admitted.pollIntervalSeconds,
+        1,
+        MAX_PRODUCTION_POLL_INTERVAL_SECONDS,
+        "pollIntervalSeconds",
+      ),
     });
   }
 

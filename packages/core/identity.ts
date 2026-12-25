@@ -27,6 +27,8 @@ export const HEX_BYTES32_RE = /^0x[0-9a-f]{64}$/;
 export const GIT_COMMIT_RE = /^[0-9a-f]{40}$/;
 export const LOWER_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const LOWER_UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const UINT64_DECIMAL_RE = /^(?:0|[1-9][0-9]{0,19})$/;
 export const MAX_UINT64 = 18446744073709551615n;
 export const LIVE_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,80}$/;
@@ -54,6 +56,15 @@ export function requireLowerUuid(value: unknown, label = "uuid"): string {
     typeof value === "string" && LOWER_UUID_RE.test(value),
     "invalid_uuid",
     `Invalid lowercase UUID ${label}`,
+  );
+  return value;
+}
+
+export function requireUuidV4(value: unknown, label = "generation"): string {
+  insist(
+    typeof value === "string" && LOWER_UUID_V4_RE.test(value),
+    "invalid_uuid_v4",
+    `Invalid lowercase UUID v4 ${label}`,
   );
   return value;
 }
@@ -86,6 +97,10 @@ export function requireFiniteInt(
   return value;
 }
 
+/**
+ * Canonical HTTPS origin on default port 443 only (no custom ports, no userinfo,
+ * no path/query/fragment, valid DNS hostname).
+ */
 export function requireCanonicalHttpsOrigin(value: unknown, label = "origin"): string {
   insist(
     typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\s\\]/.test(value),
@@ -98,16 +113,57 @@ export function requireCanonicalHttpsOrigin(value: unknown, label = "origin"): s
   } catch {
     throw new AggregateError("invalid_origin", `Unparseable HTTPS ${label}`);
   }
+  const labels = url.hostname.split(".");
+  const validDns =
+    url.hostname.length <= 253 &&
+    labels.length >= 2 &&
+    /^[a-z]/.test(labels.at(-1)!) &&
+    labels.every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part));
   insist(
     url.protocol === "https:" &&
+      url.port === "" &&
       !url.username &&
       !url.password &&
       url.origin === value &&
-      url.hostname.length > 0,
+      validDns,
     "invalid_origin",
-    `Non-canonical HTTPS ${label}`,
+    `Non-canonical HTTPS ${label} (default port 443 DNS origin required)`,
   );
   return url.origin;
+}
+
+/**
+ * Exact community reportUrl validator matching pirate-operators packages/community/public-report.ts:
+ * HTTPS DNS destination with simple unescaped paths, no queries/fragments/userinfo/dot-segments,
+ * <= 2048 chars, returning the normalized URL string.
+ */
+export function normalizePublicReportUrl(value: unknown): string {
+  insist(
+    typeof value === "string" &&
+      value.length > 0 &&
+      value.length <= 2048 &&
+      /^https:\/\/[a-z0-9.-]+(?::[0-9]+)?(?:\/[a-z0-9._~-]*)*$/i.test(value) &&
+      !value.split("/").some((part) => part === "." || part === ".."),
+    "invalid_report_url",
+    "Invalid public reportUrl",
+  );
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new AggregateError("invalid_report_url", "Unparseable public reportUrl");
+  }
+  const labels = url.hostname.split(".");
+  insist(
+    url.hostname.length <= 253 &&
+      labels.length >= 2 &&
+      /^[a-z]/.test(labels.at(-1)!) &&
+      labels.every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)) &&
+      url.href.length <= 2048,
+    "invalid_report_url",
+    "Invalid DNS hostname in public reportUrl",
+  );
+  return url.href;
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -226,13 +282,23 @@ export function liveVersionOf(input: LiveVersionInput): Hex {
 }
 
 /**
- * Strict JSON parser enforcing a raw UTF-8 byte cap and rejecting duplicate keys
- * at any nesting depth before delegating decoding to JSON.parse.
+ * Strict wire JSON parser enforcing a raw UTF-8 byte cap, valid UTF-8 decoding,
+ * and duplicate-key rejection (including escaped duplicate keys) at any depth.
  */
 export function parseStrictJson(raw: string | Uint8Array, maxBytes = 1024 * 1024): unknown {
+  insist(
+    typeof raw === "string" || raw instanceof Uint8Array,
+    "invalid_raw_json_input",
+    "Strict JSON parser requires raw UTF-8 string or Uint8Array bytes",
+  );
   const bytes = typeof raw === "string" ? Buffer.from(raw, "utf8") : raw;
   insist(bytes.byteLength <= maxBytes, "payload_too_large", `JSON exceeds ${maxBytes} bytes`);
-  const text = typeof raw === "string" ? raw : new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  let text: string;
+  try {
+    text = typeof raw === "string" ? raw : new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new AggregateError("invalid_json", "Invalid UTF-8 byte sequence");
+  }
   assertNoDuplicateJsonKeys(text);
   try {
     return JSON.parse(text);
@@ -240,6 +306,8 @@ export function parseStrictJson(raw: string | Uint8Array, maxBytes = 1024 * 1024
     throw new AggregateError("invalid_json", "Malformed JSON body");
   }
 }
+
+const JSON_NUMBER_RE = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 
 function assertNoDuplicateJsonKeys(text: string): void {
   let i = 0;
@@ -256,12 +324,17 @@ function assertNoDuplicateJsonKeys(text: string): void {
     while (i < n) {
       const ch = text[i]!;
       if (ch === "\\") {
+        insist(i + 1 < n, "invalid_json", "Unterminated escape in JSON string");
         i += 2;
         continue;
       }
       if (ch === '"') {
         i++;
-        return JSON.parse(text.slice(start, i)) as string;
+        try {
+          return JSON.parse(text.slice(start, i)) as string;
+        } catch {
+          throw new AggregateError("invalid_json", "Invalid escape sequence in JSON string");
+        }
       }
       if (ch.charCodeAt(0) < 0x20) {
         throw new AggregateError("invalid_json", "Unescaped control character in JSON string");
@@ -338,7 +411,8 @@ function assertNoDuplicateJsonKeys(text: string): void {
       i += 4;
       return;
     }
-    const numMatch = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(text.slice(i));
+    JSON_NUMBER_RE.lastIndex = i;
+    const numMatch = JSON_NUMBER_RE.exec(text);
     insist(numMatch, "invalid_json", "Unexpected JSON token");
     i += numMatch[0].length;
   };

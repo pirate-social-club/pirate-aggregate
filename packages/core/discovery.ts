@@ -1,9 +1,11 @@
 import type { Address, Hex } from "viem";
 import {
   AggregateError,
+  hashJson,
   insist,
   LIVE_SLUG_RE,
   liveVersionOf,
+  normalizePublicReportUrl,
   parseStrictJson,
   requireBytes32,
   requireCanonicalHttpsOrigin,
@@ -12,15 +14,19 @@ import {
   requireHexAddress,
   requireLowerUuid,
   requireUint64String,
+  requireUuidV4,
   songKeyOf,
   videoPostIdOf,
 } from "./identity.ts";
 
 export const MAX_DISCOVERY_BYTES = 1024 * 1024;
 export const MAX_GRANT_SPAN_MS = 30_000;
-export const MAX_CLOCK_SKEW_MS = 5_000;
+export const MAX_PAST_CLOCK_SKEW_MS = 5_000;
+export const SNAPSHOT_LIFETIME_MS = 60_000;
 
 export interface ExpectedDiscoveryBinding {
+  readonly deploymentId: string;
+  readonly reconciliationVersion: bigint;
   readonly chainId: number;
   readonly isTestnet: boolean;
   readonly directoryAddress: Address;
@@ -32,6 +38,24 @@ export interface ExpectedDiscoveryBinding {
   readonly controllerRevision: bigint;
   readonly originRevision: bigint;
   readonly canonicalOrigin: string;
+}
+
+export function bindingDigestOf(binding: ExpectedDiscoveryBinding): Hex {
+  return hashJson({
+    deploymentId: binding.deploymentId,
+    reconciliationVersion: binding.reconciliationVersion.toString(),
+    chainId: binding.chainId,
+    isTestnet: binding.isTestnet,
+    directoryAddress: binding.directoryAddress,
+    postsAddress: binding.postsAddress,
+    communityId: binding.communityId,
+    installationId: binding.installationId,
+    configurationRevision: binding.configurationRevision.toString(),
+    configurationSha256: binding.configurationSha256,
+    controllerRevision: binding.controllerRevision.toString(),
+    originRevision: binding.originRevision.toString(),
+    canonicalOrigin: binding.canonicalOrigin,
+  });
 }
 
 export interface DiscoveryFeatures {
@@ -105,6 +129,7 @@ export interface DiscoveryLivePost {
   readonly replayLostAtMs: number | null;
   readonly replayState: "preparing" | "available" | "expired" | "lost" | null;
   readonly liveVersion: Hex;
+  readonly effectiveExpiresAtMs: number | null;
 }
 
 export interface DiscoveryOpenDraw {
@@ -135,6 +160,9 @@ export type DiscoveryDeltaEvent =
 
 export interface ValidatedSnapshotResponse {
   readonly mode: "snapshot";
+  readonly verifiedBinding: ExpectedDiscoveryBinding;
+  readonly bindingDigest: Hex;
+  readonly receivedAtMs: number;
   readonly generation: string;
   readonly snapshotId: string;
   readonly baseSeq: bigint;
@@ -159,6 +187,9 @@ export interface ValidatedSnapshotResponse {
 
 export interface ValidatedDeltaResponse {
   readonly mode: "delta";
+  readonly verifiedBinding: ExpectedDiscoveryBinding;
+  readonly bindingDigest: Hex;
+  readonly receivedAtMs: number;
   readonly generation: string;
   readonly since: bigint;
   readonly seq: bigint;
@@ -186,24 +217,7 @@ export interface ValidateDiscoveryContext {
   readonly expectedGeneration?: string;
   readonly expectedSince?: bigint;
   readonly expectedSnapshotId?: string;
-  readonly expectedOffset?: number;
-}
-
-function validateReportUrl(value: unknown): string | null {
-  if (value === null) return null;
-  insist(typeof value === "string" && value.length > 0 && value.length <= 512, "invalid_report_url");
-  if (value.startsWith("mailto:")) {
-    insist(/^mailto:[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value), "invalid_report_url");
-    return value;
-  }
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new AggregateError("invalid_report_url", "Invalid reportUrl");
-  }
-  insist(url.protocol === "https:" && !url.username && !url.password, "invalid_report_url");
-  return value;
+  readonly expectedOffset: number;
 }
 
 function validateFeatures(raw: unknown): DiscoveryFeatures {
@@ -240,7 +254,7 @@ function validateCommunityDisplay(raw: unknown): DiscoveryCommunityDisplay {
     dir: d.dir,
     avatarUrl: d.avatarUrl,
     coverUrl: d.coverUrl,
-    reportUrl: validateReportUrl(d.reportUrl),
+    reportUrl: d.reportUrl === null ? null : normalizePublicReportUrl(d.reportUrl),
   };
 }
 
@@ -273,7 +287,11 @@ function validateBinding(raw: unknown, expected: ExpectedDiscoveryBinding): void
   insist(requireCanonicalHttpsOrigin(b.canonicalOrigin, "binding.canonicalOrigin") === expected.canonicalOrigin, "binding_origin_mismatch");
 }
 
-function validatePostRecord(raw: unknown, binding: ExpectedDiscoveryBinding, extraKeys: readonly string[] = []): DiscoveryPostRecord {
+function validatePostRecord(
+  raw: unknown,
+  binding: ExpectedDiscoveryBinding,
+  extraKeys: readonly string[] = [],
+): DiscoveryPostRecord {
   insist(typeof raw === "object" && raw !== null && !Array.isArray(raw), "invalid_post_record");
   const kind = (raw as Record<string, unknown>).kind;
   if (kind === "song") {
@@ -375,7 +393,6 @@ function validatePostRecord(raw: unknown, binding: ExpectedDiscoveryBinding, ext
     if (o.videoUuid !== null) {
       const candidate = requireLowerUuid(o.videoUuid, "video.videoUuid");
       const derived = videoPostIdOf(binding.communityId, candidate);
-      // SPEC.md Section 4 & 6: mismatched UUID is discarded and inline video withheld.
       if (derived === postId) {
         videoUuid = candidate;
       }
@@ -404,6 +421,8 @@ function validateLivePosts(
   raw: unknown,
   generation: string,
   binding: ExpectedDiscoveryBinding,
+  nowMs: number,
+  complete: boolean,
 ): readonly DiscoveryLivePost[] {
   insist(Array.isArray(raw) && raw.length <= 200, "invalid_live_posts");
   const slugs = new Set<string>();
@@ -457,6 +476,21 @@ function validateLivePosts(
       "invalid_replay_state",
     );
 
+    if (!complete) continue;
+
+    // Drop ended or lost/expired Live cards whose retention window has already passed.
+    const deadlines: number[] = [];
+    if (replayUntilMs !== null) deadlines.push(replayUntilMs);
+    if (replayLostAtMs !== null) deadlines.push(replayLostAtMs);
+    const effectiveExpiresAtMs = deadlines.length > 0 ? Math.min(...deadlines) : null;
+    if (
+      o.replayState === "expired" ||
+      o.replayState === "lost" ||
+      (effectiveExpiresAtMs !== null && effectiveExpiresAtMs <= nowMs)
+    ) {
+      continue;
+    }
+
     const liveVersion = liveVersionOf({
       generation,
       communityId: binding.communityId,
@@ -488,15 +522,17 @@ function validateLivePosts(
       replayLostAtMs,
       replayState: o.replayState,
       liveVersion,
+      effectiveExpiresAtMs,
     });
   }
-  return out;
+  return complete ? out : [];
 }
 
 function validateOpenDraws(
   raw: unknown,
   binding: ExpectedDiscoveryBinding,
   nowMs: number,
+  complete: boolean,
 ): readonly DiscoveryOpenDraw[] {
   insist(Array.isArray(raw) && raw.length <= 200, "invalid_open_draws");
   const bestByPost = new Map<Hex, DiscoveryOpenDraw>();
@@ -522,7 +558,7 @@ function validateOpenDraws(
 
     const opensAtMs = requireFiniteInt(o.opensAtMs, 1, Number.MAX_SAFE_INTEGER, "draw.opensAtMs");
     const cutoffAtMs = requireFiniteInt(o.cutoffAtMs, opensAtMs + 1, Number.MAX_SAFE_INTEGER, "draw.cutoffAtMs");
-    if (!(opensAtMs <= nowMs && nowMs < cutoffAtMs)) continue;
+    if (!complete || !(opensAtMs <= nowMs && nowMs < cutoffAtMs)) continue;
 
     const candidate: DiscoveryOpenDraw = {
       postId,
@@ -544,7 +580,7 @@ function validateOpenDraws(
     }
   }
 
-  return [...bestByPost.values()];
+  return complete ? [...bestByPost.values()] : [];
 }
 
 function validateTiming(
@@ -555,7 +591,9 @@ function validateTiming(
   const issued = requireFiniteInt(issuedAtMs, 1, Number.MAX_SAFE_INTEGER, "issuedAtMs");
   const expires = requireFiniteInt(expiresAtMs, issued + 1, Number.MAX_SAFE_INTEGER, "expiresAtMs");
   insist(expires - issued <= MAX_GRANT_SPAN_MS, "grant_span_too_long");
-  insist(Math.abs(issued - ctx.receivedAtMs) <= MAX_CLOCK_SKEW_MS, "clock_skew_exceeded");
+  // Strictly refuse future issuance and bounded past skew > 5 s.
+  insist(issued <= ctx.receivedAtMs, "discovery_future_issued_at");
+  insist(ctx.receivedAtMs - issued <= MAX_PAST_CLOCK_SKEW_MS, "clock_skew_exceeded");
   insist(expires > ctx.receivedAtMs, "discovery_already_expired");
   if (ctx.previousIssuedAtMs !== undefined) {
     insist(issued >= ctx.previousIssuedAtMs, "discovery_clock_regressed");
@@ -569,15 +607,19 @@ function validateTiming(
   return { issuedAtMs: issued, expiresAtMs: expires, effectiveGrantExpiresAtMs };
 }
 
+/**
+ * Validates raw wire bytes/string from GET /api/public/discovery/v1.
+ * Refuses pre-parsed objects so raw byte limits and duplicate-key checks always execute.
+ */
 export function validateDiscoveryResponse(
-  raw: string | Uint8Array | unknown,
+  rawWire: string | Uint8Array,
   ctx: ValidateDiscoveryContext,
 ): ValidatedSnapshotResponse | ValidatedDeltaResponse {
-  const parsed =
-    typeof raw === "string" || raw instanceof Uint8Array ? parseStrictJson(raw, MAX_DISCOVERY_BYTES) : raw;
+  const parsed = parseStrictJson(rawWire, MAX_DISCOVERY_BYTES);
   insist(typeof parsed === "object" && parsed !== null && !Array.isArray(parsed), "invalid_discovery_body");
   const rec = parsed as Record<string, unknown>;
   insist(rec.schema === "pirate.community-discovery/1", "invalid_discovery_schema");
+  const digest = bindingDigestOf(ctx.expectedBinding);
 
   if (rec.mode === "snapshot") {
     const o = requireExactKeys(
@@ -609,7 +651,7 @@ export function validateDiscoveryResponse(
       "discovery snapshot",
     );
     validateBinding(o.binding, ctx.expectedBinding);
-    const generation = requireLowerUuid(o.generation, "generation");
+    const generation = requireUuidV4(o.generation, "generation");
     if (ctx.expectedGeneration !== undefined) {
       insist(generation === ctx.expectedGeneration, "generation_mismatch");
     }
@@ -628,9 +670,8 @@ export function validateDiscoveryResponse(
 
     const offset = requireFiniteInt(o.offset, 0, 1_000_000, "offset");
     const totalCount = requireFiniteInt(o.totalCount, 0, 1_000_000, "totalCount");
-    if (ctx.expectedOffset !== undefined) {
-      insist(offset === ctx.expectedOffset, "snapshot_offset_mismatch");
-    }
+    insist(offset === ctx.expectedOffset, "snapshot_offset_mismatch");
+
     const timing = validateTiming(o.issuedAtMs, o.expiresAtMs, ctx);
     insist(typeof o.complete === "boolean", "invalid_complete");
     insist(
@@ -639,15 +680,22 @@ export function validateDiscoveryResponse(
     );
 
     insist(Array.isArray(o.posts) && o.posts.length <= 100, "invalid_posts_array");
+    if (!o.complete) {
+      insist(o.posts.length > 0, "empty_nonterminal_snapshot_page");
+      insist(offset + o.posts.length < totalCount, "snapshot_nonterminal_reached_total");
+    }
     insist(offset + o.posts.length <= totalCount, "snapshot_exceeds_total_count");
     if (o.complete) {
       insist(offset + o.posts.length === totalCount, "snapshot_incomplete_total_count");
     }
 
     const posts: DiscoveryPostRecord[] = [];
+    const seenPostIds = new Set<string>();
     let prevOrderKey: string | null = null;
     for (const item of o.posts) {
       const validated = validatePostRecord(item, ctx.expectedBinding);
+      insist(!seenPostIds.has(validated.postId), "duplicate_snapshot_post_id");
+      seenPostIds.add(validated.postId);
       const orderKey = `${validated.kind}:${validated.postId}`;
       insist(prevOrderKey === null || orderKey > prevOrderKey, "snapshot_order_violation");
       prevOrderKey = orderKey;
@@ -667,15 +715,14 @@ export function validateDiscoveryResponse(
 
     insist(typeof o.livePostsComplete === "boolean", "invalid_live_posts_complete");
     insist(typeof o.openDrawsComplete === "boolean", "invalid_open_draws_complete");
-    const livePosts = o.livePostsComplete
-      ? validateLivePosts(o.livePosts, generation, ctx.expectedBinding)
-      : [];
-    const openDraws = o.openDrawsComplete
-      ? validateOpenDraws(o.openDraws, ctx.expectedBinding, ctx.receivedAtMs)
-      : [];
+    const livePosts = validateLivePosts(o.livePosts, generation, ctx.expectedBinding, ctx.receivedAtMs, o.livePostsComplete);
+    const openDraws = validateOpenDraws(o.openDraws, ctx.expectedBinding, ctx.receivedAtMs, o.openDrawsComplete);
 
     return {
       mode: "snapshot",
+      verifiedBinding: ctx.expectedBinding,
+      bindingDigest: digest,
+      receivedAtMs: ctx.receivedAtMs,
       generation,
       snapshotId: o.snapshotId,
       baseSeq,
@@ -724,7 +771,7 @@ export function validateDiscoveryResponse(
       "discovery delta",
     );
     validateBinding(o.binding, ctx.expectedBinding);
-    const generation = requireLowerUuid(o.generation, "generation");
+    const generation = requireUuidV4(o.generation, "generation");
     if (ctx.expectedGeneration !== undefined) {
       insist(generation === ctx.expectedGeneration, "generation_mismatch");
     }
@@ -747,8 +794,10 @@ export function validateDiscoveryResponse(
     const timing = validateTiming(o.issuedAtMs, o.expiresAtMs, ctx);
 
     insist(Array.isArray(o.events) && o.events.length <= 200, "invalid_delta_events");
-    if (o.events.length === 0) {
-      insist(since === seq && (!o.hasMore ? seq === headSeq : true), "empty_delta_seq_mismatch");
+    if (o.hasMore) {
+      insist(o.events.length > 0 && seq > since, "empty_nonterminal_delta_page");
+    } else if (o.events.length === 0) {
+      insist(since === seq && seq === headSeq, "empty_delta_seq_mismatch");
     }
 
     const events: DiscoveryDeltaEvent[] = [];
@@ -796,7 +845,6 @@ export function validateDiscoveryResponse(
       insist(expectedEventSeq - 1n === seq, "delta_final_seq_mismatch");
     }
 
-    // SPEC.md Section 4.3: full features and communityDisplay required on every caught-up delta.
     const features = !o.hasMore
       ? validateFeatures(o.features)
       : o.features === null
@@ -810,15 +858,14 @@ export function validateDiscoveryResponse(
 
     insist(typeof o.livePostsComplete === "boolean", "invalid_live_posts_complete");
     insist(typeof o.openDrawsComplete === "boolean", "invalid_open_draws_complete");
-    const livePosts = o.livePostsComplete
-      ? validateLivePosts(o.livePosts, generation, ctx.expectedBinding)
-      : [];
-    const openDraws = o.openDrawsComplete
-      ? validateOpenDraws(o.openDraws, ctx.expectedBinding, ctx.receivedAtMs)
-      : [];
+    const livePosts = validateLivePosts(o.livePosts, generation, ctx.expectedBinding, ctx.receivedAtMs, o.livePostsComplete);
+    const openDraws = validateOpenDraws(o.openDraws, ctx.expectedBinding, ctx.receivedAtMs, o.openDrawsComplete);
 
     return {
       mode: "delta",
+      verifiedBinding: ctx.expectedBinding,
+      bindingDigest: digest,
+      receivedAtMs: ctx.receivedAtMs,
       generation,
       since,
       seq,

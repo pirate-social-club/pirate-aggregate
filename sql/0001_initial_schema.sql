@@ -125,7 +125,13 @@ CREATE TABLE adverse_holds (
   observed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   cleared_at TIMESTAMPTZ,
   cleared_by_block NUMERIC(20,0),
-  cleared_reason TEXT
+  cleared_reason TEXT,
+  CHECK (
+    (scope_kind = 'deployment' AND community_id IS NULL AND target_id IS NULL AND proof_type IS NULL)
+    OR (scope_kind = 'proof_type' AND proof_type IS NOT NULL AND target_id IS NULL)
+    OR (scope_kind = 'community' AND community_id IS NOT NULL AND target_id IS NULL AND proof_type IS NULL)
+    OR (scope_kind = 'post' AND community_id IS NOT NULL AND target_id IS NOT NULL AND proof_type IS NULL)
+  )
 );
 CREATE UNIQUE INDEX adverse_holds_identity
   ON adverse_holds (
@@ -291,7 +297,8 @@ CREATE TABLE blob_objects (
   media_type TEXT NOT NULL,
   byte_length BIGINT NOT NULL,
   storage_path TEXT NOT NULL,
-  verified_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  verified_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (storage_key, sha256)
 );
 
 CREATE TABLE blob_refs (
@@ -302,10 +309,11 @@ CREATE TABLE blob_refs (
   owner_rev NUMERIC(20,0) NOT NULL,
   sha256 TEXT NOT NULL,
   cid TEXT,
-  storage_key TEXT NOT NULL REFERENCES blob_objects(storage_key),
+  storage_key TEXT NOT NULL,
   pinned_permanent BOOLEAN NOT NULL DEFAULT FALSE,
   last_accessed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (deployment_id, community_id, owner_kind, owner_id, owner_rev, sha256)
+  PRIMARY KEY (deployment_id, community_id, owner_kind, owner_id, owner_rev, sha256),
+  FOREIGN KEY (storage_key, sha256) REFERENCES blob_objects(storage_key, sha256)
 );
 CREATE INDEX blob_refs_lookup
   ON blob_refs (deployment_id, community_id, owner_kind, owner_id, owner_rev, sha256, cid);
@@ -319,8 +327,10 @@ CREATE TABLE community_discovery_state (
   bound_controller_rev NUMERIC(20,0) NOT NULL,
   bound_origin_rev NUMERIC(20,0) NOT NULL,
   installation_id TEXT NOT NULL,
+  bound_reconciliation_version NUMERIC(20,0) NOT NULL DEFAULT 0,
   generation TEXT NOT NULL,
   active_seq NUMERIC(20,0) NOT NULL,
+  highest_head_seq NUMERIC(20,0) NOT NULL,
   compaction_floor_seq NUMERIC(20,0) NOT NULL,
   response_version NUMERIC(20,0) NOT NULL,
   issued_at_ms BIGINT NOT NULL,
@@ -330,6 +340,30 @@ CREATE TABLE community_discovery_state (
   last_ok_at TIMESTAMPTZ NOT NULL,
   last_error TEXT,
   PRIMARY KEY (deployment_id, community_id),
+  FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)
+);
+
+CREATE TABLE discovery_snapshot_attempts (
+  attempt_id UUID PRIMARY KEY,
+  deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+  community_id TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  snapshot_id TEXT NOT NULL,
+  binding_digest TEXT NOT NULL,
+  reconciliation_version NUMERIC(20,0) NOT NULL,
+  base_seq NUMERIC(20,0) NOT NULL,
+  highest_head_seq NUMERIC(20,0) NOT NULL,
+  compaction_floor_seq NUMERIC(20,0) NOT NULL,
+  total_count INTEGER NOT NULL CHECK (total_count >= 0),
+  next_offset INTEGER NOT NULL CHECK (next_offset >= 0 AND next_offset <= total_count),
+  last_order_key TEXT,
+  last_response_version NUMERIC(20,0) NOT NULL,
+  last_issued_at_ms BIGINT NOT NULL,
+  started_at_ms BIGINT NOT NULL,
+  expires_at_ms BIGINT NOT NULL,
+  terminal_received BOOLEAN NOT NULL DEFAULT FALSE,
+  retired BOOLEAN NOT NULL DEFAULT FALSE,
+  UNIQUE (deployment_id, community_id, generation, snapshot_id),
   FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)
 );
 
@@ -362,6 +396,7 @@ CREATE INDEX overlays_expiry
   WHERE item_expires_at_ms IS NOT NULL;
 
 CREATE TABLE staged_local_overlays (
+  attempt_id UUID NOT NULL REFERENCES discovery_snapshot_attempts(attempt_id) ON DELETE CASCADE,
   deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
   community_id TEXT NOT NULL,
   generation TEXT NOT NULL,
@@ -370,7 +405,32 @@ CREATE TABLE staged_local_overlays (
   kind TEXT NOT NULL CHECK (kind IN ('song', 'video')),
   post_id TEXT NOT NULL,
   payload_json JSONB NOT NULL,
-  PRIMARY KEY (deployment_id, community_id, generation, snapshot_id, kind, post_id)
+  PRIMARY KEY (attempt_id, post_id)
+);
+
+CREATE TABLE discovery_delta_chains (
+  chain_id UUID PRIMARY KEY,
+  deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+  community_id TEXT NOT NULL,
+  attempt_id UUID REFERENCES discovery_snapshot_attempts(attempt_id) ON DELETE CASCADE,
+  generation TEXT NOT NULL,
+  binding_digest TEXT NOT NULL,
+  reconciliation_version NUMERIC(20,0) NOT NULL,
+  start_since NUMERIC(20,0) NOT NULL,
+  next_since NUMERIC(20,0) NOT NULL,
+  highest_head_seq NUMERIC(20,0) NOT NULL,
+  compaction_floor_seq NUMERIC(20,0) NOT NULL,
+  last_response_version NUMERIC(20,0) NOT NULL,
+  last_issued_at_ms BIGINT NOT NULL,
+  retired BOOLEAN NOT NULL DEFAULT FALSE,
+  FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)
+);
+
+CREATE TABLE staged_delta_events (
+  chain_id UUID NOT NULL REFERENCES discovery_delta_chains(chain_id) ON DELETE CASCADE,
+  event_seq NUMERIC(20,0) NOT NULL,
+  event_json JSONB NOT NULL,
+  PRIMARY KEY (chain_id, event_seq)
 );
 
 CREATE TABLE community_open_draws (
