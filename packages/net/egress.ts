@@ -349,26 +349,25 @@ const defaultPinnedHttpsTransport: PinnedHttpsTransport = async ({
       }
     };
 
-    const req = https.request(
-      {
-        protocol: "https:",
-        hostname: url.hostname,
-        port: 443,
-        path: `${url.pathname}${url.search}`,
-        method: "GET",
-        servername: url.hostname,
-        rejectUnauthorized: true,
-        agent: false,
-        autoSelectFamily: false,
-        lookup: pinnedLookup,
-        headers: {
-          ...headers,
-          host: url.hostname,
-          "accept-encoding": "identity",
-          connection: "close",
-        },
+    const requestOptions: https.RequestOptions = {
+      protocol: "https:",
+      hostname: url.hostname,
+      port: 443,
+      path: `${url.pathname}${url.search}`,
+      method: "GET",
+      servername: url.hostname,
+      rejectUnauthorized: true,
+      agent: false,
+      family: pinnedFamily,
+      lookup: pinnedLookup,
+      headers: {
+        ...headers,
+        host: url.hostname,
+        "accept-encoding": "identity",
+        connection: "close",
       },
-      (res) => {
+    };
+    const req = https.request(requestOptions, (res) => {
         activeRes = res;
         const status = res.statusCode ?? 0;
         if (status >= 300 && status < 400) {

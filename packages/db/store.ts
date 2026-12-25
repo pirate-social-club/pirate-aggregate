@@ -4208,14 +4208,14 @@ export async function applyCommunityConfigAndRevocationsInTx(
           const covered = await ctx.client.query(
             `SELECT 1 FROM publisher_revocations
               WHERE deployment_id = $1 AND community_id = $2 AND posts_address = $3
-                AND authorized_config_rev = $4 AND publisher = $5 AND from_block <= $6`,
+                AND authorized_config_rev = $4 AND publisher = $5 AND from_block = $6`,
             [
               ctx.deploymentId,
               input.communityId,
               ctx.postsAddress,
               input.configRevision.toString(),
               prevRev.publisher,
-              prevRev.min_from,
+              prevRev.from_block,
             ],
           );
           if (covered.rowCount === 0) {

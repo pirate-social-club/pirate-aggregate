@@ -891,10 +891,10 @@ test("Phase 1 PR #2: Unit & contract invariants (SSRF/deadline, media probes, AB
   // 7. UnixFS CIDv1 verification, 44.1 kHz MP3 -> 48 kHz normalization, zero-digest & NUL-byte rejection (Finding 18).
   const mp3_44100 = buildSyntheticMp3(44_100, 300);
   const probed = probeMp3Audio48k(mp3_44100);
-  assert.equal(probed.sampleRateHz, 44_100);
+  assert.equal(probed.sourceSampleRateHz, 44_100);
   assert.equal(probed.frames, 300);
   assert.equal(probed.samples48k, Number((300n * 1152n * 48_000n) / 44_100n));
-  const audioUri = await computeIpfsUnixfsUri(mp3_44100);
+  const audioUri = (await computeIpfsUnixfsUri(mp3_44100)).uri;
   const checkedBlob = await verifyIpfsBytes({
     uri: audioUri,
     expectedSha256: sha256Hex(mp3_44100),
@@ -947,7 +947,7 @@ test("Phase 1 PR #2: Unit & contract invariants (SSRF/deadline, media probes, AB
     canonicalJson({ ...baseSongObj, admission: { ...baseSongObj.admission, evidenceSha256: ZERO_BYTES32 } }),
     "utf8",
   );
-  const badSongUri = await computeIpfsUnixfsUri(badZeroEvidence);
+  const badSongUri = (await computeIpfsUnixfsUri(badZeroEvidence)).uri;
   assert.throws(
     () =>
       parseAndVerifySongManifest(badZeroEvidence, {
@@ -973,7 +973,7 @@ test("Phase 1 PR #2: Unit & contract invariants (SSRF/deadline, media probes, AB
     canonicalJson({ ...baseSongObj, title: "Bad\u0000Title" }),
     "utf8",
   );
-  const badNulUri = await computeIpfsUnixfsUri(badNulTitle);
+  const badNulUri = (await computeIpfsUnixfsUri(badNulTitle)).uri;
   assert.throws(
     () =>
       parseAndVerifySongManifest(badNulTitle, {
@@ -1197,7 +1197,7 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
     publisher: PUBLISHER_A,
     origin: ORIGIN_A,
   });
-  const cfg1Uri = await computeIpfsUnixfsUri(cfg1.bytes);
+  const cfg1Uri = (await computeIpfsUnixfsUri(cfg1.bytes)).uri;
 
   const cfg2 = buildCanonicalConfigManifest({
     chainId: 6343,
@@ -1212,12 +1212,12 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
     origin: ORIGIN_A,
     revocations: [{ postsContract: dep.posts.address, publisher: PUBLISHER_A, fromBlock: "100" }],
   });
-  const cfg2Uri = await computeIpfsUnixfsUri(cfg2.bytes);
+  const cfg2Uri = (await computeIpfsUnixfsUri(cfg2.bytes)).uri;
 
   const mp3Bytes = buildSyntheticMp3(44_100, 400);
-  const mp3Uri = await computeIpfsUnixfsUri(mp3Bytes);
+  const mp3Uri = (await computeIpfsUnixfsUri(mp3Bytes)).uri;
   const mp4Bytes = buildValidMp4(720, 1280);
-  const mp4Uri = await computeIpfsUnixfsUri(mp4Bytes);
+  const mp4Uri = (await computeIpfsUnixfsUri(mp4Bytes)).uri;
   const song1Doc = {
     schema: "pirate.community-post/4",
     chainId: 6343,
@@ -1257,13 +1257,13 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   };
   const song1Bytes = Buffer.from(canonicalJson(song1Doc), "utf8");
   const song1Sha = sha256Hex(song1Bytes);
-  const song1Uri = await computeIpfsUnixfsUri(song1Bytes);
+  const song1Uri = (await computeIpfsUnixfsUri(song1Bytes)).uri;
 
   // Song rev 2 whose bytes will initially be unavailable on IPFS (SPEC line 817 song 'missing' recovery!).
   const song2Doc = { ...song1Doc, revision: 2, title: "Testnet Track Two" };
   const song2Bytes = Buffer.from(canonicalJson(song2Doc), "utf8");
   const song2Sha = sha256Hex(song2Bytes);
-  const song2Uri = await computeIpfsUnixfsUri(song2Bytes);
+  const song2Uri = (await computeIpfsUnixfsUri(song2Bytes)).uri;
 
   const video1Doc = {
     chainId: 6343,
@@ -1291,7 +1291,7 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   };
   const video1Bytes = Buffer.from(canonicalJson(video1Doc), "utf8");
   const video1Sha = sha256Hex(video1Bytes);
-  const video1Uri = await computeIpfsUnixfsUri(video1Bytes);
+  const video1Uri = (await computeIpfsUnixfsUri(video1Bytes)).uri;
 
   const videoHideDoc = {
     chainId: 6343,
@@ -1307,7 +1307,7 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   };
   const videoHideBytes = Buffer.from(canonicalJson(videoHideDoc), "utf8");
   const videoHideSha = sha256Hex(videoHideBytes);
-  const videoHideUri = await computeIpfsUnixfsUri(videoHideBytes);
+  const videoHideUri = (await computeIpfsUnixfsUri(videoHideBytes)).uri;
 
   const gatewayOrigin = "https://ipfs.filebase.io";
   const ipfsMap = new Map<string, Uint8Array>();
