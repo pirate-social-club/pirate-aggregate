@@ -1951,7 +1951,7 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
     [dep.deploymentId, COMMUNITY_A, GEN_1],
   );
   await pool.query(
-    `INSERT INTO discovery_observed_event_digests (deployment_id, community_id, generation, event_seq, event_digest)
+    `INSERT INTO discovery_observed_event_digests (deployment_id, community_id, generation, event_seq, event_sha256)
      VALUES ($1,$2,$3,1,$4)`,
     [dep.deploymentId, COMMUNITY_A, GEN_1, `0x${"1".repeat(64)}`],
   );
@@ -2145,13 +2145,41 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
     action: "hide",
     reasonCode: "policy_hide",
   });
-  await pool.query(
-    `INSERT INTO posts (
-       deployment_id, community_id, post_id, song_key, author_id, kind,
-       chain_latest_rev, displayed_rev, recovery_state, first_block_number, first_tx_index, first_log_index, first_block_ts
-     ) VALUES ($1,$2,$3,$4,$5,'song',1,1,'ok',100,0,0,$6)`,
-    [dep.deploymentId, COMMUNITY_A, SONG_POST_A, songKeyA, AUTHOR_A, NOW_SEC - 10],
-  );
+  await withTransaction(pool, async (client) => {
+    await client.query(
+      `INSERT INTO config_revisions (
+         deployment_id, community_id, config_revision, block_number, block_hash, tx_hash,
+         tx_index, log_index, publisher, controller, origin_url, origin_sha256,
+         origin_revision, controller_revision, manifest_uri, manifest_sha256, validation_state
+       ) VALUES ($1,$2,1,100,$3,$4,0,0,$5,$6,$7,$8,1,1,'ipfs://bafy-test3-cfg-a',$9,'ok')`,
+      [
+        dep.deploymentId,
+        COMMUNITY_A,
+        bh(100),
+        tx("c3001"),
+        PUBLISHER_A,
+        CONTROLLER_A,
+        ORIGIN_A,
+        sha256Hex(ORIGIN_A),
+        cfgShaA,
+      ],
+    );
+    await client.query(
+      `INSERT INTO posts (
+         deployment_id, community_id, post_id, song_key, author_id, kind,
+         chain_latest_rev, displayed_rev, recovery_state, first_block_number, first_tx_index, first_log_index, first_block_ts
+       ) VALUES ($1,$2,$3,$4,$5,'song',1,1,'ok',100,0,1,$6)`,
+      [dep.deploymentId, COMMUNITY_A, SONG_POST_A, songKeyA, AUTHOR_A, NOW_SEC - 10],
+    );
+    await client.query(
+      `INSERT INTO post_revisions (
+         deployment_id, community_id, post_id, revision, config_revision,
+         block_number, block_hash, tx_hash, tx_index, log_index,
+         manifest_uri, manifest_sha256, hydration_state
+       ) VALUES ($1,$2,$3,1,1,100,$4,$5,0,1,'ipfs://bafy-test3-song-a',$6,'ok')`,
+      [dep.deploymentId, COMMUNITY_A, SONG_POST_A, bh(100), tx("p3001"), manifestShaSong],
+    );
+  });
 
   const bindingObj = (commId: Hex, installId: Hex, cfgSha: Hex, origin: string) => ({
     chainId: 6343,
@@ -2189,6 +2217,7 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
   let omitAuthorB = false;
   let activeGen = GEN_1;
   let respVer = 1n;
+  let snapSeq = 0;
 
   const mockEgress = createEgressClient({
     lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
@@ -2235,6 +2264,7 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
       const mode = url.searchParams.get("mode");
       if (mode === "snapshot") {
         respVer++;
+        snapSeq++;
         return {
           status: 200,
           headers: {},
@@ -2244,7 +2274,7 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
               mode: "snapshot",
               binding: bindingObj(COMMUNITY_A, INSTALL_A, cfgShaA, ORIGIN_A),
               generation: activeGen,
-              snapshotId: `snap-${activeGen.slice(0, 4)}`,
+              snapshotId: `snap-${snapSeq}`,
               baseSeq: "10",
               headSeq: "10",
               compactionFloorSeq: "0",

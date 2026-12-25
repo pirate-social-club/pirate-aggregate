@@ -2486,7 +2486,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       configRevision: 2n,
       rawManifestBytes: cfgB2Bytes,
       validationState: "ok",
-      revocations: [{ publisher: PUBLISHER_A, fromBlock: 109n }],
+      revocations: [],
     });
     assert.equal(repairB2.applied, true);
     assert.equal(repairB2.policyState, "ok", "Contiguous verified history 1..3 unlocks COMMUNITY_B policy");
@@ -2517,7 +2517,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
             manifestSha256: sha256Hex(cfgB2Bytes),
             rawManifestBytes: cfgB2Bytes,
             validationState: "ok",
-            revocations: [{ publisher: PUBLISHER_A, fromBlock: 109n }],
+            revocations: [],
           })
         ).applied;
       },

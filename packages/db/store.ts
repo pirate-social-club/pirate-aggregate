@@ -4025,36 +4025,11 @@ export async function applyCommunityConfigAndRevocationsInTx(
     ],
   );
 
-  if (input.validationState === "ok") {
-    const incomingKeySet = new Set(revocationSetKeys(normRevocations));
-    insist(
-      incomingKeySet.size === normRevocations.length,
-      "duplicate_revocation",
-      "Duplicate publisher revocation entry in configuration",
-      409,
-    );
-    for (const r of normRevocations) {
-      insist(
-        BigInt(r.fromBlock) <= input.blockNumber &&
-          r.publisher !== normPublisher &&
-          priorPublishers.has(r.publisher),
-        "invalid_publisher_revocation",
-        `Config rev ${input.configRevision} revokes invalid or non-prior publisher ${r.publisher}`,
-        409,
-      );
-    }
-    for (const prevRev of priorAppliedRevs.rows) {
-      const exactKey = `${prevRev.publisher.toLowerCase()}:${prevRev.from_block}`;
-      insist(
-        incomingKeySet.has(exactKey),
-        "non_cumulative_publisher_revocations",
-        `New config rev ${input.configRevision} dropped or altered exact prior revocation ${exactKey}`,
-        409,
-      );
-    }
-  }
+  const incomingKeys = revocationSetKeys(normRevocations);
 
-  // Check for a retained scanned config_revisions row surviving a lagging rewind (nextServed < nextScanned).
+  // Check for a retained scanned config_revisions row surviving a lagging rewind (nextServed < nextScanned)
+  // BEFORE running new-config revocation validation so any replay altering an already-verified
+  // retained revision always surfaces conflicting_config_revision / conflicting_config_revocations.
   const existingCfg = await ctx.client.query<{
     block_number: string;
     block_hash: string;
@@ -4083,8 +4058,9 @@ export async function applyCommunityConfigAndRevocationsInTx(
     [ctx.deploymentId, input.communityId, input.configRevision.toString()],
   );
 
-  const incomingKeys = revocationSetKeys(normRevocations);
-
+  let verifiedRetainedKeys: readonly string[] | null = null;
+  let retainedOriginUrlValid = false;
+  let storedSameRevKeys: readonly string[] = [];
   if (existingCfg.rowCount === 1) {
     const ec = existingCfg.rows[0]!;
     insist(
@@ -4104,7 +4080,7 @@ export async function applyCommunityConfigAndRevocationsInTx(
       "Existing retained config_revisions row conflicts with canonical ConfigurationPublished event",
       409,
     );
-    const retainedOriginUrlValid =
+    retainedOriginUrlValid =
       ec.origin_sha256 === null
         ? ec.origin_url === null
         : ec.origin_url !== null && sha256Hex(ec.origin_url) === ec.origin_sha256.toLowerCase();
@@ -4119,20 +4095,54 @@ export async function applyCommunityConfigAndRevocationsInTx(
       [ctx.deploymentId, input.communityId, ctx.postsAddress, input.configRevision.toString()],
     );
     const storedSameRev = storedSameRevRes.rows.map((r) => ({ publisher: r.publisher, fromBlock: r.from_block }));
-    const storedSameRevKeys = revocationSetKeys(storedSameRev);
-    const verifiedKeys =
+    storedSameRevKeys = revocationSetKeys(storedSameRev);
+    verifiedRetainedKeys =
       parseVerifiedRevocationKeys(ec.verified_revocations_json) ??
       (ec.validation_state === "ok" || storedSameRev.length > 0 ? storedSameRevKeys : null);
 
+    if (input.validationState === "ok" && verifiedRetainedKeys !== null) {
+      insist(
+        sameStringList(verifiedRetainedKeys, incomingKeys),
+        "conflicting_config_revocations",
+        "Retained verified configuration revision cannot alter or erase its authenticated revocations",
+        409,
+      );
+    }
+  }
+
+  if (input.validationState === "ok") {
+    const incomingKeySet = new Set(incomingKeys);
+    insist(
+      incomingKeySet.size === normRevocations.length,
+      "duplicate_revocation",
+      "Duplicate publisher revocation entry in configuration",
+      409,
+    );
+    for (const r of normRevocations) {
+      insist(
+        BigInt(r.fromBlock) <= input.blockNumber &&
+          r.publisher !== normPublisher &&
+          priorPublishers.has(r.publisher),
+        "invalid_publisher_revocation",
+        `Config rev ${input.configRevision} revokes invalid or non-prior publisher ${r.publisher}`,
+        409,
+      );
+    }
+    for (const prevRev of priorAppliedRevs.rows) {
+      const exactKey = `${prevRev.publisher.toLowerCase()}:${prevRev.from_block}`;
+      insist(
+        incomingKeySet.has(exactKey),
+        "non_cumulative_publisher_revocations",
+        `New config rev ${input.configRevision} dropped or altered exact prior revocation ${exactKey}`,
+        409,
+      );
+    }
+  }
+
+  if (existingCfg.rowCount === 1) {
+    const ec = existingCfg.rows[0]!;
+
     if (input.validationState === "ok") {
-      if (verifiedKeys !== null) {
-        insist(
-          sameStringList(verifiedKeys, incomingKeys),
-          "conflicting_config_revocations",
-          "Retained verified configuration revision cannot alter or erase its authenticated revocations",
-          409,
-        );
-      }
       // Always persist the freshly authenticated bytes and verified origin_url, clearing stale parsed JSON.
       await ctx.client.query(
         `UPDATE config_revisions
