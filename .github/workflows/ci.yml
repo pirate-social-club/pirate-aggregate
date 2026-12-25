@@ -16,11 +16,28 @@ permissions:
 jobs:
   release-ready:
     name: release-ready
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: pirate
+          POSTGRES_PASSWORD: pirate_test_password
+          POSTGRES_DB: pirate_aggregate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pirate -d pirate_aggregate_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
-      - name: Verify specification JSON blocks and ruleset
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Verify specification JSON blocks, full deployment registry, and ruleset
         run: |
           python3 - <<'PY'
           import hashlib, json, re, pathlib
@@ -28,12 +45,8 @@ jobs:
           spec = pathlib.Path("docs/SPEC.md").read_text(encoding="utf-8")
           blocks = [json.loads(m.group(1)) for m in re.finditer(r"```json\n(.*?)\n```", spec, re.S)]
           assert len(blocks) == 4, f"expected 4 json blocks in docs/SPEC.md, got {len(blocks)}"
-          d = blocks[0]["deployments"][0]
-          assert d["chainId"] == 6343
-          assert len(d["genesisHash"]) == 66
-          assert len(d["directory"]["runtimeHash"]) == 66
-          assert len(d["directory"]["abiSha256"]) == 66
-          assert len(d["posts"]["runtimeHash"]) == 66
+          cfg = json.loads(pathlib.Path("config/deployments.v1.json").read_text(encoding="utf-8"))
+          assert cfg == blocks[0], "config/deployments.v1.json must match Section 3 registry completely"
           vid_obj = {
               "communityId": blocks[1]["binding"]["communityId"],
               "mediaId": blocks[1]["posts"][1]["videoUuid"],
@@ -46,5 +59,14 @@ jobs:
           ruleset = json.loads(pathlib.Path(".github/main-ruleset.json").read_text(encoding="utf-8"))
           assert ruleset["bypass_actors"] == []
           assert ruleset["enforcement"] == "active"
-          print("bootstrap checks passed")
+          print("spec and full deployment registry checks passed")
           PY
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Run isolated PostgreSQL 17 integration suite
+        env:
+          DATABASE_URL: postgres://pirate:pirate_test_password@127.0.0.1:5432/pirate_aggregate_test
+          PIRATE_AGGREGATE_TEST_SCHEMA_ALLOWED: "1"
+        run: npm test

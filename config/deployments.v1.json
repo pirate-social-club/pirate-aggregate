@@ -1,0 +1,39 @@
+{
+  "schema": "pirate.aggregate-deployments/1",
+  "deployments": [
+    {
+      "deploymentId": "megaeth-6343-v1",
+      "enabled": true,
+      "networkLabel": "MegaETH Testnet",
+      "isTestnet": true,
+      "chainId": 6343,
+      "genesisHash": "0x37521b7ab268caffc10a6e23bee0ace6e53f8227b7595fff117b00ac837f29a8",
+      "directory": {
+        "contract": "CommunityDirectoryV3",
+        "address": "0x86e98ef27c6a19c9572d23e088272ec3692f00fe",
+        "deploymentBlock": "35319754",
+        "runtimeHash": "0x79e29292b6b6108646c977e795ef2c1670f543e24c3dad0b47d846fe6a4e1973",
+        "abiSha256": "0x4fba8e677f4acd83f77151dde8f5cc39900b2b427f809892dfea8369f6972935",
+        "sourceCommit": "30106a358dd13c6319e53a4db9f30bd36a59a110"
+      },
+      "posts": {
+        "contract": "CommunityPostsV1",
+        "address": "0x45dba0800412fb78ea5cedf7147e924f14d3c890",
+        "deploymentBlock": "35320117",
+        "runtimeHash": "0x4c1c0c269d97d30f059a28865937f401f31a95d9543e708244592b991c76ce69"
+      },
+      "maxSafeBlockAgeSeconds": 600,
+      "maxWatcherStaleSeconds": 30,
+      "maxLocalGrantAgeSeconds": 30,
+      "pollIntervalSeconds": 10
+    },
+    {
+      "deploymentId": "megaeth-4326-v1",
+      "enabled": false,
+      "networkLabel": "MegaETH Mainnet",
+      "isTestnet": false,
+      "chainId": 4326,
+      "note": "Config reservation only; never inserted into PostgreSQL or shown in UI until separately authorized, deployed, and migrated."
+    }
+  ]
+}
