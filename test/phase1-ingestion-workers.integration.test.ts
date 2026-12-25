@@ -1094,7 +1094,10 @@ test("Phase 1 PR #2: Unit & contract invariants (SSRF/deadline, media probes, AB
           manifestSha256: sha256Hex(badCfgBytes),
           eventBlockNumber: 98n,
         }),
-      (err: unknown) => err instanceof AggregateError && err.code === "zero_bytes32_forbidden",
+      (err: unknown) =>
+        err instanceof AggregateError &&
+        err.code === "invalid_bytes32" &&
+        err.message.includes("Zero bytes32 forbidden"),
     );
   }
 
@@ -2914,13 +2917,13 @@ test("Phase 1 PR #2: Round 2 scanner proof reconciliation, lagging-safe RPC erro
         transactionIndex: 0,
         status: "success",
         logs: [
-          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 0, "CommunityRegistered", { communityId: COMMUNITY_A }, [{ type: "address" }], [CONTROLLER_A]),
-          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 1, "CommunityBound", { communityId: COMMUNITY_A, communityKey: COMMUNITY_KEY_A, installationId: INSTALL_A }, [], []),
-          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 2, "OriginConfigured", { communityId: COMMUNITY_A, configurationRevision: 1n }, [{ type: "tuple", components: [{ name: "originSha256", type: "bytes32" }, { name: "revision", type: "uint64" }, { name: "controllerRevision", type: "uint64" }] }], [{ originSha256: sha256Hex(ORIGIN_A), revision: 1n, controllerRevision: 1n }]),
-          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 3, "ConfigurationPublished", { communityId: COMMUNITY_A, revision: 1n }, [{ type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }], [CONTROLLER_A, PUBLISHER_A, ZERO_ADDRESS, ZERO_ADDRESS, cfg1.sha256, cfg1Uri]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 0, "CommunityRegistered", { communityId: COMMUNITY_A, registry: ZERO_ADDRESS }, [{ type: "bytes32" }], [ZERO_BYTES32]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 1, "CommunityBound", { communityId: COMMUNITY_A }, [{ type: "tuple", components: [{ name: "communityKey", type: "bytes32" }, { name: "installationId", type: "bytes32" }] }], [{ communityKey: COMMUNITY_KEY_A, installationId: INSTALL_A }]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 2, "OriginConfigured", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "tuple", components: [{ name: "sha256Digest", type: "bytes32" }, { name: "revision", type: "uint64" }, { name: "controllerRevision", type: "uint64" }] }], [1n, { sha256Digest: sha256Hex(ORIGIN_A), revision: 1n, controllerRevision: 1n }]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 3, "ConfigurationPublished", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }], [1n, CONTROLLER_A, PUBLISHER_A, ZERO_ADDRESS, ZERO_ADDRESS, cfg1.sha256, cfg1Uri]),
           encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 4, "ListingChanged", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "bool" }, { type: "bytes32" }], [1n, true, ZERO_BYTES32]),
-          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 5, "Web2Verified", { communityId: COMMUNITY_A, verificationRevision: 1n }, [{ type: "tuple", components: [{ name: "originRevision", type: "uint64" }, { name: "controllerRevision", type: "uint64" }, { name: "observedAt", type: "uint64" }, { name: "validUntil", type: "uint64" }, { name: "evidenceSha256", type: "bytes32" }] }], [{ originRevision: 1n, controllerRevision: 1n, observedAt: 1_766_660_000n, validUntil: 1_766_800_000n, evidenceSha256: `0x${"5".repeat(64)}` }]),
-          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 6, "Web2ProofGenerationAccepted", { communityId: COMMUNITY_A, verificationRevision: 1n }, [{ type: "uint64" }], [1n]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 5, "Web2Verified", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "tuple", components: [{ name: "originRevision", type: "uint64" }, { name: "controllerRevision", type: "uint64" }, { name: "observedAt", type: "uint64" }, { name: "validUntil", type: "uint64" }, { name: "evidenceSha256", type: "bytes32" }] }], [1n, { originRevision: 1n, controllerRevision: 1n, observedAt: 1_766_660_000n, validUntil: 1_766_800_000n, evidenceSha256: `0x${"5".repeat(64)}` }]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 6, "Web2ProofGenerationAccepted", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "uint64" }], [1n, 1n]),
         ],
       },
     ],
@@ -3228,9 +3231,9 @@ test("Phase 1 PR #2: Round 2 numeric 11-rev config repair, video offset isolatio
     const rawLog = encodeDirLog(
       dep.directory.address, 100n, bh(100), txHash, r, 0,
       "ConfigurationPublished",
-      { communityId: COMMUNITY_A, revision: BigInt(r) },
-      [{ type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }],
-      [CONTROLLER_A, info.pub, ZERO_ADDRESS, ZERO_ADDRESS, info.sha, info.uri],
+      { communityId: COMMUNITY_A },
+      [{ type: "uint64" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }],
+      [BigInt(r), CONTROLLER_A, info.pub, ZERO_ADDRESS, ZERO_ADDRESS, info.sha, info.uri],
     );
     await pool.query(
       `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex, canonical)
@@ -3301,7 +3304,13 @@ test("Phase 1 PR #2: Round 2 numeric 11-rev config repair, video offset isolatio
   const seedCommBCfg = async (rev: number, pub: Address, valState: "ok" | "missing", rawBytes: Buffer, revocs: readonly { publisher: Address; fromBlock: bigint }[]) => {
     const txh = tx(`cb0${rev.toString(16)}`);
     const sha = sha256Hex(rawBytes);
-    const lg = encodeDirLog(dep.directory.address, 100n, bh(100), txh, 20 + rev, 0, "ConfigurationPublished", { communityId: COMMUNITY_B, revision: BigInt(rev) }, [{ type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }], [CONTROLLER_A, pub, ZERO_ADDRESS, ZERO_ADDRESS, sha, `ipfs://bafy-cb-${rev}`]);
+    const lg = encodeDirLog(
+      dep.directory.address, 100n, bh(100), txh, 20 + rev, 0,
+      "ConfigurationPublished",
+      { communityId: COMMUNITY_B },
+      [{ type: "uint64" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }],
+      [BigInt(rev), CONTROLLER_A, pub, ZERO_ADDRESS, ZERO_ADDRESS, sha, `ipfs://bafy-cb-${rev}`],
+    );
     await pool.query(
       `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex, canonical)
        VALUES ($1,$2,$3,$4,0,100,$5,$6,$7,$8::jsonb,$9,TRUE)`,
@@ -3435,23 +3444,33 @@ test("Phase 1 PR #2: Round 2 numeric 11-rev config repair, video offset isolatio
   );
 
   const songCGood = {
-    schema: "pirate.community-post/4",
+    schema: "pirate.community-post/3",
     chainId: 6343,
     postsContract: dep.posts.address,
     communityId: COMMUNITY_C,
     postId: SONG_POST_B,
     authorId: AUTHOR_A,
-    kind: 0,
+    kind: "song",
     revision: 1,
     configurationRevision: 1,
-    rating: "general",
-    language: "en",
+    publishedAt: NOW_SEC - 20,
     title: "Valid Song C",
-    artist: "Artist C",
-    allowsDerivatives: true,
-    admissionPolicy: { version: UNREGISTERED_OWNER_POLICY_VERSION, sha256: UNREGISTERED_OWNER_POLICY_HASH },
-    audio: { uri: mp3Uri, sha256: mp3Sha, byteLength: mp3Bytes.byteLength, mediaType: "audio/mpeg", durationMs: 24_000 },
-    lyrics: null,
+    language: "en",
+    rating: "general",
+    media: [
+      { role: "audio", uri: mp3Uri, sha256: mp3Sha, byteLength: mp3Bytes.byteLength, mediaType: "audio/mpeg" },
+    ],
+    registration: { status: "absent", reason: "deferred_for_launch" },
+    admission: {
+      policyVersion: UNREGISTERED_OWNER_POLICY_VERSION,
+      policySha256: UNREGISTERED_OWNER_POLICY_HASH,
+      decision: "publish",
+      rating: "general",
+      coverDisplayed: false,
+      evidenceSha256: `0x${"7".repeat(64)}` as Hex,
+      automatedContent: "deferred",
+      declarationSource: "operator_declared",
+    },
   };
   const songCGoodBytes = Buffer.from(canonicalJson(songCGood), "utf8");
   const songCGoodSha = sha256Hex(songCGoodBytes);
@@ -4144,6 +4163,8 @@ test("Phase 1 PR #2: Round 2 numeric 11-rev config repair, video offset isolatio
     `UPDATE community_post_overlays SET item_expires_at_ms = NULL WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
     [dep.deploymentId, COMMUNITY_C, SONG_POST_B],
   );
+  const validArtOk = await pollSongArtwork(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, postId: SONG_POST_B, egress: discEgress, blobStore, clock: () => fakeNowMs });
+  assert.equal(validArtOk.updated, true, "Eligible song artwork with matching digest and Content-Type must commit cleanly");
 
   // Neon #3: Concurrent discovery invalidation + artwork + community images + authors MUST NOT deadlock (40P01)!
   await Promise.all([
