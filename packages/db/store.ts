@@ -4527,14 +4527,22 @@ export interface HoldResolutionInput {
   readonly logIndex?: number;
 }
 
+type ScanRangeIssueCode =
+  | "scan_range_boundary_mismatch"
+  | "scan_range_overlap_detected"
+  | "scan_range_log_count_mismatch";
+
 type ScanRangeInspectionResult =
   | { readonly ok: true; readonly covered: bigint | null }
-  | { readonly ok: false; readonly code: "scan_range_boundary_mismatch" | "scan_range_overlap_detected"; readonly message: string };
+  | { readonly ok: false; readonly code: ScanRangeIssueCode; readonly message: string };
 
 /**
- * Verifies every canonical scan_ranges row for a contract against canonical block_headers
- * (checking both start and end boundary hashes and rejecting any overlap) and computes
- * proven contiguous coverage starting at or before startBlock.
+ * Single set-based SQL check verifying every canonical scan_ranges row for a contract:
+ * - Joins both start and end boundaries to canonical block_headers;
+ * - Rejects any overlapping ranges via a running prior-max window;
+ * - Rejects negative log_count or any mismatch against actual canonical raw_logs in [from_block, to_block];
+ * - Computes proven contiguous coverage starting at or before startBlock.
+ * Runs in one bounded query per contract regardless of historical range count.
  */
 async function inspectCanonicalScanRangesInTx(
   client: PgClient,
@@ -4542,80 +4550,135 @@ async function inspectCanonicalScanRangesInTx(
   contractAddr: string,
   startBlock: bigint,
 ): Promise<ScanRangeInspectionResult> {
-  const ranges = await client.query<{
-    from_block_text: string;
-    to_block_text: string;
-    from_block_hash: string;
-    to_block_hash: string;
+  const res = await client.query<{
+    issue_code: ScanRangeIssueCode | null;
+    issue_from: string | null;
+    issue_to: string | null;
+    issue_prev_max_to: string | null;
+    issue_recorded_count: number | null;
+    issue_actual_count: string | null;
+    covered: string | null;
   }>(
-    `SELECT sr.from_block::text AS from_block_text,
-            sr.to_block::text AS to_block_text,
-            sr.from_block_hash,
-            sr.to_block_hash
+    `WITH ordered AS (
+       SELECT
+         sr.from_block,
+         sr.to_block,
+         sr.from_block_hash,
+         sr.to_block_hash,
+         sr.log_count,
+         bh_from.block_hash AS canon_from_hash,
+         bh_to.block_hash AS canon_to_hash,
+         MAX(sr.to_block) OVER (
+           ORDER BY sr.from_block ASC, sr.to_block ASC
+           ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+         ) AS prev_max_to,
+         (
+           SELECT COUNT(*)::bigint
+             FROM raw_logs rl
+            WHERE rl.deployment_id = sr.deployment_id
+              AND rl.contract_address = sr.contract_address
+              AND rl.canonical = TRUE
+              AND rl.block_number >= sr.from_block
+              AND rl.block_number <= sr.to_block
+         ) AS actual_log_count
        FROM scan_ranges sr
-      WHERE sr.deployment_id = $1 AND sr.contract_address = $2 AND sr.canonical = TRUE
-      ORDER BY sr.from_block ASC, sr.to_block ASC`,
-    [deploymentId, contractAddr],
+       LEFT JOIN block_headers bh_from
+         ON bh_from.deployment_id = sr.deployment_id
+        AND bh_from.block_number = sr.from_block
+        AND bh_from.canonical = TRUE
+       LEFT JOIN block_headers bh_to
+         ON bh_to.deployment_id = sr.deployment_id
+        AND bh_to.block_number = sr.to_block
+        AND bh_to.canonical = TRUE
+       WHERE sr.deployment_id = $1
+         AND sr.contract_address = $2
+         AND sr.canonical = TRUE
+     ),
+     first_issue AS (
+       SELECT
+         CASE
+           WHEN canon_from_hash IS NULL OR canon_from_hash <> from_block_hash THEN 'scan_range_boundary_mismatch'
+           WHEN canon_to_hash IS NULL OR canon_to_hash <> to_block_hash THEN 'scan_range_boundary_mismatch'
+           WHEN prev_max_to IS NOT NULL AND from_block <= prev_max_to THEN 'scan_range_overlap_detected'
+           WHEN log_count < 0 OR actual_log_count <> log_count THEN 'scan_range_log_count_mismatch'
+           ELSE NULL
+         END AS issue_code,
+         from_block::text AS issue_from,
+         to_block::text AS issue_to,
+         prev_max_to::text AS issue_prev_max_to,
+         log_count AS issue_recorded_count,
+         actual_log_count::text AS issue_actual_count
+       FROM ordered
+       WHERE (canon_from_hash IS NULL OR canon_from_hash <> from_block_hash)
+          OR (canon_to_hash IS NULL OR canon_to_hash <> to_block_hash)
+          OR (prev_max_to IS NOT NULL AND from_block <= prev_max_to)
+          OR (log_count < 0 OR actual_log_count <> log_count)
+       ORDER BY from_block ASC, to_block ASC
+       LIMIT 1
+     ),
+     starting AS (
+       SELECT
+         from_block,
+         to_block,
+         LAG(to_block) OVER (ORDER BY from_block ASC, to_block ASC) AS rel_prev_to
+       FROM ordered
+       WHERE to_block >= $3::numeric
+     ),
+     contig AS (
+       SELECT
+         from_block,
+         to_block,
+         SUM(
+           CASE
+             WHEN rel_prev_to IS NULL THEN
+               CASE WHEN from_block <= $3::numeric THEN 0 ELSE 1 END
+             WHEN from_block = rel_prev_to + 1 THEN 0
+             ELSE 1
+           END
+         ) OVER (
+           ORDER BY from_block ASC, to_block ASC
+           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+         ) AS gap_count
+       FROM starting
+     ),
+     coverage AS (
+       SELECT MAX(to_block)::text AS covered
+       FROM contig
+       WHERE gap_count = 0
+     )
+     SELECT
+       (SELECT issue_code FROM first_issue) AS issue_code,
+       (SELECT issue_from FROM first_issue) AS issue_from,
+       (SELECT issue_to FROM first_issue) AS issue_to,
+       (SELECT issue_prev_max_to FROM first_issue) AS issue_prev_max_to,
+       (SELECT issue_recorded_count FROM first_issue) AS issue_recorded_count,
+       (SELECT issue_actual_count FROM first_issue) AS issue_actual_count,
+       (SELECT covered FROM coverage) AS covered`,
+    [deploymentId, contractAddr, startBlock.toString()],
   );
-  if (ranges.rowCount === 0) return { ok: true, covered: null };
-
-  let prevTo: bigint | null = null;
-  let covered: bigint | null = null;
-  let gapSeen = false;
-
-  for (const r of ranges.rows) {
-    const fromHdr = await client.query<{ block_hash: string }>(
-      `SELECT block_hash FROM block_headers
-        WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE`,
-      [deploymentId, r.from_block_text],
-    );
-    if (fromHdr.rowCount !== 1 || fromHdr.rows[0]!.block_hash !== r.from_block_hash) {
+  const row = res.rows[0]!;
+  if (row.issue_code !== null) {
+    if (row.issue_code === "scan_range_boundary_mismatch") {
       return {
         ok: false,
         code: "scan_range_boundary_mismatch",
-        message: `Canonical range start boundary mismatch at block ${r.from_block_text} for ${contractAddr}`,
+        message: `Canonical range boundary mismatch for ${contractAddr} on [${row.issue_from}, ${row.issue_to}]`,
       };
     }
-    const toHdr = await client.query<{ block_hash: string }>(
-      `SELECT block_hash FROM block_headers
-        WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE`,
-      [deploymentId, r.to_block_text],
-    );
-    if (toHdr.rowCount !== 1 || toHdr.rows[0]!.block_hash !== r.to_block_hash) {
-      return {
-        ok: false,
-        code: "scan_range_boundary_mismatch",
-        message: `Canonical range end boundary mismatch at block ${r.to_block_text} for ${contractAddr}`,
-      };
-    }
-
-    const from = BigInt(r.from_block_text);
-    const to = BigInt(r.to_block_text);
-    if (prevTo !== null && from <= prevTo) {
+    if (row.issue_code === "scan_range_overlap_detected") {
       return {
         ok: false,
         code: "scan_range_overlap_detected",
-        message: `Overlapping canonical scan ranges detected at block ${from} <= ${prevTo} for ${contractAddr}`,
+        message: `Overlapping canonical scan ranges detected at block ${row.issue_from} <= ${row.issue_prev_max_to} for ${contractAddr}`,
       };
     }
-    prevTo = to;
-
-    if (!gapSeen) {
-      if (covered === null) {
-        if (to < startBlock) continue;
-        if (from <= startBlock) {
-          covered = to;
-        } else {
-          gapSeen = true;
-        }
-      } else if (from === covered + 1n) {
-        covered = to;
-      } else {
-        gapSeen = true;
-      }
-    }
+    return {
+      ok: false,
+      code: "scan_range_log_count_mismatch",
+      message: `Canonical scan range [${row.issue_from}, ${row.issue_to}] for ${contractAddr} recorded log_count=${row.issue_recorded_count} but canonical raw_logs has ${row.issue_actual_count}`,
+    };
   }
-  return { ok: true, covered };
+  return { ok: true, covered: row.covered === null ? null : BigInt(row.covered) };
 }
 
 /**
@@ -4890,9 +4953,11 @@ export async function publishSafeStateAndResolveHolds(
         }
       }
 
-      // 5. Verify contiguous, non-overlapping, boundary-hash-verified canonical scan_ranges for
-      //    each contract from its own start through safeBlockNumber; freeze under lock if the
-      //    scanned pointer claims coverage across a missing range, gap, overlap, or boundary break.
+      // 5. Verify contiguous, non-overlapping, boundary- and log-count-verified canonical scan_ranges
+      //    for EACH started contract all the way through the persisted scanned_block height (not just
+      //    safeBlockNumber), freezing under lock on any gap, overlap, boundary break, or log-count
+      //    discrepancy before invoking the reducer callback.
+      const scannedHeight = BigInt(dep.scanned_block!);
       for (const [contractLabel, contractAddr, contractStart] of [
         ["directory", dep.directory_address, dirStart],
         ["posts", dep.posts_address, postsStart],
@@ -4907,12 +4972,12 @@ export async function publishSafeStateAndResolveHolds(
           return await freezeUnderLock(scanCheck.code, scanCheck.message);
         }
         if (
-          input.safeBlockNumber >= contractStart &&
-          (scanCheck.covered === null || scanCheck.covered < input.safeBlockNumber)
+          scannedHeight >= contractStart &&
+          (scanCheck.covered === null || scanCheck.covered < scannedHeight)
         ) {
           return await freezeUnderLock(
             "scan_range_coverage_gap",
-            `Missing contiguous canonical ${contractLabel} scan_ranges coverage from ${contractStart} through ${input.safeBlockNumber} (covered=${scanCheck.covered ?? "none"})`,
+            `Missing contiguous canonical ${contractLabel} scan_ranges coverage from ${contractStart} through claimed scanned_block ${scannedHeight} (covered=${scanCheck.covered ?? "none"})`,
           );
         }
       }
@@ -5623,30 +5688,36 @@ export async function rollbackDeploymentToAncestor(
 
     const dirStart = BigInt(dep.directory_start_block);
     const postsStart = BigInt(dep.posts_start_block);
-
-    const dirCov =
-      dirStart > input.ancestorBlockNumber
-        ? input.ancestorBlockNumber
-        : await maxContiguousForContract(dep.directory_address, dirStart);
-    const postsCov =
-      postsStart > input.ancestorBlockNumber
-        ? input.ancestorBlockNumber
-        : await maxContiguousForContract(dep.posts_address, postsStart);
+    const earliestStart = dirStart < postsStart ? dirStart : postsStart;
 
     let provenCap: bigint | null;
-    if (dirCov === null) {
+    if (input.ancestorBlockNumber < earliestStart) {
+      // Still verify integrity of any surviving pre-start canonical scan_ranges, then reset
+      // scanned/reconciled/served heads to NULL (retaining the canonical ancestor header as evidence)
+      // so subsequent recovery starts cleanly from earliestStart without demanding pre-start headers.
+      await maxContiguousForContract(dep.directory_address, dirStart);
+      await maxContiguousForContract(dep.posts_address, postsStart);
       provenCap = null;
-    } else if (postsCov === null) {
-      const beforePosts = postsStart - 1n;
-      if (beforePosts < dirStart) {
-        provenCap = null;
-      } else {
-        const cap = dirCov < beforePosts ? dirCov : beforePosts;
-        provenCap = cap < input.ancestorBlockNumber ? cap : input.ancestorBlockNumber;
-      }
     } else {
-      const minCov = dirCov < postsCov ? dirCov : postsCov;
-      provenCap = minCov < input.ancestorBlockNumber ? minCov : input.ancestorBlockNumber;
+      const inspectedDir = await maxContiguousForContract(dep.directory_address, dirStart);
+      const inspectedPosts = await maxContiguousForContract(dep.posts_address, postsStart);
+      const dirCov = dirStart > input.ancestorBlockNumber ? input.ancestorBlockNumber : inspectedDir;
+      const postsCov = postsStart > input.ancestorBlockNumber ? input.ancestorBlockNumber : inspectedPosts;
+
+      if (dirCov === null) {
+        provenCap = null;
+      } else if (postsCov === null) {
+        const beforePosts = postsStart - 1n;
+        if (beforePosts < dirStart) {
+          provenCap = null;
+        } else {
+          const cap = dirCov < beforePosts ? dirCov : beforePosts;
+          provenCap = cap < input.ancestorBlockNumber ? cap : input.ancestorBlockNumber;
+        }
+      } else {
+        const minCov = dirCov < postsCov ? dirCov : postsCov;
+        provenCap = minCov < input.ancestorBlockNumber ? minCov : input.ancestorBlockNumber;
+      }
     }
 
     const clampHead = (current: string | null, ceiling: bigint | null): bigint | null => {

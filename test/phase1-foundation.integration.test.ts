@@ -457,7 +457,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count, canonical)
        VALUES
-         ($1,$2,98,111,$3,$4,12,TRUE),
+         ($1,$2,98,111,$3,$4,19,TRUE),
          ($1,$5,98,111,$3,$4,8,TRUE)`,
       [depLowTest.deploymentId, depLowTest.directory.address, h(98), h(111), depLowTest.posts.address],
     );
@@ -2548,6 +2548,10 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         dupOriginB4.dataHex,
       ],
     );
+    await pool.query(
+      `UPDATE scan_ranges SET log_count = 20 WHERE deployment_id = $1 AND contract_address = $2 AND from_block = 98 AND to_block = 111`,
+      [depLowTest.deploymentId, depLowTest.directory.address],
+    );
     await assert.rejects(
       () =>
         publishSafeStateAndResolveHolds(pool, {
@@ -2584,6 +2588,10 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     await pool.query(
       `DELETE FROM raw_logs WHERE deployment_id = $1 AND tx_hash = $2 AND log_index = 2`,
       [depLowTest.deploymentId, txCfgBOrigin4],
+    );
+    await pool.query(
+      `UPDATE scan_ranges SET log_count = 19 WHERE deployment_id = $1 AND contract_address = $2 AND from_block = 98 AND to_block = 111`,
+      [depLowTest.deploymentId, depLowTest.directory.address],
     );
 
     // R7 Blocking 3 + R12 Blocking 1: Changed origin on COMMUNITY_B (block 110) with UNAVAILABLE
@@ -3069,16 +3077,125 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(BigInt(afterDivBoundary.reconciliation_version), test2FenceVer + 1n);
     test2FenceVer = BigInt(afterDivBoundary.reconciliation_version);
 
-    // Replace with valid zero-log Directory range [113, 113] -> publishes cleanly!
+    // R14 High 1: Reject negative log_count at schema level, freeze on missing raw_log (log_count=1, 0 rows)
+    // and extra raw_log (log_count=0, 1 row) before invoking callback, refuse inconsistent range on rollback,
+    // and accept valid zero-log range (log_count=0, 0 rows)!
+    await expectPgErrorCode(
+      () =>
+        pool.query(
+          `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count, canonical)
+           VALUES ($1,$2,113,113,$3,$3,-1,TRUE)`,
+          [depLowTest.deploymentId, depLowTest.directory.address, h(113)],
+        ),
+      "23514",
+    );
+    // Missing raw_log: range claims log_count=1 with 0 canonical raw_logs in block 113!
     await pool.query(
       `DELETE FROM scan_ranges WHERE deployment_id = $1 AND contract_address = $2 AND from_block = 113`,
       [depLowTest.deploymentId, depLowTest.directory.address],
     );
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count, canonical)
-       VALUES ($1,$2,113,113,$3,$3,0,TRUE)`,
+       VALUES ($1,$2,113,113,$3,$3,1,TRUE)`,
       [depLowTest.deploymentId, depLowTest.directory.address, h(113)],
     );
+    await pool.query(
+      `UPDATE tip_watcher_state SET observed_tip_block = 113, observed_tip_hash = $2, covered_from_block = 98, last_ok_at = now(), last_error = NULL
+        WHERE deployment_id = $1`,
+      [depLowTest.deploymentId, h(113)],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
+    let missingLogCbCalled = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: depLowTest.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 113n,
+          safeBlockHash: h(113),
+          applyReduction: async () => {
+            missingLogCbCalled = true;
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "scan_range_log_count_mismatch",
+    );
+    assert.equal(missingLogCbCalled, false, "Callback must not run when scan_range log_count disagrees with raw_logs");
+    const afterMissingLogCount = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterMissingLogCount.served_block, "112");
+    assert.equal(afterMissingLogCount.freeze_reason, "scan_range_log_count_mismatch");
+    assert.equal(BigInt(afterMissingLogCount.reconciliation_version), test2FenceVer + 1n);
+    const watcherAfterMissingLog = (
+      await pool.query<{ last_ok_at: unknown; last_error: string | null }>(
+        `SELECT last_ok_at, last_error FROM tip_watcher_state WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(watcherAfterMissingLog.last_ok_at, null);
+    assert.equal(watcherAfterMissingLog.last_error, "scan_range_log_count_mismatch");
+    test2FenceVer = BigInt(afterMissingLogCount.reconciliation_version);
+
+    // Rollback must also refuse an inconsistent log_count range as proven recovery evidence!
+    await assert.rejects(
+      () =>
+        rollbackDeploymentToAncestor(pool, {
+          deploymentId: depLowTest.deploymentId,
+          ancestorBlockNumber: 113n,
+          ancestorBlockHash: h(113),
+          freezeReason: "inconsistent_count_rollback",
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "scan_range_log_count_mismatch",
+    );
+    test2FenceVer = BigInt(
+      (await pool.query<{ reconciliation_version: string }>(`SELECT reconciliation_version FROM deployments WHERE deployment_id = $1`, [depLowTest.deploymentId])).rows[0]!.reconciliation_version,
+    );
+
+    // Extra raw_log: range claims log_count=0 while 1 canonical raw_log exists in block 113!
+    const txExtra113 = `0x${"e".repeat(62)}13` as Hex;
+    await pool.query(
+      `UPDATE scan_ranges SET log_count = 0 WHERE deployment_id = $1 AND contract_address = $2 AND from_block = 113`,
+      [depLowTest.deploymentId, depLowTest.directory.address],
+    );
+    await pool.query(
+      `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex, canonical)
+       VALUES ($1,$2,$3,$4,0,113,$5,0,$6,'[]'::jsonb,'0x',TRUE)`,
+      [depLowTest.deploymentId, depLowTest.directory.address, h(113), txExtra113, h(112), `0x${"a".repeat(64)}`],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
+    let extraLogCbCalled = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: depLowTest.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 113n,
+          safeBlockHash: h(113),
+          applyReduction: async () => {
+            extraLogCbCalled = true;
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "scan_range_log_count_mismatch",
+    );
+    assert.equal(extraLogCbCalled, false);
+    const afterExtraLogCount = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterExtraLogCount.served_block, "112");
+    assert.equal(afterExtraLogCount.freeze_reason, "scan_range_log_count_mismatch");
+    assert.equal(BigInt(afterExtraLogCount.reconciliation_version), test2FenceVer + 1n);
+    test2FenceVer = BigInt(afterExtraLogCount.reconciliation_version);
+    await pool.query(`DELETE FROM raw_logs WHERE deployment_id = $1 AND tx_hash = $2`, [depLowTest.deploymentId, txExtra113]);
+
+    // Valid zero-log Directory range [113, 113] (log_count=0, 0 rows) -> publishes cleanly!
     await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: depLowTest.deploymentId,
@@ -3093,15 +3210,73 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       "Valid zero-log scan ranges for both contracts must advance served_block cleanly",
     );
 
-    // R13 High 2 (divergent stored scanned_block_hash at empty scanned block 115 ahead of served 113):
-    // Submitting stored hash A, replacement hash B, OR lower target 114 MUST ALL freeze under lock!
-    const h115Alt = `0x${"c".repeat(62)}15` as Hex;
+    // R14 High 2 (unproven gap above safe target through claimed scanned_block):
+    // With served=113 and scanned=116, leaving an interior gap at 115 (ranges [114,114] and [116,116])
+    // OR omitting trailing range [116,116] MUST freeze BEFORE callback even when publishing lower safe target 114!
     await pool.query(
       `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
        VALUES
          ($1,114,$2,$3,1766660414,TRUE),
-         ($1,115,$4,$2,1766660415,TRUE)`,
-      [depLowTest.deploymentId, h(114), h(113), h(115)],
+         ($1,115,$4,$2,1766660415,TRUE),
+         ($1,116,$5,$4,1766660416,TRUE)`,
+      [depLowTest.deploymentId, h(114), h(113), h(115), h(116)],
+    );
+    await pool.query(
+      `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count, canonical)
+       VALUES
+         ($1,$2,114,114,$3,$3,0,TRUE),
+         ($1,$2,116,116,$4,$4,0,TRUE),
+         ($1,$5,114,116,$3,$4,0,TRUE)`,
+      [depLowTest.deploymentId, depLowTest.directory.address, h(114), h(116), depLowTest.posts.address],
+    );
+    await pool.query(
+      `UPDATE deployments SET scanned_block = 116, scanned_block_hash = $2 WHERE deployment_id = $1`,
+      [depLowTest.deploymentId, h(116)],
+    );
+    await pool.query(
+      `UPDATE tip_watcher_state SET observed_tip_block = 116, observed_tip_hash = $2, covered_from_block = 98, last_ok_at = now(), last_error = NULL
+        WHERE deployment_id = $1`,
+      [depLowTest.deploymentId, h(116)],
+    );
+    let gapAboveSafeCbCalled = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: depLowTest.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 114n,
+          safeBlockHash: h(114),
+          applyReduction: async () => {
+            gapAboveSafeCbCalled = true;
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "scan_range_coverage_gap",
+    );
+    assert.equal(gapAboveSafeCbCalled, false, "Interior gap above safe target through scanned_block must freeze before callback");
+    const afterInteriorGapAboveSafe = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterInteriorGapAboveSafe.served_block, "113");
+    assert.equal(afterInteriorGapAboveSafe.freeze_reason, "scan_range_coverage_gap");
+    assert.equal(BigInt(afterInteriorGapAboveSafe.reconciliation_version), test2FenceVer + 1n);
+    const watcherAfterGapAboveSafe = (
+      await pool.query<{ last_ok_at: unknown; last_error: string | null }>(
+        `SELECT last_ok_at, last_error FROM tip_watcher_state WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(watcherAfterGapAboveSafe.last_ok_at, null);
+    assert.equal(watcherAfterGapAboveSafe.last_error, "scan_range_coverage_gap");
+    test2FenceVer = BigInt(afterInteriorGapAboveSafe.reconciliation_version);
+
+    // Also omit trailing range [116,116] while [114,115] is covered and scanned=116 -> freezes before callback!
+    await pool.query(
+      `DELETE FROM scan_ranges WHERE deployment_id = $1 AND from_block >= 114`,
+      [depLowTest.deploymentId],
     );
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count, canonical)
@@ -3110,10 +3285,44 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
          ($1,$5,114,115,$3,$4,0,TRUE)`,
       [depLowTest.deploymentId, depLowTest.directory.address, h(114), h(115), depLowTest.posts.address],
     );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [depLowTest.deploymentId]);
+    let tailGapCbCalled = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: depLowTest.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 114n,
+          safeBlockHash: h(114),
+          applyReduction: async () => {
+            tailGapCbCalled = true;
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "scan_range_coverage_gap",
+    );
+    assert.equal(tailGapCbCalled, false, "Missing trailing scanned block range must freeze before callback");
+    const afterTailGapAboveSafe = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [depLowTest.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterTailGapAboveSafe.served_block, "113");
+    assert.equal(afterTailGapAboveSafe.freeze_reason, "scan_range_coverage_gap");
+    assert.equal(BigInt(afterTailGapAboveSafe.reconciliation_version), test2FenceVer + 1n);
+    test2FenceVer = BigInt(afterTailGapAboveSafe.reconciliation_version);
+
+    // Clean up temporary block 116 and restore scanned_block=115 with [114,115] intact for broken scanned_block_hash test!
+    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 116`, [depLowTest.deploymentId]);
     await pool.query(
-      `UPDATE deployments SET scanned_block = 115, scanned_block_hash = $2 WHERE deployment_id = $1`,
+      `UPDATE deployments SET freeze_reason = NULL, scanned_block = 115, scanned_block_hash = $2 WHERE deployment_id = $1`,
       [depLowTest.deploymentId, h(115)],
     );
+
+    // R13 High 2 (divergent stored scanned_block_hash at empty scanned block 115 ahead of served 113):
+    // Submitting stored hash A, replacement hash B, OR lower target 114 MUST ALL freeze under lock!
+    const h115Alt = `0x${"c".repeat(62)}15` as Hex;
     // Replace canonical header at 115 (h(115) -> parent-linked h115Alt) while deployments.scanned_block_hash still holds h(115)!
     await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 115`, [depLowTest.deploymentId]);
     await pool.query(
@@ -3158,7 +3367,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       [depLowTest.deploymentId, h(115), h(114)],
     );
 
-    // Clean up test-2 synthetic posts, revocations, configs, sibling COMMUNITY_B, authorities, and restore COMMUNITY_A baseline for Test 3.
+    // Clean up test-2 synthetic posts, revocations, configs, sibling COMMUNITY_B, authorities, and restore COMMUNITY_A baseline.
     await withTransaction(pool, async (client) => {
       await client.query(`DELETE FROM publisher_revocations WHERE deployment_id = $1`, [depLowTest.deploymentId]);
       await client.query(`DELETE FROM post_revisions WHERE deployment_id = $1`, [depLowTest.deploymentId]);
@@ -3168,6 +3377,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       await client.query(`DELETE FROM proof_authority_baselines WHERE deployment_id = $1`, [depLowTest.deploymentId]);
       await client.query(`DELETE FROM projection_applied_events WHERE deployment_id = $1`, [depLowTest.deploymentId]);
       await client.query(`DELETE FROM raw_logs WHERE deployment_id = $1`, [depLowTest.deploymentId]);
+      await client.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [depLowTest.deploymentId]);
       await client.query(`DELETE FROM communities WHERE deployment_id = $1 AND community_id = $2`, [depLowTest.deploymentId, COMMUNITY_B]);
       await client.query(
         `UPDATE communities
@@ -3186,14 +3396,78 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       );
     });
 
-    // Reject a late lower canonical head (101 after 110) and wrong expectedReconciliationVersion!
+    // R14 Medium 3 (pre-start rollback): rolling back depLowTest (startBlock=98) to an ancestor at
+    // block 96 (with NO header 97!) must reset scanned/reconciled/served heads to NULL while retaining
+    // canonical header 96 as evidence, so subsequent recovery from 98..100 publishes cleanly without header 97!
+    const h96 = `0x${"1".repeat(62)}60` as Hex;
+    const h98Rec = `0x${"2".repeat(62)}62` as Hex;
+    const h99Rec = `0x${"2".repeat(62)}63` as Hex;
+    const h100Rec = `0x${"2".repeat(62)}64` as Hex;
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,96,$2,$3,1766660396,TRUE)`,
+      [depLowTest.deploymentId, h96, `0x${"0".repeat(64)}`],
+    );
+    const rolledPreStart = await rollbackDeploymentToAncestor(pool, {
+      deploymentId: depLowTest.deploymentId,
+      ancestorBlockNumber: 96n,
+      ancestorBlockHash: h96,
+      freezeReason: "pre_start_reorg",
+    });
+    assert.equal(rolledPreStart.scannedBlock, null, "Pre-start rollback must reset scanned_block to NULL");
+    assert.equal(rolledPreStart.reconciledBlock, null, "Pre-start rollback must reset reconciled_block to NULL");
+    assert.equal(rolledPreStart.servedBlock, null, "Pre-start rollback must reset served_block to NULL");
+    assert.equal(
+      (await pool.query(`SELECT 1 FROM block_headers WHERE deployment_id = $1 AND block_number = 96 AND block_hash = $2 AND canonical = TRUE`, [depLowTest.deploymentId, h96])).rowCount,
+      1,
+      "Pre-start canonical ancestor header 96 must be retained as evidence",
+    );
+    assert.equal(
+      (await pool.query(`SELECT 1 FROM block_headers WHERE deployment_id = $1 AND block_number = 97`, [depLowTest.deploymentId])).rowCount,
+      0,
+      "Header 97 must remain absent",
+    );
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES
+         ($1,98,$2,$3,1766660398,TRUE),
+         ($1,99,$4,$2,1766660399,TRUE),
+         ($1,100,$5,$4,1766660400,TRUE)`,
+      [depLowTest.deploymentId, h98Rec, `0x${"0".repeat(64)}`, h99Rec, h100Rec],
+    );
+    await pool.query(
+      `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count, canonical)
+       VALUES
+         ($1,$2,98,100,$3,$4,0,TRUE),
+         ($1,$5,98,100,$3,$4,0,TRUE)`,
+      [depLowTest.deploymentId, depLowTest.directory.address, h98Rec, h100Rec, depLowTest.posts.address],
+    );
+    await pool.query(
+      `UPDATE deployments SET freeze_reason = NULL, scanned_block = 100, scanned_block_hash = $2 WHERE deployment_id = $1`,
+      [depLowTest.deploymentId, h100Rec],
+    );
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: depLowTest.deploymentId,
+      expectedReconciliationVersion: rolledPreStart.reconciliationVersion,
+      safeBlockNumber: 100n,
+      safeBlockHash: h100Rec,
+      resolutions: [],
+    });
+    assert.equal(
+      (await pool.query<{ served_block: string | null }>(`SELECT served_block FROM deployments WHERE deployment_id = $1`, [depLowTest.deploymentId])).rows[0]?.served_block,
+      "100",
+      "Recovery from 98..100 after pre-start rollback to 96 must succeed without header 97",
+    );
+    test2FenceVer = rolledPreStart.reconciliationVersion;
+
+    // Reject a late lower canonical head (99 after 100) and wrong expectedReconciliationVersion!
     await assert.rejects(
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: depLowTest.deploymentId,
           expectedReconciliationVersion: test2FenceVer,
-          safeBlockNumber: 101n,
-          safeBlockHash: h(101),
+          safeBlockNumber: 99n,
+          safeBlockHash: h99Rec,
           resolutions: [],
         }),
       (err: unknown) => err instanceof AggregateError && err.code === "backward_publication_rejected",
@@ -3203,8 +3477,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: depLowTest.deploymentId,
           expectedReconciliationVersion: test2FenceVer + 99n,
-          safeBlockNumber: 110n,
-          safeBlockHash: h(110),
+          safeBlockNumber: 100n,
+          safeBlockHash: h100Rec,
           resolutions: [],
         }),
       (err: unknown) => err instanceof AggregateError && err.code === "reconciliation_version_mismatch",
@@ -5869,9 +6143,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
        VALUES
-         ($1,$2,$3,$4,$5,$6,2),
+         ($1,$2,$3,$4,$5,$6,0),
          ($1,$2,$7,$7,$8,$8,2),
-         ($1,$9,$10,$4,$11,$6,2),
+         ($1,$9,$10,$4,$11,$6,1),
          ($1,$9,$7,$7,$8,$8,2)`,
       [dep6343.deploymentId, dep6343.directory.address, String(dirStartBlk), String(baseB + 5), hDirStart, h5R7, String(baseB + 6), h6R7, dep6343.posts.address, String(baseB), hb(0)],
     );
@@ -6272,6 +6546,11 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       );
     });
     await pool.query(
+      `UPDATE scan_ranges SET log_count = 3
+        WHERE deployment_id = $1 AND contract_address = $2 AND from_block = $3 AND to_block = $4 AND canonical = TRUE`,
+      [dep6343.deploymentId, dep6343.posts.address, String(baseB), String(baseB + 5)],
+    );
+    await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count, canonical)
        VALUES
          ($1,$2,$3,$3,$4,$4,2,TRUE),
@@ -6460,9 +6739,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
          ($1,$2,$3,$4,$5,$6,0),
          ($1,$2,$7,$7,$8,$8,1),
          ($1,$2,$9,$9,$10,$10,1),
-         ($1,$11,$12,$4,$13,$6,0),
+         ($1,$11,$12,$4,$13,$6,1),
          ($1,$11,$7,$7,$8,$8,0),
-         ($1,$11,$9,$9,$10,$10,0)`,
+         ($1,$11,$9,$9,$10,$10,2)`,
       [
         dep6343.deploymentId,
         dep6343.directory.address,
@@ -6652,7 +6931,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
        VALUES
          ($1,$2,$3,$4,$5,$6,0),
          ($1,$2,$7,$8,$9,$10,1),
-         ($1,$11,$12,$4,$13,$6,0),
+         ($1,$11,$12,$4,$13,$6,1),
          ($1,$11,$7,$8,$9,$10,2)`,
       [
         dep6343.deploymentId,
@@ -6897,7 +7176,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
        VALUES
          ($1,$2,$3,$4,$5,$6,4),
-         ($1,$7,$8,$4,$9,$6,1)`,
+         ($1,$2,$10,$10,$11,$11,0),
+         ($1,$7,$8,$4,$9,$6,1),
+         ($1,$7,$10,$10,$11,$11,0)`,
       [
         dep6343.deploymentId,
         dep6343.directory.address,
@@ -6908,6 +7189,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         dep6343.posts.address,
         String(baseB),
         hb(0),
+        String(baseB + 6),
+        h6R8Lag,
       ],
     );
     await pool.query(
@@ -7660,7 +7943,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
        VALUES
          ($1,$2,$3,$4,$5,$6,2),
-         ($1,$7,$8,$4,$9,$6,1)`,
+         ($1,$2,$10,$10,$11,$11,0),
+         ($1,$7,$8,$4,$9,$6,1),
+         ($1,$7,$10,$10,$11,$11,0)`,
       [
         dep6343.deploymentId,
         dep6343.directory.address,
@@ -7671,6 +7956,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         dep6343.posts.address,
         String(baseB),
         hb(0),
+        String(baseB + 5),
+        h5R8Frz1,
       ],
     );
     await withTransaction(pool, async (client) => {

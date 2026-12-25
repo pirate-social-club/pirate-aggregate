@@ -105,7 +105,7 @@ CREATE TABLE scan_ranges (
   log_count INTEGER NOT NULL,
   canonical BOOLEAN NOT NULL DEFAULT TRUE,
   PRIMARY KEY (deployment_id, contract_address, from_block, to_block, to_block_hash),
-  CHECK (from_block <= to_block)
+  CHECK (from_block <= to_block AND log_count >= 0)
 );
 CREATE INDEX scan_ranges_canonical_coverage
   ON scan_ranges (deployment_id, contract_address, from_block, to_block)
