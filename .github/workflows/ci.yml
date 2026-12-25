@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  release-ready:
+    name: release-ready
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify specification JSON blocks and ruleset
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, re, pathlib
+
+          spec = pathlib.Path("docs/SPEC.md").read_text(encoding="utf-8")
+          blocks = [json.loads(m.group(1)) for m in re.finditer(r"```json\n(.*?)\n```", spec, re.S)]
+          assert len(blocks) == 4, f"expected 4 json blocks in docs/SPEC.md, got {len(blocks)}"
+          d = blocks[0]["deployments"][0]
+          assert d["chainId"] == 6343
+          assert len(d["genesisHash"]) == 66
+          assert len(d["directory"]["runtimeHash"]) == 66
+          assert len(d["directory"]["abiSha256"]) == 66
+          assert len(d["posts"]["runtimeHash"]) == 66
+          vid_obj = {
+              "communityId": blocks[1]["binding"]["communityId"],
+              "mediaId": blocks[1]["posts"][1]["videoUuid"],
+              "schema": "pirate.video-id/1",
+          }
+          expected_vid = "0x" + hashlib.sha256(
+              json.dumps(vid_obj, separators=(",", ":"), sort_keys=True).encode()
+          ).hexdigest()
+          assert blocks[1]["posts"][1]["postId"] == expected_vid
+          ruleset = json.loads(pathlib.Path(".github/main-ruleset.json").read_text(encoding="utf-8"))
+          assert ruleset["bypass_actors"] == []
+          assert ruleset["enforcement"] == "active"
+          print("bootstrap checks passed")
+          PY
