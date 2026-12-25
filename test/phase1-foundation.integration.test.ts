@@ -56,6 +56,7 @@ import {
   stageDiscoveryDeltaPage,
   stageDiscoverySnapshotPage,
   withTransaction,
+  type PgPool,
 } from "../packages/db/store.ts";
 import {
   buildSimulated4326Deployment,
@@ -105,6 +106,17 @@ async function expectPgErrorCode(fn: () => Promise<unknown>, expectedCode: strin
     const code = (err as { code?: string })?.code;
     assert.equal(code, expectedCode, `Expected PostgreSQL code ${expectedCode}, got ${String(code)}`);
     return true;
+  });
+}
+
+async function resetDeploymentProjectionForFixture(pool: PgPool, deploymentId: string): Promise<void> {
+  await withTransaction(pool, async (client) => {
+    await client.query(`DELETE FROM publisher_revocations WHERE deployment_id = $1`, [deploymentId]);
+    await client.query(`DELETE FROM post_revisions WHERE deployment_id = $1`, [deploymentId]);
+    await client.query(`DELETE FROM posts WHERE deployment_id = $1`, [deploymentId]);
+    await client.query(`DELETE FROM config_revisions WHERE deployment_id = $1`, [deploymentId]);
+    await client.query(`DELETE FROM projection_applied_events WHERE deployment_id = $1`, [deploymentId]);
+    await client.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [deploymentId]);
   });
 }
 
@@ -4523,12 +4535,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
          ($1,$5,$6,$3,1766660006,TRUE)`,
       [dep6343.deploymentId, String(baseB + 5), h5R7, hb(4), String(baseB + 6), h6R7],
     );
-    await pool.query(`DELETE FROM publisher_revocations WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM post_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM posts WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM config_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM projection_applied_events WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await resetDeploymentProjectionForFixture(pool, dep6343.deploymentId);
     const r7Cfg1Bytes = Buffer.from('{"cfg":"r7-1"}', "utf8");
     const r7Cfg2Bytes = Buffer.from('{"cfg":"r7-2"}', "utf8");
     const r7Cfg2OrigBytes = Buffer.from('{"cfg":"r7-2-orig"}', "utf8");
@@ -4987,6 +4994,90 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(lateR7Hydr.displayedRev, 1n);
     assert.equal(lateR7Hydr.recoveryState, "recovered");
 
+    // R9 Blocking 1: Retrying commitFencedConfigHydration on already-verified r7Cfg2RevBytes CANNOT
+    // erase or narrow the revocation introduced by revision 2 (including via an invalid detour);
+    // only an identical retry succeeds and SONG_POST_B stays recovered on rev 1 until genuine rewind!
+    await assert.rejects(
+      () =>
+        commitFencedConfigHydration(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: rolledOrigOnly.reconciliationVersion,
+          expectedBlockHash: h6R7c,
+          expectedTxHash: txR7Cfg2Revoke,
+          expectedLogIndex: 0,
+          communityId: COMMUNITY_A,
+          configRevision: 2n,
+          rawManifestBytes: r7Cfg2RevBytes,
+          validationState: "ok",
+          revocations: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "conflicting_config_revocations",
+    );
+    await assert.rejects(
+      () =>
+        commitFencedConfigHydration(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: rolledOrigOnly.reconciliationVersion,
+          expectedBlockHash: h6R7c,
+          expectedTxHash: txR7Cfg2Revoke,
+          expectedLogIndex: 0,
+          communityId: COMMUNITY_A,
+          configRevision: 2n,
+          rawManifestBytes: r7Cfg2RevBytes,
+          validationState: "ok",
+          revocations: [{ publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 6) }],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "conflicting_config_revocations",
+    );
+    // Even an invalid detour must preserve rev 2's authenticated revocations and block omitted-ok!
+    const invalidDetour = await commitFencedConfigHydration(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: rolledOrigOnly.reconciliationVersion,
+      expectedBlockHash: h6R7c,
+      expectedTxHash: txR7Cfg2Revoke,
+      expectedLogIndex: 0,
+      communityId: COMMUNITY_A,
+      configRevision: 2n,
+      rawManifestBytes: Buffer.from("corrupted-retry-bytes", "utf8"),
+      validationState: "invalid",
+      revocations: [],
+    });
+    assert.equal(invalidDetour.applied, true);
+    assert.equal(invalidDetour.policyState, "pending");
+    await assert.rejects(
+      () =>
+        commitFencedConfigHydration(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: rolledOrigOnly.reconciliationVersion,
+          expectedBlockHash: h6R7c,
+          expectedTxHash: txR7Cfg2Revoke,
+          expectedLogIndex: 0,
+          communityId: COMMUNITY_A,
+          configRevision: 2n,
+          rawManifestBytes: r7Cfg2RevBytes,
+          validationState: "ok",
+          revocations: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "conflicting_config_revocations",
+    );
+    const identicalCfgRetry = await commitFencedConfigHydration(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: rolledOrigOnly.reconciliationVersion,
+      expectedBlockHash: h6R7c,
+      expectedTxHash: txR7Cfg2Revoke,
+      expectedLogIndex: 0,
+      communityId: COMMUNITY_A,
+      configRevision: 2n,
+      rawManifestBytes: r7Cfg2RevBytes,
+      validationState: "ok",
+      revocations: [{ publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 5) }],
+    });
+    assert.equal(identicalCfgRetry.applied, true);
+    assert.equal(identicalCfgRetry.policyState, "ok");
+    const songBStillRevoked = (await pool.query<{ displayed_rev: string | null; recovery_state: string }>(`SELECT displayed_rev, recovery_state FROM posts WHERE deployment_id = $1 AND post_id = $2`, [dep6343.deploymentId, SONG_POST_B])).rows[0]!;
+    assert.equal(songBStillRevoked.displayed_rev, "1", "Retrying verified rev 2 must keep revoked song on rev 1");
+    assert.equal(songBStillRevoked.recovery_state, "recovered");
+
     // Rewind ONLY the revoking config rev 2 (block baseB+6 -> baseB+5)!
     const rolledRevokeOnly = await rollbackDeploymentToAncestor(pool, {
       deploymentId: dep6343.deploymentId,
@@ -5338,10 +5429,16 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       resolutions: [],
     });
 
-    // R8 High 3: Retained scanned config + later scanned revocation + dependent scanned post after lagging rewind!
-    // Reapplying config rev 2 after lagging rewind (served=baseB+4, scanned=baseB+5) must verify and reuse
-    // the identical retained config_revisions row, exclude later scanned rev 3's revocation from prior-history
-    // checks, publish the dependent scanned post, succeed exactly once, and reject a conflicting retained replay!
+    // R8 High 3 + R9 Blocking 1 & High 3:
+    // Same-block lagging rewind (served=baseB+4 at canonical h4R7b, scanned=baseB+5 at h5R8Lag)
+    // retaining config rev 2 (revokes PUBLISHER_A), dependent scanned post (published by PUBLISHER_B),
+    // and cumulative config rev 3 (revokes PUBLISHER_A + PUBLISHER_B):
+    // - Rejects omitted/narrowed same-revision revocations on retained rev 2 (preserving evidence);
+    // - Rejects partial block publication omitting same-block canonical rev 3;
+    // - Rejects altered immutable fields on retained rev 3 and non-cumulative rev 3;
+    // - Complete atomic replay publishes rev 2 (without rev 3 leaking into prior checks), displays
+    //   dependent post intermediately, applies rev 3, and leaves post withheld (quarantined) after commit;
+    // - Second replay of all three events is an exact no-op.
     const SONG_POST_LAG_DEP = `0x${"d".repeat(63)}1` as Hex;
     const skR8LagDep = songKeyOf({ chainId: 6343, posts: dep6343.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_LAG_DEP });
     const h5R8Lag = `0x${"9".repeat(61)}105` as Hex;
@@ -5361,14 +5458,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
        VALUES
          ($1,$2,$3,$4,1766660005,TRUE),
          ($1,$5,$6,$3,1766660006,TRUE)`,
-      [dep6343.deploymentId, String(baseB + 5), h5R8Lag, hb(4), String(baseB + 6), h6R8Lag],
+      [dep6343.deploymentId, String(baseB + 5), h5R8Lag, h4R7b, String(baseB + 6), h6R8Lag],
     );
-    await pool.query(`DELETE FROM publisher_revocations WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM post_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM posts WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM config_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM projection_applied_events WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await resetDeploymentProjectionForFixture(pool, dep6343.deploymentId);
     await pool.query(
       `UPDATE communities
           SET config_revision = 1,
@@ -5408,7 +5500,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         h5R8Lag,
         txR8LagCfg2,
         String(baseB + 5),
-        hb(4),
+        h4R7b,
         `0x${"a".repeat(64)}`,
         dep6343.posts.address,
         txR8LagPostDep,
@@ -5439,9 +5531,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
               reconciled_block = $4, reconciled_block_hash = $5, reconciled_block_ts = 1766660004,
               served_block = $4, served_block_hash = $5, served_block_ts = 1766660004
         WHERE deployment_id = $1`,
-      [dep6343.deploymentId, String(baseB + 6), h6R8Lag, String(baseB + 4), hb(4)],
+      [dep6343.deploymentId, String(baseB + 6), h6R8Lag, String(baseB + 4), h4R7b],
     );
-    // Publish config rev 2 + dependent post at baseB+5, plus retain scanned rev 3 with a wider revocation at baseB+5.
+    // Publish full block baseB+5 (config rev 2 -> dependent post -> cumulative config rev 3).
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
       expectedReconciliationVersion: rolledLagNoApplied.reconciliationVersion,
@@ -5492,33 +5584,40 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           postId: SONG_POST_LAG_DEP,
           revision: 1n,
         });
+        await applyCommunityConfigAndRevocationsInTx(ctx, {
+          blockHash: h5R8Lag,
+          txHash: txR8LagCfg3,
+          logIndex: 0,
+          originLogIndex: 1,
+          blockNumber: BigInt(baseB + 5),
+          communityId: COMMUNITY_A,
+          configRevision: 3n,
+          publisher: PUBLISHER_B,
+          controller: CONTROLLER_A,
+          originUrl: "https://community-a.example.invalid",
+          originSha256: originShaCommA,
+          originRevision: 1n,
+          controllerRevision: 1n,
+          manifestUri: "ipfs://bafy-r8-3",
+          manifestSha256: sha256Hex(r8Cfg3Bytes),
+          rawManifestBytes: r8Cfg3Bytes,
+          validationState: "ok",
+          revocations: [
+            { publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 5) },
+            { publisher: PUBLISHER_B, fromBlock: BigInt(baseB + 5) },
+          ],
+        });
       },
       resolutions: [],
     });
-    // Also retain scanned config rev 3 and its later revocation (PUBLISHER_B) at baseB+5.
-    await pool.query(
-      `INSERT INTO config_revisions (
-         deployment_id, community_id, config_revision, block_number, block_hash, tx_hash,
-         tx_index, log_index, publisher, controller, origin_url, origin_sha256,
-         origin_revision, controller_revision, manifest_uri, manifest_sha256,
-         raw_manifest_bytes, validation_state
-       ) VALUES ($1,$2,3,$3,$4,$5,2,0,$6,$7,'https://community-a.example.invalid',$8,1,1,'ipfs://bafy-r8-3',$9,$10,'ok')`,
-      [dep6343.deploymentId, COMMUNITY_A, String(baseB + 5), h5R8Lag, txR8LagCfg3, PUBLISHER_B, CONTROLLER_A, originShaCommA, sha256Hex(r8Cfg3Bytes), r8Cfg3Bytes],
-    );
-    await pool.query(
-      `INSERT INTO publisher_revocations (
-         deployment_id, community_id, posts_address, publisher, from_block, authorized_config_rev
-       ) VALUES ($1,$2,$3,$4,$5,3)`,
-      [dep6343.deploymentId, COMMUNITY_A, dep6343.posts.address, PUBLISHER_B, String(baseB + 5)],
-    );
-    // Simulate lagging served head at baseB+4 while scanned_block is at baseB+6, then rewind to baseB+5!
+    // Simulate lagging served head at baseB+4 (h4R7b) while scanned_block is at baseB+6, then rewind to baseB+5!
     await pool.query(
       `UPDATE deployments
           SET scanned_block = $2, scanned_block_hash = $3,
               reconciled_block = $4, reconciled_block_hash = $5, reconciled_block_ts = 1766660004,
               served_block = $4, served_block_hash = $5, served_block_ts = 1766660004
         WHERE deployment_id = $1`,
-      [dep6343.deploymentId, String(baseB + 6), h6R8Lag, String(baseB + 4), hb(4)],
+      [dep6343.deploymentId, String(baseB + 6), h6R8Lag, String(baseB + 4), h4R7b],
     );
     const rolledR8Lag = await rollbackDeploymentToAncestor(pool, {
       deploymentId: dep6343.deploymentId,
@@ -5535,11 +5634,190 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(lagDepAfterRewind.displayed_rev, null);
     assert.equal(lagDepAfterRewind.recovery_state, "pending");
 
-    // Unfreeze and safely replay baseB+5: rev 2 must reuse retained row cleanly without colliding on PK or
-    // reading later scanned rev 3's revocation, dependent post must publish, and a second replay must be a no-op!
+    // Unfreeze and verify rejected replays BEFORE genuine complete commit of baseB+5:
+    // (a) Omitted same-revision revocation on retained rev 2 -> conflicting_config_revocations!
+    // (b) Narrowed same-revision revocation on retained rev 2 -> conflicting_config_revocations!
+    // (c) Partial publication of baseB+5 omitting same-block canonical rev 3 -> unreduced_config_revision_at_safe_block!
+    // (d) Conflicting immutable manifestUri on retained rev 3 -> conflicting_config_revision!
     await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    let lagReplay1CfgApplied = false;
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: rolledR8Lag.reconciliationVersion,
+          safeBlockNumber: BigInt(baseB + 5),
+          safeBlockHash: h5R8Lag,
+          applyReduction: async (ctx) => {
+            await applyCommunityConfigAndRevocationsInTx(ctx, {
+              blockHash: h5R8Lag,
+              txHash: txR8LagCfg2,
+              logIndex: 0,
+              originLogIndex: 1,
+              blockNumber: BigInt(baseB + 5),
+              communityId: COMMUNITY_A,
+              configRevision: 2n,
+              publisher: PUBLISHER_B,
+              controller: CONTROLLER_A,
+              originUrl: "https://community-a.example.invalid",
+              originSha256: originShaCommA,
+              originRevision: 1n,
+              controllerRevision: 1n,
+              manifestUri: "ipfs://bafy-r8-2",
+              manifestSha256: sha256Hex(r8Cfg2Bytes),
+              rawManifestBytes: r8Cfg2Bytes,
+              validationState: "ok",
+              revocations: [],
+            });
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "conflicting_config_revocations",
+    );
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: rolledR8Lag.reconciliationVersion,
+          safeBlockNumber: BigInt(baseB + 5),
+          safeBlockHash: h5R8Lag,
+          applyReduction: async (ctx) => {
+            await applyCommunityConfigAndRevocationsInTx(ctx, {
+              blockHash: h5R8Lag,
+              txHash: txR8LagCfg2,
+              logIndex: 0,
+              originLogIndex: 1,
+              blockNumber: BigInt(baseB + 5),
+              communityId: COMMUNITY_A,
+              configRevision: 2n,
+              publisher: PUBLISHER_B,
+              controller: CONTROLLER_A,
+              originUrl: "https://community-a.example.invalid",
+              originSha256: originShaCommA,
+              originRevision: 1n,
+              controllerRevision: 1n,
+              manifestUri: "ipfs://bafy-r8-2",
+              manifestSha256: sha256Hex(r8Cfg2Bytes),
+              rawManifestBytes: r8Cfg2Bytes,
+              validationState: "ok",
+              revocations: [{ publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 6) }],
+            });
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "conflicting_config_revocations",
+    );
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: rolledR8Lag.reconciliationVersion,
+          safeBlockNumber: BigInt(baseB + 5),
+          safeBlockHash: h5R8Lag,
+          applyReduction: async (ctx) => {
+            await applyCommunityConfigAndRevocationsInTx(ctx, {
+              blockHash: h5R8Lag,
+              txHash: txR8LagCfg2,
+              logIndex: 0,
+              originLogIndex: 1,
+              blockNumber: BigInt(baseB + 5),
+              communityId: COMMUNITY_A,
+              configRevision: 2n,
+              publisher: PUBLISHER_B,
+              controller: CONTROLLER_A,
+              originUrl: "https://community-a.example.invalid",
+              originSha256: originShaCommA,
+              originRevision: 1n,
+              controllerRevision: 1n,
+              manifestUri: "ipfs://bafy-r8-2",
+              manifestSha256: sha256Hex(r8Cfg2Bytes),
+              rawManifestBytes: r8Cfg2Bytes,
+              validationState: "ok",
+              revocations: [{ publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 5) }],
+            });
+            await applyPostRevisionUpdateInTx(ctx, {
+              blockHash: h5R8Lag,
+              txHash: txR8LagPostDep,
+              logIndex: 0,
+              blockNumber: BigInt(baseB + 5),
+              communityId: COMMUNITY_A,
+              postId: SONG_POST_LAG_DEP,
+              revision: 1n,
+            });
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "unreduced_config_revision_at_safe_block",
+    );
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: rolledR8Lag.reconciliationVersion,
+          safeBlockNumber: BigInt(baseB + 5),
+          safeBlockHash: h5R8Lag,
+          applyReduction: async (ctx) => {
+            await applyCommunityConfigAndRevocationsInTx(ctx, {
+              blockHash: h5R8Lag,
+              txHash: txR8LagCfg2,
+              logIndex: 0,
+              originLogIndex: 1,
+              blockNumber: BigInt(baseB + 5),
+              communityId: COMMUNITY_A,
+              configRevision: 2n,
+              publisher: PUBLISHER_B,
+              controller: CONTROLLER_A,
+              originUrl: "https://community-a.example.invalid",
+              originSha256: originShaCommA,
+              originRevision: 1n,
+              controllerRevision: 1n,
+              manifestUri: "ipfs://bafy-r8-2",
+              manifestSha256: sha256Hex(r8Cfg2Bytes),
+              rawManifestBytes: r8Cfg2Bytes,
+              validationState: "ok",
+              revocations: [{ publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 5) }],
+            });
+            await applyPostRevisionUpdateInTx(ctx, {
+              blockHash: h5R8Lag,
+              txHash: txR8LagPostDep,
+              logIndex: 0,
+              blockNumber: BigInt(baseB + 5),
+              communityId: COMMUNITY_A,
+              postId: SONG_POST_LAG_DEP,
+              revision: 1n,
+            });
+            await applyCommunityConfigAndRevocationsInTx(ctx, {
+              blockHash: h5R8Lag,
+              txHash: txR8LagCfg3,
+              logIndex: 0,
+              originLogIndex: 1,
+              blockNumber: BigInt(baseB + 5),
+              communityId: COMMUNITY_A,
+              configRevision: 3n,
+              publisher: PUBLISHER_B,
+              controller: CONTROLLER_A,
+              originUrl: "https://community-a.example.invalid",
+              originSha256: originShaCommA,
+              originRevision: 1n,
+              controllerRevision: 1n,
+              manifestUri: "ipfs://bafy-r8-3-altered",
+              manifestSha256: sha256Hex(r8Cfg3Bytes),
+              rawManifestBytes: r8Cfg3Bytes,
+              validationState: "ok",
+              revocations: [
+                { publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 5) },
+                { publisher: PUBLISHER_B, fromBlock: BigInt(baseB + 5) },
+              ],
+            });
+          },
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "conflicting_config_revision",
+    );
+
+    // Complete genuine replay of block baseB+5 (rev 2 -> intermediate display of post -> cumulative rev 3 -> post withheld)!
+    let lagReplay1Cfg2Applied = false;
     let lagReplay1PostApplied = false;
+    let lagReplay1Cfg3Applied = false;
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
       expectedReconciliationVersion: rolledR8Lag.reconciliationVersion,
@@ -5566,7 +5844,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           validationState: "ok",
           revocations: [{ publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 5) }],
         });
-        lagReplay1CfgApplied = cfg2Replay.applied;
+        lagReplay1Cfg2Applied = cfg2Replay.applied;
         assert.equal(cfg2Replay.policyState, "ok");
         const depPostReplay = await applyPostRevisionUpdateInTx(ctx, {
           blockHash: h5R8Lag,
@@ -5578,23 +5856,58 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           revision: 1n,
         });
         lagReplay1PostApplied = depPostReplay.applied;
-        assert.equal(depPostReplay.displayedRev, 1n);
+        assert.equal(depPostReplay.displayedRev, 1n, "Intermediate display before same-block rev 3 must not leak unapplied rev 3");
         assert.equal(depPostReplay.recoveryState, "ok");
+        const cfg3Replay = await applyCommunityConfigAndRevocationsInTx(ctx, {
+          blockHash: h5R8Lag,
+          txHash: txR8LagCfg3,
+          logIndex: 0,
+          originLogIndex: 1,
+          blockNumber: BigInt(baseB + 5),
+          communityId: COMMUNITY_A,
+          configRevision: 3n,
+          publisher: PUBLISHER_B,
+          controller: CONTROLLER_A,
+          originUrl: "https://community-a.example.invalid",
+          originSha256: originShaCommA,
+          originRevision: 1n,
+          controllerRevision: 1n,
+          manifestUri: "ipfs://bafy-r8-3",
+          manifestSha256: sha256Hex(r8Cfg3Bytes),
+          rawManifestBytes: r8Cfg3Bytes,
+          validationState: "ok",
+          revocations: [
+            { publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 5) },
+            { publisher: PUBLISHER_B, fromBlock: BigInt(baseB + 5) },
+          ],
+        });
+        lagReplay1Cfg3Applied = cfg3Replay.applied;
+        assert.equal(cfg3Replay.policyState, "ok");
       },
       resolutions: [],
     });
-    assert.equal(lagReplay1CfgApplied, true, "First replay of retained config rev 2 must succeed");
+    assert.equal(lagReplay1Cfg2Applied, true, "First replay of retained config rev 2 must succeed");
     assert.equal(lagReplay1PostApplied, true, "First replay of dependent scanned post must succeed");
+    assert.equal(lagReplay1Cfg3Applied, true, "First replay of retained config rev 3 must succeed");
+    const lagDepAfterFullCommit = (
+      await pool.query<{ displayed_rev: string | null; recovery_state: string }>(
+        `SELECT displayed_rev, recovery_state FROM posts WHERE deployment_id = $1 AND post_id = $2`,
+        [dep6343.deploymentId, SONG_POST_LAG_DEP],
+      )
+    ).rows[0]!;
+    assert.equal(lagDepAfterFullCommit.displayed_rev, null, "Same-block cumulative rev 3 revoking PUBLISHER_B must withhold dependent post after commit");
+    assert.equal(lagDepAfterFullCommit.recovery_state, "quarantined");
 
-    let lagReplay2CfgApplied = true;
+    let lagReplay2Cfg2Applied = true;
     let lagReplay2PostApplied = true;
+    let lagReplay2Cfg3Applied = true;
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
       expectedReconciliationVersion: rolledR8Lag.reconciliationVersion,
       safeBlockNumber: BigInt(baseB + 5),
       safeBlockHash: h5R8Lag,
       applyReduction: async (ctx) => {
-        lagReplay2CfgApplied = (
+        lagReplay2Cfg2Applied = (
           await applyCommunityConfigAndRevocationsInTx(ctx, {
             blockHash: h5R8Lag,
             txHash: txR8LagCfg2,
@@ -5627,49 +5940,37 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
             revision: 1n,
           })
         ).applied;
+        lagReplay2Cfg3Applied = (
+          await applyCommunityConfigAndRevocationsInTx(ctx, {
+            blockHash: h5R8Lag,
+            txHash: txR8LagCfg3,
+            logIndex: 0,
+            originLogIndex: 1,
+            blockNumber: BigInt(baseB + 5),
+            communityId: COMMUNITY_A,
+            configRevision: 3n,
+            publisher: PUBLISHER_B,
+            controller: CONTROLLER_A,
+            originUrl: "https://community-a.example.invalid",
+            originSha256: originShaCommA,
+            originRevision: 1n,
+            controllerRevision: 1n,
+            manifestUri: "ipfs://bafy-r8-3",
+            manifestSha256: sha256Hex(r8Cfg3Bytes),
+            rawManifestBytes: r8Cfg3Bytes,
+            validationState: "ok",
+            revocations: [
+              { publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 5) },
+              { publisher: PUBLISHER_B, fromBlock: BigInt(baseB + 5) },
+            ],
+          })
+        ).applied;
       },
       resolutions: [],
     });
-    assert.equal(lagReplay2CfgApplied, false, "Second replay of retained config rev 2 must be an exact no-op");
+    assert.equal(lagReplay2Cfg2Applied, false, "Second replay of retained config rev 2 must be an exact no-op");
     assert.equal(lagReplay2PostApplied, false, "Second replay of dependent post must be an exact no-op");
-
-    // Replaying retained config rev 3 with altered immutable fields must fail closed with conflicting_config_revision!
-    await assert.rejects(
-      () =>
-        publishSafeStateAndResolveHolds(pool, {
-          deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: rolledR8Lag.reconciliationVersion,
-          safeBlockNumber: BigInt(baseB + 5),
-          safeBlockHash: h5R8Lag,
-          applyReduction: async (ctx) => {
-            await applyCommunityConfigAndRevocationsInTx(ctx, {
-              blockHash: h5R8Lag,
-              txHash: txR8LagCfg3,
-              logIndex: 0,
-              originLogIndex: 1,
-              blockNumber: BigInt(baseB + 5),
-              communityId: COMMUNITY_A,
-              configRevision: 3n,
-              publisher: PUBLISHER_B,
-              controller: CONTROLLER_A,
-              originUrl: "https://community-a.example.invalid",
-              originSha256: originShaCommA,
-              originRevision: 1n,
-              controllerRevision: 1n,
-              manifestUri: "ipfs://bafy-r8-3-altered",
-              manifestSha256: sha256Hex(r8Cfg3Bytes),
-              rawManifestBytes: r8Cfg3Bytes,
-              validationState: "ok",
-              revocations: [
-                { publisher: PUBLISHER_A, fromBlock: BigInt(baseB + 5) },
-                { publisher: PUBLISHER_B, fromBlock: BigInt(baseB + 5) },
-              ],
-            });
-          },
-          resolutions: [],
-        }),
-      (err: unknown) => err instanceof AggregateError && err.code === "conflicting_config_revision",
-    );
+    assert.equal(lagReplay2Cfg3Applied, false, "Second replay of retained config rev 3 must be an exact no-op");
 
     // R8 High 4: Configuration repair during a freeze must defer cleanly in BOTH directions
     // (missing -> ok AND ok -> invalid) using the new reconciliationVersion after rollback,
@@ -5690,12 +5991,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
          ($1,$5,$6,$3,1766660005,TRUE)`,
       [dep6343.deploymentId, String(baseB + 4), h4R8Frz, hb(3), String(baseB + 5), h5R8Frz1],
     );
-    await pool.query(`DELETE FROM publisher_revocations WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM post_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM posts WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM config_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM projection_applied_events WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await resetDeploymentProjectionForFixture(pool, dep6343.deploymentId);
     await pool.query(
       `UPDATE communities
           SET config_revision = 1,
@@ -5942,12 +6238,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
        VALUES ($1,$2,$3,$4,1766660004,TRUE)`,
       [dep6343.deploymentId, String(baseB + 4), h4R8CtrlA, hb(3)],
     );
-    await pool.query(`DELETE FROM publisher_revocations WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM post_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM posts WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM config_revisions WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM projection_applied_events WHERE deployment_id = $1`, [dep6343.deploymentId]);
-    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await resetDeploymentProjectionForFixture(pool, dep6343.deploymentId);
     await pool.query(
       `UPDATE communities
           SET config_revision = 1,
