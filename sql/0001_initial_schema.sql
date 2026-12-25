@@ -126,12 +126,12 @@ CREATE TABLE projection_applied_events (
       'community_config_updated',
       'proof_invalidated',
       'proof_revoked',
-      'post_revision_applied',
-      'other'
+      'post_revision_applied'
     )
   ),
   community_id TEXT,
   target_id TEXT,
+  effect_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   reconciliation_version NUMERIC(20,0) NOT NULL,
   applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (deployment_id, contract_address, block_hash, tx_hash, log_index),
@@ -367,6 +367,7 @@ CREATE TABLE community_discovery_state (
   grant_expires_at_ms BIGINT NOT NULL,
   resync_required BOOLEAN NOT NULL DEFAULT FALSE,
   resync_epoch NUMERIC(20,0) NOT NULL DEFAULT 0,
+  pending_generation TEXT,
   features_json JSONB NOT NULL,
   display_json JSONB NOT NULL,
   last_ok_at TIMESTAMPTZ NOT NULL,
@@ -487,6 +488,17 @@ CREATE TABLE discovery_observed_event_digests (
   event_seq NUMERIC(20,0) NOT NULL,
   event_sha256 TEXT NOT NULL,
   PRIMARY KEY (deployment_id, community_id, generation, event_seq),
+  FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)
+);
+
+CREATE TABLE discovery_post_tombstones (
+  deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+  community_id TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  post_id TEXT NOT NULL,
+  removed_at_seq NUMERIC(20,0) NOT NULL,
+  restored_at_seq NUMERIC(20,0),
+  PRIMARY KEY (deployment_id, community_id, generation, post_id),
   FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)
 );
 
