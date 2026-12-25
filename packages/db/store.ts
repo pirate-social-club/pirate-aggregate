@@ -10133,10 +10133,15 @@ async function evaluateSongArtworkEligibilityInTx(
       ${input.forCommit ? "FOR UPDATE" : ""}`,
     [input.deploymentId, input.communityId],
   );
-  if (comm.rowCount !== 1 || comm.rows[0]!.origin_url === null || comm.rows[0]!.config_sha256 === null) {
+  if (comm.rowCount !== 1) {
     return { eligible: false, reason: "community_not_ready" };
   }
   const c = comm.rows[0]!;
+  if (c.origin_url === null || c.config_sha256 === null) {
+    return { eligible: false, reason: "community_not_ready" };
+  }
+  const canonicalOriginUrl = c.origin_url;
+  const configSha256 = c.config_sha256;
 
   let communityElig: CommunityEligibilityResult;
   try {
@@ -10164,11 +10169,15 @@ async function evaluateSongArtworkEligibilityInTx(
       ${input.forCommit ? "FOR UPDATE" : ""}`,
     [input.deploymentId, input.communityId, input.postId],
   );
-  if (postRes.rowCount !== 1 || postRes.rows[0]!.kind !== "song" || postRes.rows[0]!.displayed_rev === null) {
+  if (postRes.rowCount !== 1) {
     return { eligible: false, reason: "artwork_not_approved" };
   }
   const p = postRes.rows[0]!;
-  const displayedRev = BigInt(p.displayed_rev);
+  if (p.kind !== "song" || p.displayed_rev === null) {
+    return { eligible: false, reason: "artwork_not_approved" };
+  }
+  const displayedRevStr = p.displayed_rev;
+  const displayedRev = BigInt(displayedRevStr);
   if (input.expectedDisplayedRev !== undefined && displayedRev !== input.expectedDisplayedRev) {
     return { eligible: false, reason: "displayed_rev_changed" };
   }
@@ -10182,7 +10191,7 @@ async function evaluateSongArtworkEligibilityInTx(
     `SELECT manifest_sha256, rating, quarantined, hydration_state
        FROM post_revisions
       WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND revision = $4`,
-    [input.deploymentId, input.communityId, input.postId, p.displayed_rev],
+    [input.deploymentId, input.communityId, input.postId, displayedRevStr],
   );
   if (revRes.rowCount !== 1 || revRes.rows[0]!.quarantined) {
     return { eligible: false, reason: "artwork_not_approved" };
@@ -10286,11 +10295,11 @@ async function evaluateSongArtworkEligibilityInTx(
     community: communityElig,
     liveBinding: {
       configurationRevision: BigInt(c.config_revision),
-      configurationSha256: c.config_sha256,
+      configurationSha256: configSha256,
       controllerRevision: BigInt(c.controller_revision),
       originRevision: BigInt(c.origin_revision),
       installationId: c.installation_id,
-      canonicalOrigin: c.origin_url,
+      canonicalOrigin: canonicalOriginUrl,
     },
     discoveryBinding: {
       configurationRevision: BigInt(s.bound_config_rev),
@@ -10343,7 +10352,7 @@ async function evaluateSongArtworkEligibilityInTx(
     expectedGeneration: s.generation,
     expectedResponseVersion: BigInt(s.response_version),
     expectedReconciliationVersion: liveRecVer,
-    canonicalOrigin: c.origin_url,
+    canonicalOrigin: canonicalOriginUrl,
   };
 }
 
