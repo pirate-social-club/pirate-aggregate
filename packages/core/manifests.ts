@@ -294,12 +294,12 @@ function parseRecognitionProfile(value: unknown): VerifiedRecognitionProfile {
   insist(v.schema === "pirate.recognition-profile/1", "recognition_profile_invalid");
   const payload = {
     schema: "pirate.recognition-profile/1" as const,
-    namespace: requireBytes32(v.namespace, "recognition.namespace"),
+    namespace: requireNonZeroBytes32(v.namespace, "recognition.namespace"),
     origin: requireCanonicalHttpsOrigin(v.origin, "recognition.origin"),
     signer: requireAddressAllowZero(v.signer, false, "recognition.signer"),
-    providerBindingSha256: requireBytes32(v.providerBindingSha256, "recognition.providerBindingSha256"),
+    providerBindingSha256: requireNonZeroBytes32(v.providerBindingSha256, "recognition.providerBindingSha256"),
   };
-  const sha = requireBytes32(v.sha256, "recognition.sha256");
+  const sha = requireNonZeroBytes32(v.sha256, "recognition.sha256");
   insist(hashJson(payload) === sha, "recognition_profile_hash_changed");
   return { ...payload, sha256: sha };
 }
@@ -1129,7 +1129,15 @@ export function parseAndVerifyVideoManifestImmutable(
       "video_manifest_invalid",
     );
     const songRevNum = requireFiniteInt(songObj.revision, 1, Number.MAX_SAFE_INTEGER, "song.revision");
-    const startSample = requireFiniteInt(songObj.startSample, 0, Number.MAX_SAFE_INTEGER, "song.startSample");
+    // Bound startSample + durationSamples against the 15-minute 48 kHz maximum song duration
+    // (43,200,000 samples) before DB storage so impossible clips fail closed as invalid/suppressed.
+    const maxSongSamples48k = MAX_SONG_DURATION_MS * 48;
+    const startSample = requireFiniteInt(
+      songObj.startSample,
+      0,
+      maxSongSamples48k - durationSamples,
+      "song.startSample",
+    );
     const normalized = {
       ...baseIdentity,
       schema: "pirate.community-video/1" as const,

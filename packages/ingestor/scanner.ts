@@ -42,6 +42,7 @@ import {
   initializeProofAuthorityBaseline,
   publishSafeStateAndResolveHolds,
   refreshHnsRegistryValidityInTx,
+  resetUnservedScannedSuffixFenced,
   rollbackDeploymentToAncestor,
   stageAndApplyPostRevisionInTx,
   unfreezeDeploymentAfterRecovery,
@@ -293,32 +294,143 @@ function samePostState(a: PostsRevisionStateRead | null, b: PostsRevisionStateRe
   );
 }
 
-async function verifySafeAnchorLinkage(
+const DEFAULT_MAX_BLOCKS_PER_CYCLE = 256n;
+const DEFAULT_MAX_ANCHOR_WALK_BLOCKS = 4096;
+const RECONCILE_READ_CONCURRENCY = 8;
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const max = Math.max(1, Math.min(limit, items.length));
+  let idx = 0;
+  const runners = Array.from({ length: max }, async () => {
+    while (idx < items.length) {
+      const i = idx++;
+      await worker(items[i]!);
+    }
+  });
+  await Promise.all(runners);
+}
+
+interface SourceWalkResult {
+  readonly completed: boolean;
+  readonly pruned4444: boolean;
+  readonly headersByHeight: ReadonlyMap<string, RpcBlockHeader>;
+}
+
+async function walkSingleSourceAnchorToPinned(
   source: ChainSource,
   anchor: RpcBlockHeader,
   pinnedSafe: RpcBlockHeader,
-  maxWalk = 64,
-): Promise<boolean> {
-  // Verify the source's numbered block at anchor.number still matches anchor verbatim.
+  maxWalk: number,
+): Promise<SourceWalkResult> {
+  // Always verify this source's own live safe anchor verbatim (never pruned).
   const liveAnchor = await source.getBlockByNumber(anchor.number);
-  if (liveAnchor === null || !sameHeader(liveAnchor, anchor)) return false;
+  if (liveAnchor === null || !sameHeader(liveAnchor, anchor)) {
+    throw new AggregateError("stale_safe_anchor_mismatch", "Source live safe anchor changed or disagrees", 503);
+  }
+  const map = new Map<string, RpcBlockHeader>();
+  map.set(anchor.number.toString(), anchor);
   if (pinnedSafe.number === anchor.number) {
-    return sameHeader(pinnedSafe, anchor);
-  }
-  if (pinnedSafe.number > anchor.number) return false;
-  const gap = anchor.number - pinnedSafe.number;
-  if (gap <= BigInt(maxWalk)) {
-    let cur = anchor;
-    for (let h = anchor.number - 1n; h >= pinnedSafe.number; h--) {
-      const prev = await source.getBlockByNumber(h);
-      if (prev === null || prev.number !== h || cur.parentHash !== prev.hash) return false;
-      cur = prev;
+    if (!sameHeader(pinnedSafe, anchor)) {
+      throw new AggregateError("stale_safe_anchor_mismatch", "Pinned safe block disagrees with safe anchor", 503);
     }
-    return sameHeader(cur, pinnedSafe);
+    return { completed: true, pruned4444: false, headersByHeight: map };
   }
-  // Larger cap gap: verify pinnedSafe matches numbered read on this source (and anchor matched above).
-  const livePinned = await source.getBlockByNumber(pinnedSafe.number);
-  return livePinned !== null && sameHeader(livePinned, pinnedSafe);
+  if (pinnedSafe.number > anchor.number) {
+    throw new AggregateError("stale_safe_anchor_mismatch", "Pinned safe block exceeds safe anchor", 503);
+  }
+  const gap = anchor.number - pinnedSafe.number;
+  if (gap > BigInt(maxWalk)) {
+    throw new AggregateError(
+      "safe_anchor_walk_limit_exceeded",
+      `Anchor-to-safe gap ${gap} exceeds verified linkage walk limit ${maxWalk}`,
+      503,
+    );
+  }
+  let cur = anchor;
+  for (let h = anchor.number - 1n; h >= pinnedSafe.number; h--) {
+    let prev: RpcBlockHeader | null;
+    try {
+      prev = await source.getBlockByNumber(h);
+    } catch (error) {
+      if (classifyRpcError(error) === "pruned_4444") {
+        return { completed: false, pruned4444: true, headersByHeight: map };
+      }
+      throw new AggregateError("history_source_unavailable", `Failed fetching anchor walk block ${h}`, 503);
+    }
+    if (prev === null || prev.number !== h || cur.parentHash !== prev.hash) {
+      throw new AggregateError(
+        "stale_safe_anchor_mismatch",
+        `Broken parent linkage between block ${cur.number} and ${h}`,
+        503,
+      );
+    }
+    map.set(h.toString(), prev);
+    cur = prev;
+  }
+  if (!sameHeader(cur, pinnedSafe)) {
+    throw new AggregateError(
+      "stale_safe_anchor_mismatch",
+      `Walked chain at ${pinnedSafe.number} disagrees with pinned safe header`,
+      503,
+    );
+  }
+  return { completed: true, pruned4444: false, headersByHeight: map };
+}
+
+/**
+ * Verifies unbroken parent-by-parent linkage from BOTH sources' safe anchors down to pinnedSafe
+ * (never skipping intermediate gaps) while supporting genuine MegaETH 4444 archive failover
+ * when exactly one source has pruned historical blocks below its live safe anchor (PR2-R2 #7, Neon #4).
+ */
+async function verifySafeAnchorLinkageDual(
+  sources: DualChainSources,
+  pSafe: RpcBlockHeader,
+  sSafe: RpcBlockHeader,
+  pinnedSafe: RpcBlockHeader,
+  maxWalk = DEFAULT_MAX_ANCHOR_WALK_BLOCKS,
+): Promise<{ readonly usedFailover: boolean }> {
+  const [pWalk, sWalk] = await Promise.all([
+    walkSingleSourceAnchorToPinned(sources.primary, pSafe, pinnedSafe, maxWalk),
+    walkSingleSourceAnchorToPinned(sources.secondary, sSafe, pinnedSafe, maxWalk),
+  ]);
+
+  if (!pWalk.completed && !sWalk.completed) {
+    throw new AggregateError(
+      "history_source_unavailable",
+      "Neither chain source could prove unbroken safe-anchor linkage to pinned safe head",
+      503,
+    );
+  }
+
+  // Every height observed on BOTH sources MUST agree verbatim.
+  for (const [heightKey, pHdr] of pWalk.headersByHeight.entries()) {
+    const sHdr = sWalk.headersByHeight.get(heightKey);
+    if (sHdr !== undefined && !sameHeader(pHdr, sHdr)) {
+      throw new AggregateError(
+        "dual_source_header_mismatch",
+        `Primary and secondary disagreed at anchor-walk block ${heightKey}`,
+        503,
+      );
+    }
+  }
+  // Ensure the two sources actually share at least one verified common height when one is pruned.
+  const minAnchor = pSafe.number < sSafe.number ? pSafe.number : sSafe.number;
+  const pAtMin = pWalk.headersByHeight.get(minAnchor.toString());
+  const sAtMin = sWalk.headersByHeight.get(minAnchor.toString());
+  if (pAtMin === undefined || sAtMin === undefined || !sameHeader(pAtMin, sAtMin)) {
+    throw new AggregateError(
+      "stale_safe_anchor_mismatch",
+      `Primary and secondary safe anchors do not share a verified common block at ${minAnchor}`,
+      503,
+    );
+  }
+
+  return { usedFailover: pWalk.pruned4444 || sWalk.pruned4444 };
 }
 
 async function verifyDeploymentPinsWithDualSources(
@@ -334,13 +446,13 @@ async function verifyDeploymentPinsWithDualSources(
   const postsStart = config.posts.deploymentBlock;
 
   const readCodeChecked = async (address: Address, blockNumber: bigint): Promise<Hex> => {
-    const allowFailover = blockNumber < pinnedSafe.number;
+    // Allow single-source MegaETH 4444 archive failover at capped historical pinnedSafe too (PR2-R2 #7, Neon #4).
     const res = await readDualChecked(
       sources,
       (s) => s.getCode(address, blockNumber),
       (a, b) => a === b,
       "dual_source_code_mismatch",
-      allowFailover,
+      true,
     );
     if (res.usedFailover) usedFailover = true;
     return res.value;
@@ -366,7 +478,7 @@ async function verifyDeploymentPinsWithDualSources(
           (s) => s.getPostsDirectory(postsAddress, blockNumber),
           (a, b) => a.toLowerCase() === b.toLowerCase(),
           "dual_source_code_mismatch",
-          blockNumber < pinnedSafe.number,
+          true,
         );
         if (res.usedFailover) usedFailover = true;
         return res.value;
@@ -456,7 +568,8 @@ async function reconcileProjectedStateAgainstOnChain(
     });
   }
 
-  // 2. Project communities from DB + decodedRows.
+  // 2. Project communities from DB + decodedRows including configUri, proof observation/expiry times,
+  //    proof-bound origin/controller revisions, and effective verification flags (PR2-R2 #2).
   interface ProjectedComm {
     communityKey: Hex;
     installationId: Hex;
@@ -464,15 +577,25 @@ async function reconcileProjectedStateAgainstOnChain(
     controller: string;
     publisher: string;
     configSha256: string | null;
+    configUri: string;
     listingRevision: bigint;
     listed: boolean;
     originSha256: string | null;
     originRevision: bigint;
     controllerRevision: bigint;
+    web2Verified: boolean;
     web2Revision: bigint;
     web2AcceptedGen: bigint;
+    web2ObservedAtSec: number;
+    web2ValidUntilSec: number;
+    web2OriginRevision: bigint;
+    web2ControllerRevision: bigint;
+    hnsVerified: boolean;
     hnsRevision: bigint;
     hnsAcceptedGen: bigint;
+    hnsObservedAtSec: number;
+    hnsValidUntilSec: number;
+    hnsControllerRevision: bigint;
     hnsRegistry: string | null;
   }
   const dbCommRes = await pool.query<{
@@ -483,24 +606,41 @@ async function reconcileProjectedStateAgainstOnChain(
     controller: string;
     publisher: string;
     config_sha256: string | null;
+    config_uri: string | null;
     listing_revision: string;
     listed_at_block: boolean;
     origin_sha256: string | null;
     origin_revision: string;
     controller_revision: string;
+    web2_verified_at_block: boolean;
     web2_revision: string;
     web2_accepted_gen: string;
+    web2_observed_at: string | null;
+    web2_valid_until: string | null;
+    web2_bound_origin_rev: string;
+    web2_bound_controller_rev: string;
+    hns_verified_at_block: boolean;
     hns_revision: string;
     hns_accepted_gen: string;
+    hns_observed_at: string | null;
+    hns_valid_until: string | null;
+    hns_bound_controller_rev: string;
     hns_registry: string | null;
   }>(
     `SELECT community_id, community_key, installation_id,
-            config_revision::text AS config_revision, controller, publisher, config_sha256,
+            config_revision::text AS config_revision, controller, publisher, config_sha256, config_uri,
             listing_revision::text AS listing_revision, listed_at_block,
             origin_sha256, origin_revision::text AS origin_revision,
             controller_revision::text AS controller_revision,
-            web2_revision::text AS web2_revision, web2_accepted_gen::text AS web2_accepted_gen,
-            hns_revision::text AS hns_revision, hns_accepted_gen::text AS hns_accepted_gen,
+            web2_verified_at_block, web2_revision::text AS web2_revision,
+            web2_accepted_gen::text AS web2_accepted_gen,
+            web2_observed_at::text AS web2_observed_at, web2_valid_until::text AS web2_valid_until,
+            web2_bound_origin_rev::text AS web2_bound_origin_rev,
+            web2_bound_controller_rev::text AS web2_bound_controller_rev,
+            hns_verified_at_block, hns_revision::text AS hns_revision,
+            hns_accepted_gen::text AS hns_accepted_gen,
+            hns_observed_at::text AS hns_observed_at, hns_valid_until::text AS hns_valid_until,
+            hns_bound_controller_rev::text AS hns_bound_controller_rev,
             hns_registry
        FROM communities
       WHERE deployment_id = $1`,
@@ -515,15 +655,25 @@ async function reconcileProjectedStateAgainstOnChain(
       controller: c.controller.toLowerCase(),
       publisher: c.publisher.toLowerCase(),
       configSha256: c.config_sha256?.toLowerCase() ?? null,
+      configUri: c.config_uri ?? "",
       listingRevision: BigInt(c.listing_revision),
       listed: c.listed_at_block,
       originSha256: c.origin_sha256?.toLowerCase() ?? null,
       originRevision: BigInt(c.origin_revision),
       controllerRevision: BigInt(c.controller_revision),
+      web2Verified: c.web2_verified_at_block,
       web2Revision: BigInt(c.web2_revision),
       web2AcceptedGen: BigInt(c.web2_accepted_gen),
+      web2ObservedAtSec: c.web2_observed_at !== null ? Number(c.web2_observed_at) : 0,
+      web2ValidUntilSec: c.web2_valid_until !== null ? Number(c.web2_valid_until) : 0,
+      web2OriginRevision: BigInt(c.web2_bound_origin_rev),
+      web2ControllerRevision: BigInt(c.web2_bound_controller_rev),
+      hnsVerified: c.hns_verified_at_block,
       hnsRevision: BigInt(c.hns_revision),
       hnsAcceptedGen: BigInt(c.hns_accepted_gen),
+      hnsObservedAtSec: c.hns_observed_at !== null ? Number(c.hns_observed_at) : 0,
+      hnsValidUntilSec: c.hns_valid_until !== null ? Number(c.hns_valid_until) : 0,
+      hnsControllerRevision: BigInt(c.hns_bound_controller_rev),
       hnsRegistry: c.hns_registry?.toLowerCase() ?? null,
     });
   }
@@ -632,21 +782,37 @@ async function reconcileProjectedStateAgainstOnChain(
         controller: "0x0000000000000000000000000000000000000000",
         publisher: "0x0000000000000000000000000000000000000000",
         configSha256: null,
+        configUri: "",
         listingRevision: 0n,
         listed: false,
         originSha256: null,
         originRevision: 0n,
         controllerRevision: 0n,
+        web2Verified: false,
         web2Revision: 0n,
         web2AcceptedGen: 0n,
+        web2ObservedAtSec: 0,
+        web2ValidUntilSec: 0,
+        web2OriginRevision: 0n,
+        web2ControllerRevision: 0n,
+        hnsVerified: false,
         hnsRevision: 0n,
         hnsAcceptedGen: 0n,
+        hnsObservedAtSec: 0,
+        hnsValidUntilSec: 0,
+        hnsControllerRevision: 0n,
         hnsRegistry: null,
       });
     } else if (ev.eventName === "OriginConfigured") {
       const c = projComms.get(ev.communityId);
       if (c) {
-        if (ev.controllerRevision > c.controllerRevision) c.listed = false;
+        if (ev.originRevision > c.originRevision || ev.controllerRevision > c.controllerRevision) {
+          c.web2Verified = false;
+        }
+        if (ev.controllerRevision > c.controllerRevision) {
+          c.hnsVerified = false;
+          c.listed = false;
+        }
         c.originSha256 = ev.originSha256;
         c.originRevision = ev.originRevision;
         c.controllerRevision = ev.controllerRevision;
@@ -658,6 +824,7 @@ async function reconcileProjectedStateAgainstOnChain(
         c.controller = ev.controller.toLowerCase();
         c.publisher = ev.publisher.toLowerCase();
         c.configSha256 = ev.sha256Digest.toLowerCase();
+        c.configUri = ev.uri;
       }
     } else if (ev.eventName === "ListingChanged") {
       const c = projComms.get(ev.communityId);
@@ -667,33 +834,58 @@ async function reconcileProjectedStateAgainstOnChain(
       }
     } else if (ev.eventName === "Web2Verified") {
       const c = projComms.get(ev.communityId);
-      if (c) c.web2Revision = ev.verificationRevision;
+      if (c) {
+        c.web2Revision = ev.verificationRevision;
+        c.web2ObservedAtSec = ev.observedAtSec;
+        c.web2ValidUntilSec = ev.validUntilSec;
+        c.web2OriginRevision = ev.originRevision;
+        c.web2ControllerRevision = ev.controllerRevision;
+        c.web2Verified =
+          ev.originRevision === c.originRevision && ev.controllerRevision === c.controllerRevision;
+      }
     } else if (ev.eventName === "Web2ProofGenerationAccepted") {
       const c = projComms.get(ev.communityId);
       if (c) c.web2AcceptedGen = ev.generation;
     } else if (ev.eventName === "Web2Revoked") {
       const c = projComms.get(ev.communityId);
-      if (c) c.web2Revision = ev.verificationRevision;
+      if (c) {
+        c.web2Revision = ev.verificationRevision;
+        c.web2ValidUntilSec = 0;
+        c.web2Verified = false;
+      }
     } else if (ev.eventName === "HnsAttached") {
       const c = projComms.get(ev.communityId);
       if (c) {
         c.hnsRevision = ev.attachmentRevision;
+        c.hnsObservedAtSec = ev.observedAtSec;
+        c.hnsValidUntilSec = ev.validUntilSec;
+        c.hnsControllerRevision = ev.controllerRevision;
         c.hnsRegistry = ev.registry.toLowerCase();
+        c.hnsVerified = ev.controllerRevision === c.controllerRevision;
       }
     } else if (ev.eventName === "HnsProofGenerationAccepted") {
       const c = projComms.get(ev.communityId);
       if (c) c.hnsAcceptedGen = ev.generation;
     } else if (ev.eventName === "HnsRevoked") {
       const c = projComms.get(ev.communityId);
-      if (c) c.hnsRevision = ev.attachmentRevision;
+      if (c) {
+        c.hnsRevision = ev.attachmentRevision;
+        c.hnsValidUntilSec = 0;
+        c.hnsVerified = false;
+      }
     }
   }
 
-  // 4. Cross-check live proof authorities at pinnedSafeNumber.
+  // 4. Cross-check live proof authorities at pinnedSafeNumber (BOTH authorities mandatory once deployed — PR2-R2 #2).
   if (pinnedSafeNumber >= config.directory.deploymentBlock) {
     for (const pt of ["web2", "hns"] as const) {
       const expected = projAuth.get(pt);
-      if (!expected) continue;
+      insist(
+        expected !== undefined,
+        "onchain_state_reconciliation_mismatch",
+        `Projected ${pt} proof authority missing after directory start block`,
+        503,
+      );
       const liveAuthRes = await readDualChecked(
         sources,
         (s) => s.getProofAuthority(config.directory.address, pt, pinnedSafeNumber),
@@ -713,8 +905,9 @@ async function reconcileProjectedStateAgainstOnChain(
       );
     }
 
-    // 5. Cross-check EVERY persisted/touched community at pinnedSafeNumber.
-    for (const [commId, expected] of projComms.entries()) {
+    // 5. Cross-check EVERY persisted/touched community at pinnedSafeNumber with bounded concurrency.
+    const commEntries = [...projComms.entries()];
+    await runWithConcurrency(commEntries, RECONCILE_READ_CONCURRENCY, async ([commId, expected]) => {
       const liveRes = await readDualChecked(
         sources,
         (s) => s.getDirectoryCommunityState(config.directory.address, commId, pinnedSafeNumber),
@@ -724,6 +917,17 @@ async function reconcileProjectedStateAgainstOnChain(
       );
       if (liveRes.usedFailover) usedFailover = true;
       const live = liveRes.value;
+      const liveWeb2BoundValid =
+        live !== null &&
+        live.web2Revision > 0n &&
+        live.web2ValidUntilSec > 0 &&
+        live.web2OriginRevision === live.originRevision &&
+        live.web2ControllerRevision === live.controllerRevision;
+      const liveHnsBoundValid =
+        live !== null &&
+        live.hnsRevision > 0n &&
+        live.hnsValidUntilSec > 0 &&
+        live.hnsControllerRevision === live.controllerRevision;
       insist(
         live !== null &&
           live.communityKey === expected.communityKey &&
@@ -732,6 +936,7 @@ async function reconcileProjectedStateAgainstOnChain(
           live.controller === expected.controller &&
           live.publisher === expected.publisher &&
           live.configSha256 === expected.configSha256 &&
+          live.configUri === expected.configUri &&
           live.listingRevision === expected.listingRevision &&
           live.listed === expected.listed &&
           live.originSha256 === expected.originSha256 &&
@@ -739,19 +944,29 @@ async function reconcileProjectedStateAgainstOnChain(
           live.controllerRevision === expected.controllerRevision &&
           live.web2Revision === expected.web2Revision &&
           live.web2AcceptedGen === expected.web2AcceptedGen &&
+          live.web2ObservedAtSec === expected.web2ObservedAtSec &&
+          live.web2ValidUntilSec === expected.web2ValidUntilSec &&
+          live.web2OriginRevision === expected.web2OriginRevision &&
+          live.web2ControllerRevision === expected.web2ControllerRevision &&
+          expected.web2Verified === liveWeb2BoundValid &&
           live.hnsRevision === expected.hnsRevision &&
           live.hnsAcceptedGen === expected.hnsAcceptedGen &&
-          live.hnsRegistry === expected.hnsRegistry,
+          live.hnsObservedAtSec === expected.hnsObservedAtSec &&
+          live.hnsValidUntilSec === expected.hnsValidUntilSec &&
+          live.hnsControllerRevision === expected.hnsControllerRevision &&
+          live.hnsRegistry === expected.hnsRegistry &&
+          expected.hnsVerified === liveHnsBoundValid,
         "onchain_state_reconciliation_mismatch",
         `Projected Directory state for community ${commId} disagrees with on-chain state at block ${pinnedSafeNumber}`,
         503,
       );
-    }
+    });
   }
 
-  // 6. Cross-check EVERY persisted/touched post at pinnedSafeNumber.
+  // 6. Cross-check EVERY persisted/touched post at pinnedSafeNumber with bounded concurrency.
   if (pinnedSafeNumber >= config.posts.deploymentBlock) {
-    for (const expected of projPosts.values()) {
+    const postEntries = [...projPosts.values()];
+    await runWithConcurrency(postEntries, RECONCILE_READ_CONCURRENCY, async (expected) => {
       const liveRes = await readDualChecked(
         sources,
         (s) => s.getPostsRevisionState(config.posts.address, expected.communityId, expected.postId, pinnedSafeNumber),
@@ -773,7 +988,7 @@ async function reconcileProjectedStateAgainstOnChain(
         `Projected Posts state for (${expected.communityId}, ${expected.postId}) disagrees with on-chain state at block ${pinnedSafeNumber}`,
         503,
       );
-    }
+    });
   }
 
   return { usedFailover };
@@ -802,6 +1017,9 @@ export type SyncDeploymentOutcome =
 
 /**
  * Runs one complete dual-source ingestion + reduction cycle for one admitted deployment.
+ * Every state mutation — including error freezes — is conditioned on the observed
+ * reconciliation_version and scanned_block so concurrent or stale cycles return
+ * stale_worker cleanly without freezing or clobbering newer recovery (PR2-R2 #6).
  */
 export async function syncDeploymentCycle(
   pool: PgPool,
@@ -810,13 +1028,35 @@ export async function syncDeploymentCycle(
   options?: {
     readonly scanOptions?: AdaptiveScanOptions;
     readonly maxBlocksPerCycle?: bigint;
+    readonly maxAnchorWalkBlocks?: number;
     readonly directoryCompactAbiJson?: string;
     readonly ancestorWalkPageSize?: number;
   },
 ): Promise<SyncDeploymentOutcome> {
+  return runDeploymentCycleInternal(pool, config, sources, options, false);
+}
+
+async function runDeploymentCycleInternal(
+  pool: PgPool,
+  config: AdmittedDeploymentConfig,
+  sources: DualChainSources,
+  options:
+    | {
+        readonly scanOptions?: AdaptiveScanOptions;
+        readonly maxBlocksPerCycle?: bigint;
+        readonly maxAnchorWalkBlocks?: number;
+        readonly directoryCompactAbiJson?: string;
+        readonly ancestorWalkPageSize?: number;
+        readonly expectedReconciliationVersion?: bigint;
+      }
+    | undefined,
+  recoveryMode: boolean,
+): Promise<SyncDeploymentOutcome> {
   assertIndependentSources(sources);
   const directoryCompactAbiJson = options?.directoryCompactAbiJson ?? COMMUNITY_DIRECTORY_V3_COMPACT_ABI_JSON;
   const ancestorPageSize = options?.ancestorWalkPageSize ?? 128;
+  const maxBlocksPerCycle = options?.maxBlocksPerCycle ?? DEFAULT_MAX_BLOCKS_PER_CYCLE;
+  const maxAnchorWalk = options?.maxAnchorWalkBlocks ?? DEFAULT_MAX_ANCHOR_WALK_BLOCKS;
 
   const depRes = await pool.query<{
     reconciliation_version: string;
@@ -834,23 +1074,44 @@ export async function syncDeploymentCycle(
   );
   insist(depRes.rowCount === 1, "deployment_not_found", `Unknown deployment ${config.deploymentId}`, 404);
   const dep = depRes.rows[0]!;
-  if (dep.freeze_reason !== null) {
+  if (!recoveryMode && dep.freeze_reason !== null) {
     return { status: "frozen", freezeReason: dep.freeze_reason };
   }
   const expectedVersion = BigInt(dep.reconciliation_version);
+  if (
+    options?.expectedReconciliationVersion !== undefined &&
+    options.expectedReconciliationVersion !== expectedVersion
+  ) {
+    return { status: "stale_worker" };
+  }
+  const initialScannedBlock = dep.scanned_block !== null ? BigInt(dep.scanned_block) : null;
   const dirStart = config.directory.deploymentBlock;
   const postsStart = config.posts.deploymentBlock;
   const admittedStart = dirStart < postsStart ? dirStart : postsStart;
 
-  const freezeAndReturn = async (reason: string): Promise<SyncDeploymentOutcome> => {
-    await freezeDeployment(pool, config.deploymentId, reason);
+  // Fence freezes on BOTH observed reconciliation_version AND scanned_block so a concurrent
+  // losing cycle or delayed error can never freeze over a winning cycle or newer recovery (PR2-R2 #6).
+  const freezeAndReturn = async (
+    reason: string,
+    enforceScannedBlock = true,
+  ): Promise<SyncDeploymentOutcome> => {
+    if (recoveryMode) {
+      return { status: "frozen", freezeReason: reason };
+    }
+    const res = await freezeDeployment(pool, config.deploymentId, reason, {
+      expectedReconciliationVersion: expectedVersion,
+      ...(enforceScannedBlock ? { expectedScannedBlock: initialScannedBlock } : {}),
+    });
+    if (!res.frozen) {
+      return { status: "stale_worker" };
+    }
     return { status: "frozen", freezeReason: reason };
   };
 
   let usedArchiveFailover = false;
 
   // 1. Pin common safe head strictly below BOTH observed tips, checking chainId, genesis,
-  //    and canonical linkage to each source's safe anchor (Findings 8 & 9).
+  //    and unbroken canonical linkage to each source's safe anchor (Findings 8 & 9, PR2-R2 #7).
   let pChainId: number;
   let genesisHash: Hex;
   let pSafe: RpcBlockHeader;
@@ -900,9 +1161,9 @@ export async function syncDeploymentCycle(
   }
 
   let pinnedSafeNum = minSafe;
-  if (options?.maxBlocksPerCycle !== undefined && options.maxBlocksPerCycle >= 1n) {
+  if (maxBlocksPerCycle >= 1n) {
     const startCursor = dep.scanned_block !== null ? BigInt(dep.scanned_block) + 1n : admittedStart;
-    const capped = startCursor + options.maxBlocksPerCycle - 1n;
+    const capped = startCursor + maxBlocksPerCycle - 1n;
     if (capped < pinnedSafeNum && (dep.scanned_block === null || capped >= BigInt(dep.scanned_block))) {
       pinnedSafeNum = capped;
     }
@@ -913,13 +1174,8 @@ export async function syncDeploymentCycle(
     const hdrRes = await fetchHeaderChecked(sources, pinnedSafeNum);
     if (hdrRes.usedFailover) usedArchiveFailover = true;
     pinnedSafe = hdrRes.header;
-    const [pLinked, sLinked] = await Promise.all([
-      verifySafeAnchorLinkage(sources.primary, pSafe, pinnedSafe),
-      verifySafeAnchorLinkage(sources.secondary, sSafe, pinnedSafe),
-    ]);
-    if (!pLinked || !sLinked) {
-      return await freezeAndReturn("stale_safe_anchor_mismatch");
-    }
+    const linkRes = await verifySafeAnchorLinkageDual(sources, pSafe, sSafe, pinnedSafe, maxAnchorWalk);
+    if (linkRes.usedFailover) usedArchiveFailover = true;
   } catch (error) {
     const reason = error instanceof AggregateError ? error.code : "dual_source_header_mismatch";
     return await freezeAndReturn(reason);
@@ -966,14 +1222,19 @@ export async function syncDeploymentCycle(
 
     if (!forkConfirmed && persistedScanned > pinnedSafe.number) {
       // Safe tag is lower than our persisted scanned height, but hashes matched at pinnedSafe.number.
-      // Check whether persistedScanned itself still matches the live canonical chain (if within latest).
+      // Only confirm a fork on a VERIFIED conflicting hash at persistedScanned; keep transient RPC
+      // errors or source disagreement frozen with evidence intact (PR2-R2 #5, Neon #5).
       if (persistedScanned <= minLatest) {
+        let liveScanned: RpcBlockHeader;
         try {
-          const liveScanned = (await fetchHeaderChecked(sources, persistedScanned)).header;
-          if (liveScanned.hash !== dep.scanned_block_hash) {
-            forkConfirmed = true;
-          }
-        } catch {
+          const liveScanRes = await fetchHeaderChecked(sources, persistedScanned);
+          if (liveScanRes.usedFailover) usedArchiveFailover = true;
+          liveScanned = liveScanRes.header;
+        } catch (error) {
+          const reason = error instanceof AggregateError ? error.code : "history_source_unavailable";
+          return await freezeAndReturn(reason);
+        }
+        if (liveScanned.hash !== dep.scanned_block_hash) {
           forkConfirmed = true;
         }
       }
@@ -1002,6 +1263,7 @@ export async function syncDeploymentCycle(
 
       // Walk persisted canonical block_headers in bounded descending NUMERIC pages (ORDER BY bh.block_number DESC).
       let ancestor: { readonly number: bigint; readonly hash: Hex } | null = null;
+      let preStartAncestorHeader: ScannedBlockHeaderInput | undefined;
       let pageCursor = checkHeight + 1n;
       for (;;) {
         const persistedPage = await pool.query<{ block_number: string; block_hash: string }>(
@@ -1032,22 +1294,17 @@ export async function syncDeploymentCycle(
       }
 
       if (ancestor === null) {
-        // Common ancestor precedes all stored canonical headers: verify admittedStart - 1 as pre-start anchor.
+        // Common ancestor precedes all stored canonical headers: fetch admittedStart - 1 and stage
+        // it atomically inside rollbackDeploymentToAncestor Phase 2 under deployments FOR UPDATE (PR2-R2 #6, Neon #6).
         const preStartNum = admittedStart > 0n ? admittedStart - 1n : 0n;
         try {
           const preHdr = (await fetchHeaderChecked(sources, preStartNum)).header;
-          await pool.query(
-            `UPDATE block_headers
-                SET canonical = FALSE
-              WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE AND block_hash <> $3`,
-            [config.deploymentId, preHdr.number.toString(), preHdr.hash],
-          );
-          await pool.query(
-            `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
-             VALUES ($1,$2,$3,$4,$5,TRUE)
-             ON CONFLICT (deployment_id, block_hash) DO UPDATE SET canonical = TRUE`,
-            [config.deploymentId, preHdr.number.toString(), preHdr.hash, preHdr.parentHash, preHdr.timestampSec],
-          );
+          preStartAncestorHeader = {
+            blockNumber: preHdr.number,
+            blockHash: preHdr.hash,
+            parentHash: preHdr.parentHash,
+            blockTimestampSec: preHdr.timestampSec,
+          };
           ancestor = { number: preHdr.number, hash: preHdr.hash };
         } catch {
           return { status: "frozen", freezeReason: "reorg_common_ancestor_missing" };
@@ -1061,6 +1318,7 @@ export async function syncDeploymentCycle(
           ancestorBlockHash: ancestor.hash,
           freezeReason: "chain_reorg_detected",
           expectedFencedVersion: fencedVersion,
+          ...(preStartAncestorHeader !== undefined ? { preStartAncestorHeader } : {}),
         });
         return {
           status: "reorg_rolled_back",
@@ -1078,7 +1336,9 @@ export async function syncDeploymentCycle(
     }
   }
 
-  // 4. Ensure BOTH proof_authority_baselines AND live proof_authorities exist at dirStart (Finding 10).
+  // 4. Verify baseline provenance on EVERY cycle before reuse (catching replaced dirStart after
+  //    a crash between baseline init and first scan) and ensure BOTH proof_authority_baselines
+  //    AND live proof_authorities exist at dirStart (Finding 10, PR2-R2 #6).
   if (pinnedSafe.number >= dirStart) {
     try {
       const existingBaseRes = await pool.query<{ proof_type: "web2" | "hns"; block_hash: string | null }>(
@@ -1092,12 +1352,20 @@ export async function syncDeploymentCycle(
       const baseMap = new Map(existingBaseRes.rows.map((r) => [r.proof_type, r.block_hash]));
       const liveSet = new Set(existingLiveRes.rows.map((r) => r.proof_type));
 
+      const dirStartHdrRes = await fetchHeaderChecked(sources, dirStart);
+      if (dirStartHdrRes.usedFailover) usedArchiveFailover = true;
+      const dirStartHash = dirStartHdrRes.header.hash;
+
+      for (const pt of ["web2", "hns"] as const) {
+        const recordedHash = baseMap.get(pt);
+        if (recordedHash !== undefined && recordedHash !== null && recordedHash !== dirStartHash) {
+          return await freezeAndReturn("conflicting_proof_baseline");
+        }
+      }
+
       const needsAnyBaseline =
         !baseMap.has("web2") || !baseMap.has("hns") || !liveSet.has("web2") || !liveSet.has("hns");
       if (needsAnyBaseline) {
-        const dirStartHdrRes = await fetchHeaderChecked(sources, dirStart);
-        if (dirStartHdrRes.usedFailover) usedArchiveFailover = true;
-        const dirStartHash = dirStartHdrRes.header.hash;
         for (const pt of ["web2", "hns"] as const) {
           if (!baseMap.has(pt) || !liveSet.has(pt)) {
             const authRes = await readDualChecked(
@@ -1117,8 +1385,6 @@ export async function syncDeploymentCycle(
               blockNumber: dirStart,
               blockHash: dirStartHash,
             });
-          } else if (baseMap.get(pt) !== null && baseMap.get(pt) !== dirStartHash) {
-            return await freezeAndReturn("conflicting_proof_baseline");
           }
         }
       }
@@ -1351,42 +1617,47 @@ export async function syncDeploymentCycle(
         logIndex: 0,
       },
     ];
-    for (const log of allVerifiedLogs) {
-      if (
-        log.contractAddress === config.directory.address &&
-        log.topic0 === DIRECTORY_EVENT_TOPICS.ConfigurationPublished
-      ) {
-        const decoded = decodeDirectoryRawLog({ topics: log.topics, data: log.dataHex });
-        if (decoded?.eventName === "ConfigurationPublished") {
-          pendingJobs.push({
-            jobKind: "config_hydrate",
-            communityId: decoded.communityId,
-            targetId: decoded.communityId,
-            targetRev: decoded.revision,
-            blockNumber: log.blockNumber,
-            blockHash: log.blockHash,
-            txHash: log.txHash,
-            logIndex: log.logIndex,
-          });
-        }
-      } else if (
-        log.contractAddress === config.posts.address &&
-        log.topic0 === POSTS_EVENT_TOPICS.PostRevisionPublished
-      ) {
-        const decoded = decodePostsRawLog({ topics: log.topics, data: log.dataHex });
-        if (decoded !== null) {
-          pendingJobs.push({
-            jobKind: "post_hydrate",
-            communityId: decoded.communityId,
-            targetId: decoded.postId,
-            targetRev: decoded.revision,
-            blockNumber: log.blockNumber,
-            blockHash: log.blockHash,
-            txHash: log.txHash,
-            logIndex: log.logIndex,
-          });
+    try {
+      for (const log of allVerifiedLogs) {
+        if (
+          log.contractAddress === config.directory.address &&
+          log.topic0 === DIRECTORY_EVENT_TOPICS.ConfigurationPublished
+        ) {
+          const decoded = decodeDirectoryRawLog({ topics: log.topics, data: log.dataHex });
+          if (decoded?.eventName === "ConfigurationPublished") {
+            pendingJobs.push({
+              jobKind: "config_hydrate",
+              communityId: decoded.communityId,
+              targetId: decoded.communityId,
+              targetRev: decoded.revision,
+              blockNumber: log.blockNumber,
+              blockHash: log.blockHash,
+              txHash: log.txHash,
+              logIndex: log.logIndex,
+            });
+          }
+        } else if (
+          log.contractAddress === config.posts.address &&
+          log.topic0 === POSTS_EVENT_TOPICS.PostRevisionPublished
+        ) {
+          const decoded = decodePostsRawLog({ topics: log.topics, data: log.dataHex });
+          if (decoded !== null) {
+            pendingJobs.push({
+              jobKind: "post_hydrate",
+              communityId: decoded.communityId,
+              targetId: decoded.postId,
+              targetRev: decoded.revision,
+              blockNumber: log.blockNumber,
+              blockHash: log.blockHash,
+              txHash: log.txHash,
+              logIndex: log.logIndex,
+            });
+          }
         }
       }
+    } catch (error) {
+      const reason = error instanceof AggregateError ? error.code : "invalid_log_encoding";
+      return await freezeAndReturn(reason);
     }
 
     // Recheck pinned safe head on BOTH sources right before committing scan batch.
@@ -1407,13 +1678,16 @@ export async function syncDeploymentCycle(
         rawLogs: allVerifiedLogs,
         scanRanges,
         pendingJobs,
+        allowWhileFrozen: recoveryMode,
       });
     } catch (error) {
       if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
         return { status: "stale_worker" };
       }
       const reason = error instanceof AggregateError ? error.code : "scan_batch_commit_failed";
-      return await freezeAndReturn(reason);
+      // Conditioned on initialScannedBlock: if a concurrent cycle already advanced scanned_block,
+      // freezeAndReturn detects the change and returns stale_worker without freezing (PR2-R2 #6)!
+      return await freezeAndReturn(reason, true);
     }
   }
 
@@ -1506,6 +1780,7 @@ export async function syncDeploymentCycle(
 
   // Verify HNS registry code hashes at pinnedSafe across primary & secondary (SPEC.md:817, Finding 9).
   const registryValidity = new Map<string, boolean>();
+  const postScanFreeze = (reason: string) => freezeAndReturn(reason, false);
   try {
     for (const [registryAddr, expectedCodeHash] of admittedRegistriesMap.entries()) {
       const codeRes = await readDualChecked(
@@ -1523,10 +1798,10 @@ export async function syncDeploymentCycle(
     }
   } catch (error) {
     const reason = error instanceof AggregateError ? error.code : "dual_source_code_mismatch";
-    return await freezeAndReturn(reason);
+    return await postScanFreeze(reason);
   }
 
-  // Reconcile projected state against live pinned on-chain contract state (Finding 5).
+  // Reconcile projected state against live pinned on-chain contract state (Finding 5, PR2-R2 #2).
   try {
     const recState = await reconcileProjectedStateAgainstOnChain(
       pool,
@@ -1538,7 +1813,7 @@ export async function syncDeploymentCycle(
     if (recState.usedFailover) usedArchiveFailover = true;
   } catch (error) {
     const reason = error instanceof AggregateError ? error.code : "onchain_state_reconciliation_mismatch";
-    return await freezeAndReturn(reason);
+    return await postScanFreeze(reason);
   }
 
   // Compute eligible hold resolutions for active holds at <= pinnedSafe.number.
@@ -1623,7 +1898,14 @@ export async function syncDeploymentCycle(
       targetBlockHash: pinnedSafe.hash,
     });
     if (!covCheck.ok) {
-      return await freezeAndReturn(covCheck.code);
+      return await postScanFreeze(covCheck.code);
+    }
+    if (recoveryMode) {
+      await unfreezeDeploymentAfterRecovery(pool, {
+        deploymentId: config.deploymentId,
+        expectedReconciliationVersion: expectedVersion,
+        registryValidity,
+      });
     }
     return {
       status: "synced",
@@ -1639,10 +1921,10 @@ export async function syncDeploymentCycle(
   try {
     const finalRecheck = await fetchHeaderChecked(sources, pinnedSafe.number);
     if (!sameHeader(finalRecheck.header, pinnedSafe)) {
-      return await freezeAndReturn("safe_head_changed_during_publish");
+      return await postScanFreeze("safe_head_changed_during_publish");
     }
   } catch {
-    return await freezeAndReturn("safe_head_changed_during_publish");
+    return await postScanFreeze("safe_head_changed_during_publish");
   }
 
   try {
@@ -1651,6 +1933,8 @@ export async function syncDeploymentCycle(
       expectedReconciliationVersion: expectedVersion,
       safeBlockNumber: pinnedSafe.number,
       safeBlockHash: pinnedSafe.hash,
+      allowWhileFrozen: recoveryMode,
+      clearFreezeOnPublish: recoveryMode,
       applyReduction: async (ctx) => {
         const txGroups: DecodedRow[][] = [];
         for (const row of decodedRows) {
@@ -1901,6 +2185,17 @@ export async function syncDeploymentCycle(
                 attachmentRevision: ev.attachmentRevision,
               });
               consumed.add(i);
+            } else if (
+              ev.eventName === "CommunityBound" ||
+              ev.eventName === "ConfigurationPublished" ||
+              ev.eventName === "Web2ProofGenerationAccepted" ||
+              ev.eventName === "HnsProofGenerationAccepted"
+            ) {
+              throw new AggregateError(
+                "orphan_paired_directory_event",
+                `Unpaired Directory event ${ev.eventName} at ${row.txHash}:${row.logIndex}`,
+                409,
+              );
             }
           }
         }
@@ -1923,14 +2218,19 @@ export async function syncDeploymentCycle(
       return { status: "stale_worker" };
     }
     const reason = error instanceof AggregateError ? error.code : "publish_safe_state_failed";
-    return await freezeAndReturn(reason);
+    return await postScanFreeze(reason);
   }
 }
 
 /**
- * Fenced post-rollback recovery step: verifies deployment pins, persisted canonical coverage,
- * live on-chain state reconciliation at the retained served head (when non-null), and current
- * HNS registry bytecode validity before clearing freeze_reason under reconciliation_version (Finding 10).
+ * Fenced post-freeze recovery step (PR2-R2 #1, Finding 10):
+ * Keeps the deployment FROZEN while:
+ * 1) Verifying live anchors at served_block (rolling back if served_block itself was orphaned);
+ * 2) Discarding any suspect unserved scanned suffix (served_block, scanned_block] and bumping
+ *    reconciliation_version so missing same-hash logs are refetched rather than skipped;
+ * 3) Running a complete recovery scan + dual-source pin check + HNS registry check + full
+ *    on-chain state reconciliation through one qualified live safe head;
+ * 4) Atomically publishing and clearing freeze_reason = NULL ONLY once reconciliation passes.
  */
 export async function reopenFrozenDeploymentAfterRecovery(
   pool: PgPool,
@@ -1939,10 +2239,18 @@ export async function reopenFrozenDeploymentAfterRecovery(
   options?: {
     readonly expectedReconciliationVersion?: bigint;
     readonly directoryCompactAbiJson?: string;
+    readonly maxBlocksPerCycle?: bigint;
+    readonly maxAnchorWalkBlocks?: number;
+    readonly scanOptions?: AdaptiveScanOptions;
+    readonly ancestorWalkPageSize?: number;
   },
 ): Promise<{ readonly unfrozen: boolean; readonly reconciliationVersion: bigint }> {
   assertIndependentSources(sources);
   const directoryCompactAbiJson = options?.directoryCompactAbiJson ?? COMMUNITY_DIRECTORY_V3_COMPACT_ABI_JSON;
+  const ancestorPageSize = options?.ancestorWalkPageSize ?? 128;
+  const dirStart = config.directory.deploymentBlock;
+  const postsStart = config.posts.deploymentBlock;
+  const admittedStart = dirStart < postsStart ? dirStart : postsStart;
 
   const depRes = await pool.query<{
     reconciliation_version: string;
@@ -1959,8 +2267,8 @@ export async function reopenFrozenDeploymentAfterRecovery(
     [config.deploymentId],
   );
   insist(depRes.rowCount === 1, "deployment_not_found", `Unknown deployment ${config.deploymentId}`, 404);
-  const dep = depRes.rows[0]!;
-  const currentVersion = BigInt(dep.reconciliation_version);
+  let dep = depRes.rows[0]!;
+  let currentVersion = BigInt(dep.reconciliation_version);
   if (
     options?.expectedReconciliationVersion !== undefined &&
     options.expectedReconciliationVersion !== currentVersion
@@ -1968,71 +2276,113 @@ export async function reopenFrozenDeploymentAfterRecovery(
     throw new AggregateError("reconciliation_version_mismatch", "Expected reconciliation_version changed before recovery", 409);
   }
 
-  const [pChainId, sChainId, pGenesis, sGenesis, pSafe, sSafe] = await Promise.all([
-    sources.primary.getChainId(),
-    sources.secondary.getChainId(),
-    sources.primary.getBlockByNumber(0n),
-    sources.secondary.getBlockByNumber(0n),
-    sources.primary.getSafeBlock(),
-    sources.secondary.getSafeBlock(),
-  ]);
-  insist(
-    pChainId === config.chainId &&
-      sChainId === config.chainId &&
-      pGenesis !== null &&
-      sGenesis !== null &&
-      pGenesis.hash === config.genesisHash &&
-      sGenesis.hash === config.genesisHash,
-    "deployment_pin_mismatch",
-    "Chain ID or genesis hash mismatch during recovery",
-    503,
-  );
-
-  const pinTargetNum = pSafe.number < sSafe.number ? pSafe.number : sSafe.number;
-  const pinTarget = (await fetchHeaderChecked(sources, pinTargetNum)).header;
-  await verifyDeploymentPinsWithDualSources(
-    config,
-    sources,
-    pinTarget,
-    pChainId,
-    pGenesis.hash,
-    directoryCompactAbiJson,
-  );
-
-  const registryValidity = new Map<string, boolean>();
-  const regRes = await pool.query<{ registry_address: string; runtime_code_hash: Hex }>(
-    `SELECT registry_address, runtime_code_hash FROM admitted_hns_registries WHERE deployment_id = $1`,
-    [config.deploymentId],
-  );
-  for (const row of regRes.rows) {
-    const codeRes = await readDualChecked(
-      sources,
-      (s) => s.getCode(row.registry_address as Address, pinTarget.number),
-      (a, b) => a === b,
-      "dual_source_code_mismatch",
-      true,
-    );
-    registryValidity.set(
-      row.registry_address.toLowerCase(),
-      codeRes.value !== "0x" && keccak256(codeRes.value).toLowerCase() === row.runtime_code_hash.toLowerCase(),
-    );
-  }
-
+  // Step 1: Verify retained served_block against live chain (if set). If served_block itself was
+  // replaced on live chain, roll back cleanly to the live common ancestor while remaining frozen.
   if (dep.served_block !== null && dep.served_block_hash !== null) {
     const servedNum = BigInt(dep.served_block);
     const liveServed = (await fetchHeaderChecked(sources, servedNum)).header;
-    insist(
-      liveServed.hash === dep.served_block_hash,
-      "recovery_served_head_mismatch",
-      "Retained served_block disagrees with live canonical chain",
-      409,
-    );
-    await reconcileProjectedStateAgainstOnChain(pool, config, sources, servedNum, []);
+    if (liveServed.hash !== dep.served_block_hash) {
+      let ancestor: { readonly number: bigint; readonly hash: Hex } | null = null;
+      let preStartAncestorHeader: ScannedBlockHeaderInput | undefined;
+      let pageCursor = servedNum;
+      for (;;) {
+        const persistedPage = await pool.query<{ block_number: string; block_hash: string }>(
+          `SELECT bh.block_number::text AS block_number, bh.block_hash
+             FROM block_headers bh
+            WHERE bh.deployment_id = $1 AND bh.canonical = TRUE AND bh.block_number < $2
+            ORDER BY bh.block_number DESC
+            LIMIT $3`,
+          [config.deploymentId, pageCursor.toString(), ancestorPageSize],
+        );
+        if (persistedPage.rowCount === 0) break;
+        for (const row of persistedPage.rows) {
+          const hNum = BigInt(row.block_number);
+          pageCursor = hNum;
+          const live = (await fetchHeaderChecked(sources, hNum)).header;
+          if (live.hash === row.block_hash) {
+            ancestor = { number: hNum, hash: live.hash };
+            break;
+          }
+        }
+        if (ancestor !== null) break;
+      }
+      if (ancestor === null) {
+        const preStartNum = admittedStart > 0n ? admittedStart - 1n : 0n;
+        const preHdr = (await fetchHeaderChecked(sources, preStartNum)).header;
+        preStartAncestorHeader = {
+          blockNumber: preHdr.number,
+          blockHash: preHdr.hash,
+          parentHash: preHdr.parentHash,
+          blockTimestampSec: preHdr.timestampSec,
+        };
+        ancestor = { number: preHdr.number, hash: preHdr.hash };
+      }
+      const fenced = await beginFencedReorgFreeze(pool, {
+        deploymentId: config.deploymentId,
+        expectedReconciliationVersion: currentVersion,
+        freezeReason: "recovery_served_head_rollback",
+      });
+      const rolled = await rollbackDeploymentToAncestor(pool, {
+        deploymentId: config.deploymentId,
+        ancestorBlockNumber: ancestor.number,
+        ancestorBlockHash: ancestor.hash,
+        freezeReason: "recovery_served_head_rollback",
+        expectedFencedVersion: fenced.fencedVersion,
+        ...(preStartAncestorHeader !== undefined ? { preStartAncestorHeader } : {}),
+      });
+      currentVersion = rolled.reconciliationVersion;
+      const refreshed = await pool.query<typeof dep>(
+        `SELECT reconciliation_version, scanned_block, scanned_block_hash,
+                served_block, served_block_hash, freeze_reason
+           FROM deployments WHERE deployment_id = $1`,
+        [config.deploymentId],
+      );
+      dep = refreshed.rows[0]!;
+    }
   }
 
-  return unfreezeDeploymentAfterRecovery(pool, {
-    deploymentId: config.deploymentId,
-    expectedReconciliationVersion: currentVersion,
-    registryValidity,
-  });
+  // Step 2: While still frozen, discard any suspect unserved scanned suffix (served_block, scanned_block]
+  // so recovery refetches missing same-hash logs instead of skipping past them (PR2-R2 #1).
+  const hasUnservedSuffix =
+    dep.scanned_block !== null &&
+    (dep.served_block === null || BigInt(dep.scanned_block) > BigInt(dep.served_block));
+  if (hasUnservedSuffix && dep.freeze_reason !== null) {
+    const resetRes = await resetUnservedScannedSuffixFenced(pool, {
+      deploymentId: config.deploymentId,
+      expectedReconciliationVersion: currentVersion,
+    });
+    currentVersion = resetRes.reconciliationVersion;
+  }
+
+  // Step 3: Run the full fenced recovery scan + pin verification + HNS registry check + full
+  // on-chain state reconciliation through one qualified live safe head, clearing freeze_reason
+  // atomically ONLY upon success!
+  const outcome = await runDeploymentCycleInternal(
+    pool,
+    config,
+    sources,
+    {
+      ...options,
+      directoryCompactAbiJson,
+      expectedReconciliationVersion: currentVersion,
+    },
+    true,
+  );
+  if (outcome.status === "synced") {
+    return { unfrozen: true, reconciliationVersion: currentVersion };
+  }
+  if (outcome.status === "stale_worker") {
+    throw new AggregateError("reconciliation_version_mismatch", "Deployment fence changed during recovery", 409);
+  }
+  if (outcome.status === "before_start" && dep.served_block === null && dep.scanned_block === null) {
+    return unfreezeDeploymentAfterRecovery(pool, {
+      deploymentId: config.deploymentId,
+      expectedReconciliationVersion: currentVersion,
+    });
+  }
+  const failCode =
+    outcome.status === "frozen"
+      ? outcome.freezeReason
+      : `recovery_incomplete_${outcome.status}`;
+  throw new AggregateError(failCode, `Recovery could not authorize a qualified safe head (${failCode})`, 409);
 }

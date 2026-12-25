@@ -241,11 +241,13 @@ export async function hydratePendingConfigRevisions(
     readonly backupConfigManifest?: ConfigBackupSink;
     readonly maxPerCommunity?: number;
     readonly limit?: number;
+    readonly clock?: () => number;
     readonly nowMs?: number;
     readonly retryBackoffMs?: number;
   },
 ): Promise<HydrateConfigsResult> {
-  const nowMs = input.nowMs ?? Date.now();
+  const clock = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : () => Date.now());
+  const nowMs = clock();
   const retryBackoffMs = input.retryBackoffMs ?? 15_000;
 
   const depRes = await pool.query<{
@@ -307,7 +309,10 @@ export async function hydratePendingConfigRevisions(
               rl.topic0,
               rl.topics_json,
               rl.data_hex,
-              ROW_NUMBER() OVER (PARTITION BY cr.community_id ORDER BY cr.config_revision ASC) AS rn
+              ROW_NUMBER() OVER (
+                PARTITION BY cr.community_id
+                ORDER BY cr.last_hydration_attempt_at ASC NULLS FIRST, cr.config_revision ASC
+              ) AS rn
          FROM config_revisions cr
          JOIN communities c
            ON c.deployment_id = cr.deployment_id
@@ -329,7 +334,7 @@ export async function hydratePendingConfigRevisions(
             origin_sha256, manifest_uri, manifest_sha256, topic0, topics_json, data_hex
        FROM ranked
       WHERE rn <= $3
-      ORDER BY rn ASC, last_hydration_attempt_at ASC NULLS FIRST, community_id ASC, config_revision::numeric ASC
+      ORDER BY last_hydration_attempt_at ASC NULLS FIRST, rn ASC, community_id ASC, config_revision::numeric ASC
       LIMIT $4`,
     [input.deploymentId, dep.directory_address, maxPerCommunity, limit, nowMs],
   );
@@ -340,6 +345,21 @@ export async function hydratePendingConfigRevisions(
 
   for (const row of pendingRes.rows) {
     const cfgRev = BigInt(row.config_revision);
+    const deferCfg = async (lastError: string): Promise<void> => {
+      await deferConfigHydrationRetry(pool, {
+        deploymentId: input.deploymentId,
+        expectedReconciliationVersion: fenceVersion,
+        expectedBlockHash: row.block_hash,
+        expectedTxHash: row.tx_hash,
+        expectedLogIndex: row.log_index,
+        communityId: row.community_id,
+        configRevision: cfgRev,
+        retryAfterMs: clock() + retryBackoffMs,
+        lastError,
+      }).catch(() => {});
+      deferred++;
+    };
+
     let fetched: VerifiedFetchedBlob;
     try {
       fetched = await fetchVerifiedIpfsBlob({
@@ -351,22 +371,21 @@ export async function hydratePendingConfigRevisions(
         ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
       });
     } catch {
-      await deferConfigHydrationRetry(pool, {
-        deploymentId: input.deploymentId,
-        communityId: row.community_id,
-        configRevision: cfgRev,
-        retryAfterMs: nowMs + retryBackoffMs,
-        lastError: "public_ipfs_unavailable",
-      }).catch(() => {});
-      deferred++;
+      await deferCfg("public_ipfs_unavailable");
       continue;
     }
 
-    const decodedLog = decodeDirectoryConfigurationPublishedLog({
-      topic0: row.topic0,
-      topicsJson: row.topics_json,
-      dataHex: row.data_hex,
-    });
+    let decodedLog;
+    try {
+      decodedLog = decodeDirectoryConfigurationPublishedLog({
+        topic0: row.topic0,
+        topicsJson: row.topics_json,
+        dataHex: row.data_hex,
+      });
+    } catch {
+      await deferCfg("config_log_decode_error");
+      continue;
+    }
 
     // Deterministic validation ONLY (strictly isolated from backup and DB writes — Finding 15).
     let verified;
@@ -393,20 +412,24 @@ export async function hydratePendingConfigRevisions(
         unknown
       >;
     } catch {
-      const invRes = await commitFencedConfigHydration(pool, {
-        deploymentId: input.deploymentId,
-        expectedReconciliationVersion: fenceVersion,
-        expectedBlockHash: row.block_hash,
-        expectedTxHash: row.tx_hash,
-        expectedLogIndex: row.log_index,
-        communityId: row.community_id,
-        configRevision: cfgRev,
-        rawManifestBytes: fetched.bytes,
-        validationState: "invalid",
-        revocations: [],
-      });
-      if (invRes.applied) invalid++;
-      else deferred++;
+      try {
+        const invRes = await commitFencedConfigHydration(pool, {
+          deploymentId: input.deploymentId,
+          expectedReconciliationVersion: fenceVersion,
+          expectedBlockHash: row.block_hash,
+          expectedTxHash: row.tx_hash,
+          expectedLogIndex: row.log_index,
+          communityId: row.community_id,
+          configRevision: cfgRev,
+          rawManifestBytes: fetched.bytes,
+          validationState: "invalid",
+          revocations: [],
+        });
+        if (invRes.applied) invalid++;
+        else await deferCfg("config_invalid_commit_fenced");
+      } catch {
+        await deferCfg("config_invalid_commit_transient_error");
+      }
       continue;
     }
 
@@ -422,14 +445,7 @@ export async function hydratePendingConfigRevisions(
           rawBytes: fetched.bytes,
         });
       } catch {
-        await deferConfigHydrationRetry(pool, {
-          deploymentId: input.deploymentId,
-          communityId: row.community_id,
-          configRevision: cfgRev,
-          retryAfterMs: nowMs + retryBackoffMs,
-          lastError: "config_backup_unavailable",
-        }).catch(() => {});
-        deferred++;
+        await deferCfg("config_backup_unavailable");
         continue;
       }
     }
@@ -466,25 +482,10 @@ export async function hydratePendingConfigRevisions(
         },
       });
       if (commitRes.applied) hydrated++;
-      else deferred++;
+      else await deferCfg("config_commit_fenced");
     } catch (error) {
-      if (
-        error instanceof AggregateError &&
-        (error.code === "conflicting_config_revocations" ||
-          error.code === "non_cumulative_publisher_revocations" ||
-          error.code === "invalid_publisher_revocation")
-      ) {
-        deferred++;
-      } else {
-        await deferConfigHydrationRetry(pool, {
-          deploymentId: input.deploymentId,
-          communityId: row.community_id,
-          configRevision: cfgRev,
-          retryAfterMs: nowMs + retryBackoffMs,
-          lastError: "config_commit_transient_error",
-        }).catch(() => {});
-        deferred++;
-      }
+      const errCode = error instanceof AggregateError ? error.code : "config_commit_transient_error";
+      await deferCfg(errCode);
     }
   }
 
@@ -550,11 +551,13 @@ export async function hydratePendingPostRevisions(
     readonly gatewayOrigins?: readonly string[];
     readonly maxPerCommunity?: number;
     readonly limit?: number;
+    readonly clock?: () => number;
     readonly nowMs?: number;
     readonly retryBackoffMs?: number;
   },
 ): Promise<HydratePostsResult> {
-  const nowMs = input.nowMs ?? Date.now();
+  const clock = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : () => Date.now());
+  const nowMs = clock();
   const retryBackoffMs = input.retryBackoffMs ?? 15_000;
 
   const depRes = await pool.query<{
@@ -579,7 +582,13 @@ export async function hydratePendingPostRevisions(
   const maxPerCommunity = input.maxPerCommunity ?? 16;
   const limit = input.limit ?? 64;
 
-  const pendingRes = await pool.query<{
+  // Non-starving fair scheduling (PR2-R2 #14):
+  // 1) Rank due work by last_hydration_attempt_at ASC NULLS FIRST BEFORE applying per-community caps
+  //    so a permanently missing prefix never excludes later untouched work on slow passes;
+  // 2) Fetch up to `limit` due songs and `limit` due videos separately, then interleave with reserved
+  //    progress for BOTH kinds (songs first, reserving at least 25% of slots for due videos) so 64
+  //    first-ranked songs across communities never starve an untouched video indefinitely.
+  interface PendingPostRow {
     community_id: Hex;
     post_id: Hex;
     author_id: Hex;
@@ -593,107 +602,142 @@ export async function hydratePendingPostRevisions(
     manifest_sha256: Hex;
     cfg_validation_state: string;
     cfg_parsed_json: unknown;
-  }>(
-    `WITH ranked AS (
-       SELECT pr.community_id,
-              pr.post_id,
-              p.author_id,
-              p.kind,
-              pr.revision::text AS revision,
-              pr.config_revision::text AS config_revision,
-              pr.block_hash,
-              pr.tx_hash,
-              pr.log_index,
-              pr.manifest_uri,
-              pr.manifest_sha256,
-              pr.last_hydration_attempt_at,
-              cr.validation_state AS cfg_validation_state,
-              cr.parsed_manifest_json AS cfg_parsed_json,
-              ROW_NUMBER() OVER (
-                PARTITION BY pr.community_id
-                ORDER BY CASE WHEN p.kind = 'song' THEN 0 ELSE 1 END, pr.block_number ASC, pr.revision ASC
-              ) AS rn
-         FROM post_revisions pr
-         JOIN posts p
-           ON p.deployment_id = pr.deployment_id
-          AND p.community_id = pr.community_id
-          AND p.post_id = pr.post_id
-         JOIN config_revisions cr
-           ON cr.deployment_id = pr.deployment_id
-          AND cr.community_id = pr.community_id
-          AND cr.config_revision = pr.config_revision
-         JOIN block_headers bh
-           ON bh.deployment_id = pr.deployment_id
-          AND bh.block_hash = pr.block_hash
-          AND bh.block_number = pr.block_number
-          AND bh.canonical = TRUE
-        WHERE pr.deployment_id = $1
-          AND pr.hydration_state IN ('pending', 'missing')
-          AND pr.retry_after_ms <= $4
-          AND (p.kind = 'video' OR cr.validation_state = 'ok')
-     )
-     SELECT community_id, post_id, author_id, kind, revision, config_revision,
-            block_hash, tx_hash, log_index, manifest_uri, manifest_sha256,
-            cfg_validation_state, cfg_parsed_json
-       FROM ranked
-      WHERE rn <= $2
-      ORDER BY rn ASC, CASE WHEN kind = 'song' THEN 0 ELSE 1 END,
-               last_hydration_attempt_at ASC NULLS FIRST, community_id ASC, revision::numeric ASC
-      LIMIT $3`,
-    [input.deploymentId, maxPerCommunity, limit, nowMs],
-  );
+  }
+  const selectKindDue = async (kind: "song" | "video"): Promise<PendingPostRow[]> => {
+    const res = await pool.query<PendingPostRow>(
+      `WITH ranked AS (
+         SELECT pr.community_id,
+                pr.post_id,
+                p.author_id,
+                p.kind,
+                pr.revision::text AS revision,
+                pr.config_revision::text AS config_revision,
+                pr.block_hash,
+                pr.tx_hash,
+                pr.log_index,
+                pr.manifest_uri,
+                pr.manifest_sha256,
+                pr.last_hydration_attempt_at,
+                cr.validation_state AS cfg_validation_state,
+                cr.parsed_manifest_json AS cfg_parsed_json,
+                ROW_NUMBER() OVER (
+                  PARTITION BY pr.community_id
+                  ORDER BY pr.last_hydration_attempt_at ASC NULLS FIRST, pr.block_number ASC, pr.revision ASC
+                ) AS rn
+           FROM post_revisions pr
+           JOIN posts p
+             ON p.deployment_id = pr.deployment_id
+            AND p.community_id = pr.community_id
+            AND p.post_id = pr.post_id
+           JOIN config_revisions cr
+             ON cr.deployment_id = pr.deployment_id
+            AND cr.community_id = pr.community_id
+            AND cr.config_revision = pr.config_revision
+           JOIN block_headers bh
+             ON bh.deployment_id = pr.deployment_id
+            AND bh.block_hash = pr.block_hash
+            AND bh.block_number = pr.block_number
+            AND bh.canonical = TRUE
+          WHERE pr.deployment_id = $1
+            AND p.kind = $5
+            AND pr.hydration_state IN ('pending', 'missing')
+            AND pr.retry_after_ms <= $4
+            AND (p.kind = 'video' OR cr.validation_state = 'ok')
+       )
+       SELECT community_id, post_id, author_id, kind, revision, config_revision,
+              block_hash, tx_hash, log_index, manifest_uri, manifest_sha256,
+              cfg_validation_state, cfg_parsed_json
+         FROM ranked
+        WHERE rn <= $2
+        ORDER BY last_hydration_attempt_at ASC NULLS FIRST, rn ASC, community_id ASC, revision::numeric ASC
+        LIMIT $3`,
+      [input.deploymentId, maxPerCommunity, limit, nowMs, kind],
+    );
+    return res.rows;
+  };
+  const [dueSongs, dueVideos] = await Promise.all([selectKindDue("song"), selectKindDue("video")]);
+  const reservedVideoQuota = dueVideos.length > 0 && limit >= 2 ? Math.max(1, Math.floor(limit / 4)) : 0;
+  const songTarget = Math.min(dueSongs.length, Math.max(0, limit - Math.min(dueVideos.length, reservedVideoQuota)));
+  const videoTarget = Math.min(dueVideos.length, limit - songTarget);
+  const extraSongs = Math.min(dueSongs.length - songTarget, limit - songTarget - videoTarget);
+  const selectedRows: PendingPostRow[] = [
+    ...dueSongs.slice(0, songTarget + extraSongs),
+    ...dueVideos.slice(0, videoTarget),
+  ];
 
   let hydrated = 0;
   let hidden = 0;
   let invalidOrSuppressed = 0;
   let deferred = 0;
 
-  for (const row of pendingRes.rows) {
+  for (const row of selectedRows) {
     const rev = BigInt(row.revision);
     const cfgRev = BigInt(row.config_revision);
 
+    const deferPost = async (lastError: string): Promise<void> => {
+      await deferPostHydrationRetry(pool, {
+        deploymentId: input.deploymentId,
+        expectedReconciliationVersion: fenceVersion,
+        expectedBlockHash: row.block_hash,
+        expectedTxHash: row.tx_hash,
+        expectedLogIndex: row.log_index,
+        communityId: row.community_id,
+        postId: row.post_id,
+        revision: rev,
+        retryAfterMs: clock() + retryBackoffMs,
+        lastError,
+      }).catch(() => {});
+      deferred++;
+    };
+
+    const commitPostIsolated = async (
+      payload: Parameters<typeof commitFencedHydration>[1],
+      onApplied: () => void,
+    ): Promise<void> => {
+      try {
+        const res = await commitFencedHydration(pool, payload);
+        if (res.applied) onApplied();
+        else await deferPost("post_commit_fenced");
+      } catch (err) {
+        const code = err instanceof AggregateError ? err.code : "post_commit_transient_error";
+        await deferPost(code);
+      }
+    };
+
     if (row.kind === "song") {
       if (row.cfg_validation_state !== "ok") {
-        await deferPostHydrationRetry(pool, {
-          deploymentId: input.deploymentId,
-          communityId: row.community_id,
-          postId: row.post_id,
-          revision: rev,
-          retryAfterMs: nowMs + retryBackoffMs,
-          lastError: "issuing_config_pending",
-        }).catch(() => {});
-        deferred++;
+        await deferPost("issuing_config_pending");
         continue;
       }
       const issuingPolicy = extractIssuingPolicy(row.cfg_parsed_json);
       if (issuingPolicy === null) {
-        await deferPostHydrationRetry(pool, {
-          deploymentId: input.deploymentId,
-          communityId: row.community_id,
-          postId: row.post_id,
-          revision: rev,
-          retryAfterMs: nowMs + retryBackoffMs,
-          lastError: "issuing_config_policy_missing",
-        }).catch(() => {});
-        deferred++;
+        await deferPost("issuing_config_policy_missing");
         continue;
       }
 
       const markSongMissing = async (reason: string) => {
-        await commitFencedHydration(pool, {
-          deploymentId: input.deploymentId,
-          expectedReconciliationVersion: fenceVersion,
-          expectedBlockHash: row.block_hash,
-          expectedTxHash: row.tx_hash,
-          expectedLogIndex: row.log_index,
-          communityId: row.community_id,
-          postId: row.post_id,
-          revision: rev,
-          hydrationState: "missing",
-          hydrationReason: reason,
-          retryAfterMs: nowMs + retryBackoffMs,
-        }).catch(() => {});
-        deferred++;
+        try {
+          const res = await commitFencedHydration(pool, {
+            deploymentId: input.deploymentId,
+            expectedReconciliationVersion: fenceVersion,
+            expectedBlockHash: row.block_hash,
+            expectedTxHash: row.tx_hash,
+            expectedLogIndex: row.log_index,
+            communityId: row.community_id,
+            postId: row.post_id,
+            revision: rev,
+            hydrationState: "missing",
+            hydrationReason: reason,
+            retryAfterMs: clock() + retryBackoffMs,
+          });
+          if (!res.applied) {
+            await deferPost(reason);
+          } else {
+            deferred++;
+          }
+        } catch {
+          await deferPost(reason);
+        }
       };
 
       let manifestBlob: VerifiedFetchedBlob;
@@ -727,20 +771,23 @@ export async function hydratePendingPostRevisions(
         });
       } catch (err) {
         const reason = err instanceof AggregateError ? err.code : "song_manifest_invalid";
-        const res = await commitFencedHydration(pool, {
-          deploymentId: input.deploymentId,
-          expectedReconciliationVersion: fenceVersion,
-          expectedBlockHash: row.block_hash,
-          expectedTxHash: row.tx_hash,
-          expectedLogIndex: row.log_index,
-          communityId: row.community_id,
-          postId: row.post_id,
-          revision: rev,
-          hydrationState: "invalid",
-          hydrationReason: reason,
-        });
-        if (res.applied) invalidOrSuppressed++;
-        else deferred++;
+        await commitPostIsolated(
+          {
+            deploymentId: input.deploymentId,
+            expectedReconciliationVersion: fenceVersion,
+            expectedBlockHash: row.block_hash,
+            expectedTxHash: row.tx_hash,
+            expectedLogIndex: row.log_index,
+            communityId: row.community_id,
+            postId: row.post_id,
+            revision: rev,
+            hydrationState: "invalid",
+            hydrationReason: reason,
+          },
+          () => {
+            invalidOrSuppressed++;
+          },
+        );
         continue;
       }
 
@@ -780,20 +827,23 @@ export async function hydratePendingPostRevisions(
         audioDurationSamples48k = probed.samples48k;
       } catch (err) {
         const reason = err instanceof AggregateError ? err.code : "dance_song_audio_unsupported";
-        const res = await commitFencedHydration(pool, {
-          deploymentId: input.deploymentId,
-          expectedReconciliationVersion: fenceVersion,
-          expectedBlockHash: row.block_hash,
-          expectedTxHash: row.tx_hash,
-          expectedLogIndex: row.log_index,
-          communityId: row.community_id,
-          postId: row.post_id,
-          revision: rev,
-          hydrationState: "invalid",
-          hydrationReason: reason,
-        });
-        if (res.applied) invalidOrSuppressed++;
-        else deferred++;
+        await commitPostIsolated(
+          {
+            deploymentId: input.deploymentId,
+            expectedReconciliationVersion: fenceVersion,
+            expectedBlockHash: row.block_hash,
+            expectedTxHash: row.tx_hash,
+            expectedLogIndex: row.log_index,
+            communityId: row.community_id,
+            postId: row.post_id,
+            revision: rev,
+            hydrationState: "invalid",
+            hydrationReason: reason,
+          },
+          () => {
+            invalidOrSuppressed++;
+          },
+        );
         continue;
       }
 
@@ -828,20 +878,23 @@ export async function hydratePendingPostRevisions(
         try {
           parseStrictJson(lyricsBlob.bytes, MAX_AUX_MEDIA_BYTES);
         } catch {
-          const res = await commitFencedHydration(pool, {
-            deploymentId: input.deploymentId,
-            expectedReconciliationVersion: fenceVersion,
-            expectedBlockHash: row.block_hash,
-            expectedTxHash: row.tx_hash,
-            expectedLogIndex: row.log_index,
-            communityId: row.community_id,
-            postId: row.post_id,
-            revision: rev,
-            hydrationState: "invalid",
-            hydrationReason: "lyrics_json_invalid",
-          });
-          if (res.applied) invalidOrSuppressed++;
-          else deferred++;
+          await commitPostIsolated(
+            {
+              deploymentId: input.deploymentId,
+              expectedReconciliationVersion: fenceVersion,
+              expectedBlockHash: row.block_hash,
+              expectedTxHash: row.tx_hash,
+              expectedLogIndex: row.log_index,
+              communityId: row.community_id,
+              postId: row.post_id,
+              revision: rev,
+              hydrationState: "invalid",
+              hydrationReason: "lyrics_json_invalid",
+            },
+            () => {
+              invalidOrSuppressed++;
+            },
+          );
           continue;
         }
         blobs.push({
@@ -887,48 +940,54 @@ export async function hydratePendingPostRevisions(
         }
       }
 
-      const committed = await commitFencedHydration(pool, {
-        deploymentId: input.deploymentId,
-        expectedReconciliationVersion: fenceVersion,
-        expectedBlockHash: row.block_hash,
-        expectedTxHash: row.tx_hash,
-        expectedLogIndex: row.log_index,
-        communityId: row.community_id,
-        postId: row.post_id,
-        revision: rev,
-        hydrationState: "ok",
-        hydrationReason: null,
-        schemaName: songManifest.schema,
-        rating: songManifest.rating,
-        language: songManifest.language,
-        originalTitle: songManifest.title,
-        rawManifestBytes: Buffer.from(manifestBlob.bytes),
-        parsedManifestJson: songManifest.parsedJson,
-        audioDurationSamples48k,
-        allowsDerivatives: songManifest.allowsDerivatives,
-        blobs,
-      });
-      if (committed.applied) hydrated++;
-      else deferred++;
+      await commitPostIsolated(
+        {
+          deploymentId: input.deploymentId,
+          expectedReconciliationVersion: fenceVersion,
+          expectedBlockHash: row.block_hash,
+          expectedTxHash: row.tx_hash,
+          expectedLogIndex: row.log_index,
+          communityId: row.community_id,
+          postId: row.post_id,
+          revision: rev,
+          hydrationState: "ok",
+          hydrationReason: null,
+          schemaName: songManifest.schema,
+          rating: songManifest.rating,
+          language: songManifest.language,
+          originalTitle: songManifest.title,
+          rawManifestBytes: Buffer.from(manifestBlob.bytes),
+          parsedManifestJson: songManifest.parsedJson,
+          audioDurationSamples48k,
+          allowsDerivatives: songManifest.allowsDerivatives,
+          blobs,
+        },
+        () => {
+          hydrated++;
+        },
+      );
       continue;
     }
 
     // Video hydration path (Finding 16 & 20):
     if (rev > 2n) {
-      const supRes = await commitFencedHydration(pool, {
-        deploymentId: input.deploymentId,
-        expectedReconciliationVersion: fenceVersion,
-        expectedBlockHash: row.block_hash,
-        expectedTxHash: row.tx_hash,
-        expectedLogIndex: row.log_index,
-        communityId: row.community_id,
-        postId: row.post_id,
-        revision: rev,
-        hydrationState: "suppressed",
-        hydrationReason: "unsupported_revision",
-      });
-      if (supRes.applied) invalidOrSuppressed++;
-      else deferred++;
+      await commitPostIsolated(
+        {
+          deploymentId: input.deploymentId,
+          expectedReconciliationVersion: fenceVersion,
+          expectedBlockHash: row.block_hash,
+          expectedTxHash: row.tx_hash,
+          expectedLogIndex: row.log_index,
+          communityId: row.community_id,
+          postId: row.post_id,
+          revision: rev,
+          hydrationState: "suppressed",
+          hydrationReason: "unsupported_revision",
+        },
+        () => {
+          invalidOrSuppressed++;
+        },
+      );
       continue;
     }
 
@@ -943,15 +1002,7 @@ export async function hydratePendingPostRevisions(
         ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
       });
     } catch {
-      await deferPostHydrationRetry(pool, {
-        deploymentId: input.deploymentId,
-        communityId: row.community_id,
-        postId: row.post_id,
-        revision: rev,
-        retryAfterMs: nowMs + retryBackoffMs,
-        lastError: "video_manifest_unavailable",
-      }).catch(() => {});
-      deferred++;
+      await deferPost("video_manifest_unavailable");
       continue;
     }
 
@@ -968,44 +1019,50 @@ export async function hydratePendingPostRevisions(
     });
 
     if (immutableVerdict.kind === "hidden") {
-      const hiddenRes = await commitFencedHydration(pool, {
-        deploymentId: input.deploymentId,
-        expectedReconciliationVersion: fenceVersion,
-        expectedBlockHash: row.block_hash,
-        expectedTxHash: row.tx_hash,
-        expectedLogIndex: row.log_index,
-        communityId: row.community_id,
-        postId: row.post_id,
-        revision: rev,
-        hydrationState: "hidden",
-        hydrationReason: "confirmed_video_hide",
-        schemaName: "pirate.community-video/1",
-        rawManifestBytes: Buffer.from(videoManifestBlob.bytes),
-        parsedManifestJson: parseStrictJson(videoManifestBlob.bytes, MAX_VIDEO_MANIFEST_BYTES) as Record<
-          string,
-          unknown
-        >,
-      });
-      if (hiddenRes.applied) hidden++;
-      else deferred++;
+      await commitPostIsolated(
+        {
+          deploymentId: input.deploymentId,
+          expectedReconciliationVersion: fenceVersion,
+          expectedBlockHash: row.block_hash,
+          expectedTxHash: row.tx_hash,
+          expectedLogIndex: row.log_index,
+          communityId: row.community_id,
+          postId: row.post_id,
+          revision: rev,
+          hydrationState: "hidden",
+          hydrationReason: "confirmed_video_hide",
+          schemaName: "pirate.community-video/1",
+          rawManifestBytes: Buffer.from(videoManifestBlob.bytes),
+          parsedManifestJson: parseStrictJson(videoManifestBlob.bytes, MAX_VIDEO_MANIFEST_BYTES) as Record<
+            string,
+            unknown
+          >,
+        },
+        () => {
+          hidden++;
+        },
+      );
       continue;
     }
 
     if (immutableVerdict.kind === "suppressed") {
-      const supRes = await commitFencedHydration(pool, {
-        deploymentId: input.deploymentId,
-        expectedReconciliationVersion: fenceVersion,
-        expectedBlockHash: row.block_hash,
-        expectedTxHash: row.tx_hash,
-        expectedLogIndex: row.log_index,
-        communityId: row.community_id,
-        postId: row.post_id,
-        revision: rev,
-        hydrationState: "suppressed",
-        hydrationReason: immutableVerdict.reason,
-      });
-      if (supRes.applied) invalidOrSuppressed++;
-      else deferred++;
+      await commitPostIsolated(
+        {
+          deploymentId: input.deploymentId,
+          expectedReconciliationVersion: fenceVersion,
+          expectedBlockHash: row.block_hash,
+          expectedTxHash: row.tx_hash,
+          expectedLogIndex: row.log_index,
+          communityId: row.community_id,
+          postId: row.post_id,
+          revision: rev,
+          hydrationState: "suppressed",
+          hydrationReason: immutableVerdict.reason,
+        },
+        () => {
+          invalidOrSuppressed++;
+        },
+      );
       continue;
     }
 
@@ -1022,15 +1079,7 @@ export async function hydratePendingPostRevisions(
         ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
       });
     } catch {
-      await deferPostHydrationRetry(pool, {
-        deploymentId: input.deploymentId,
-        communityId: row.community_id,
-        postId: row.post_id,
-        revision: rev,
-        retryAfterMs: nowMs + retryBackoffMs,
-        lastError: "video_mp4_unavailable",
-      }).catch(() => {});
-      deferred++;
+      await deferPost("video_mp4_unavailable");
       continue;
     }
 
@@ -1038,7 +1087,31 @@ export async function hydratePendingPostRevisions(
       validateMp4Bytes(mp4Blob.bytes);
     } catch (err) {
       const reason = err instanceof AggregateError ? err.code : "video_mp4_container_invalid";
-      const invRes = await commitFencedHydration(pool, {
+      await commitPostIsolated(
+        {
+          deploymentId: input.deploymentId,
+          expectedReconciliationVersion: fenceVersion,
+          expectedBlockHash: row.block_hash,
+          expectedTxHash: row.tx_hash,
+          expectedLogIndex: row.log_index,
+          communityId: row.community_id,
+          postId: row.post_id,
+          revision: rev,
+          hydrationState: "suppressed",
+          hydrationReason: reason,
+        },
+        () => {
+          invalidOrSuppressed++;
+        },
+      );
+      continue;
+    }
+
+    // Persist verified immutable video revision with complete backing-song reference & clip bounds.
+    // Live visibility (posts.displayed_rev) is evaluated dynamically by recomputePostEditionSelectionInTx
+    // against live backing-song state, so transient policy gaps suppress and recover cleanly (Finding 16)!
+    await commitPostIsolated(
+      {
         deploymentId: input.deploymentId,
         expectedReconciliationVersion: fenceVersion,
         expectedBlockHash: row.block_hash,
@@ -1047,64 +1120,46 @@ export async function hydratePendingPostRevisions(
         communityId: row.community_id,
         postId: row.post_id,
         revision: rev,
-        hydrationState: "suppressed",
-        hydrationReason: reason,
-      });
-      if (invRes.applied) invalidOrSuppressed++;
-      else deferred++;
-      continue;
-    }
-
-    // Persist verified immutable video revision with complete backing-song reference & clip bounds.
-    // Live visibility (posts.displayed_rev) is evaluated dynamically by recomputePostEditionSelectionInTx
-    // against live backing-song state, so transient policy gaps suppress and recover cleanly (Finding 16)!
-    const okRes = await commitFencedHydration(pool, {
-      deploymentId: input.deploymentId,
-      expectedReconciliationVersion: fenceVersion,
-      expectedBlockHash: row.block_hash,
-      expectedTxHash: row.tx_hash,
-      expectedLogIndex: row.log_index,
-      communityId: row.community_id,
-      postId: row.post_id,
-      revision: rev,
-      hydrationState: "ok",
-      hydrationReason: null,
-      schemaName: "pirate.community-video/1",
-      rawManifestBytes: Buffer.from(videoManifestBlob.bytes),
-      parsedManifestJson: immutableVerdict.manifest.parsedJson,
-      backingSongPostId: immutableVerdict.manifest.song.postId,
-      backingSongRev: immutableVerdict.manifest.song.revision,
-      backingSongManifestSha256: immutableVerdict.manifest.song.manifestSha256,
-      backingAudioSha256: immutableVerdict.manifest.song.audioSha256,
-      backingStartSample: immutableVerdict.manifest.song.startSample,
-      backingDurationSamples: immutableVerdict.manifest.song.durationSamples,
-      blobs: [
-        {
-          ownerKind: "post_manifest",
-          ownerId: row.post_id,
-          ownerRev: rev,
-          storageKey: videoManifestBlob.storageKey,
-          sha256: videoManifestBlob.sha256,
-          cid: videoManifestBlob.cid,
-          mediaType: "application/json",
-          byteLength: videoManifestBlob.byteLength,
-          storagePath: videoManifestBlob.storagePath,
-        },
-        {
-          ownerKind: "video",
-          ownerId: row.post_id,
-          ownerRev: rev,
-          storageKey: mp4Blob.storageKey,
-          sha256: mp4Blob.sha256,
-          cid: mp4Blob.cid,
-          mediaType: "video/mp4",
-          byteLength: mp4Blob.byteLength,
-          storagePath: mp4Blob.storagePath,
-        },
-      ],
-    });
-    if (okRes.applied) hydrated++;
-    else deferred++;
+        hydrationState: "ok",
+        hydrationReason: null,
+        schemaName: "pirate.community-video/1",
+        rawManifestBytes: Buffer.from(videoManifestBlob.bytes),
+        parsedManifestJson: immutableVerdict.manifest.parsedJson,
+        backingSongPostId: immutableVerdict.manifest.song.postId,
+        backingSongRev: immutableVerdict.manifest.song.revision,
+        backingSongManifestSha256: immutableVerdict.manifest.song.manifestSha256,
+        backingAudioSha256: immutableVerdict.manifest.song.audioSha256,
+        backingStartSample: immutableVerdict.manifest.song.startSample,
+        backingDurationSamples: immutableVerdict.manifest.song.durationSamples,
+        blobs: [
+          {
+            ownerKind: "post_manifest",
+            ownerId: row.post_id,
+            ownerRev: rev,
+            storageKey: videoManifestBlob.storageKey,
+            sha256: videoManifestBlob.sha256,
+            cid: videoManifestBlob.cid,
+            mediaType: "application/json",
+            byteLength: videoManifestBlob.byteLength,
+            storagePath: videoManifestBlob.storagePath,
+          },
+          {
+            ownerKind: "video",
+            ownerId: row.post_id,
+            ownerRev: rev,
+            storageKey: mp4Blob.storageKey,
+            sha256: mp4Blob.sha256,
+            cid: mp4Blob.cid,
+            mediaType: "video/mp4",
+            byteLength: mp4Blob.byteLength,
+            storagePath: mp4Blob.storagePath,
+          },
+        ],
+      },
+      () => {
+        hydrated++;
+      },
+    );
   }
 
   return { hydrated, hidden, invalidOrSuppressed, deferred };

@@ -1,16 +1,19 @@
 // Community discovery poller + background author, song-artwork & community-image hydration:
-// - Enforces at most ONE in-flight poll per (deploymentId, communityId);
-// - Checks exact CommunityEligibilityInput (including null-timestamp rejection & moderation_overrides);
-// - Reauthorizes BEFORE every HTTP page AND under the DB promotion lock;
-// - Samples receipt clock AFTER HTTP completes and enforces SNAPSHOT_LIFETIME_MS after receipt;
-// - Immediately invalidates active generation on HTTP 200 binding/generation/version drift;
-// - Hydrates /api/public/authors using the exact pirate.community-profile-list/1 wire schema
-//   (<= 32 IDs & <= 2048-char URL cap, deleting omitted requested IDs, guarding older replies);
-// - Hydrates /api/public/posts/<id>/artwork and /api/public/community/{avatar,cover}.jpg with
-//   structural image validation, dimension caps, and generation/response_version/overlay fencing.
+// - Enforces single active poll per (deploymentId, communityId) both in-process and via shared DB lease;
+// - Checks exact CommunityEligibilityInput with real proof-bound revisions & moderation_overrides;
+// - Reauthorizes BEFORE every HTTP page AND resamples trusted clock AFTER acquiring DB locks;
+// - Immediately invalidates active generation on HTTP 200 binding/generation mismatch OR malformation
+//   (guarded by maxResponseVersion so older replies never revoke newer state);
+// - Hydrates /api/public/authors matching pinned pirate-operators wire rules
+//   (/api/public/authors/<id>/media/{avatar,cover}/<64-hex>.png, 80/2000 Unicode code points,
+//   safe-integer revision, ordered omission tombstones via monotonic pollSeq);
+// - Reauthorizes before EACH sequential community image fetch (avatar.jpg, cover.jpg);
+// - Enforces the shared evaluatePostVisibility artwork predicate before fetch AND under lock.
 
+import { randomUUID } from "node:crypto";
 import type { Address, Hex } from "viem";
 import {
+  DiscoveryBindingError,
   SNAPSHOT_LIFETIME_MS,
   validateDiscoveryResponse,
   type ExpectedDiscoveryBinding,
@@ -29,12 +32,16 @@ import {
 } from "../core/identity.ts";
 import { validateImageBytes } from "../core/media-probe.ts";
 import {
+  allocateAuthorPollSeq,
+  checkSongArtworkEligible,
   clearCommunityImageBlob,
   commitCommunityImageBlob,
   commitSongArtworkBlob,
   invalidateCommunityDiscovery,
+  releaseWorkerLease,
   stageDiscoveryDeltaPage,
   stageDiscoverySnapshotPage,
+  tryAcquireWorkerLease,
   upsertCommunityAuthors,
   type PgPool,
 } from "../db/store.ts";
@@ -47,6 +54,7 @@ const MAX_SONG_ARTWORK_BYTES = 2 * 1024 * 1024;
 const MAX_AUTHORS_RESPONSE_BYTES = 256 * 1024;
 const MAX_AUTHORS_PER_REQUEST = 32;
 const MAX_EGRESS_URL_CHARS = 2048;
+const PROFILE_CONTROL_CHAR_RE = /[\u0000-\u0008\u000b-\u001f\u007f]/u;
 
 export type CommunityPollOutcome =
   | { readonly status: "skipped_in_flight" }
@@ -139,10 +147,13 @@ async function loadEligibleCommunityPollContext(
     web2_accepted_gen: string;
     web2_observed_at: string | null;
     web2_valid_until: string | null;
+    web2_bound_origin_rev: string;
+    web2_bound_controller_rev: string;
     hns_verified_at_block: boolean;
     hns_accepted_gen: string;
     hns_observed_at: string | null;
     hns_valid_until: string | null;
+    hns_bound_controller_rev: string;
     hns_registry_valid: boolean;
   }>(
     `SELECT installation_id, origin_url, origin_revision::text AS origin_revision,
@@ -151,8 +162,11 @@ async function loadEligibleCommunityPollContext(
             listed_at_block, policy_state,
             web2_verified_at_block, web2_accepted_gen::text AS web2_accepted_gen,
             web2_observed_at::text AS web2_observed_at, web2_valid_until::text AS web2_valid_until,
+            web2_bound_origin_rev::text AS web2_bound_origin_rev,
+            web2_bound_controller_rev::text AS web2_bound_controller_rev,
             hns_verified_at_block, hns_accepted_gen::text AS hns_accepted_gen,
             hns_observed_at::text AS hns_observed_at, hns_valid_until::text AS hns_valid_until,
+            hns_bound_controller_rev::text AS hns_bound_controller_rev,
             hns_registry_valid
        FROM communities
       WHERE deployment_id = $1 AND community_id = $2`,
@@ -239,8 +253,8 @@ async function loadEligibleCommunityPollContext(
       acceptedGeneration: BigInt(comm.web2_accepted_gen),
       observedAtSec: comm.web2_observed_at !== null ? Number(comm.web2_observed_at) : null,
       validUntilSec: comm.web2_valid_until !== null ? Number(comm.web2_valid_until) : null,
-      boundOriginRevision: originRev,
-      boundControllerRevision: ctrlRev,
+      boundOriginRevision: BigInt(comm.web2_bound_origin_rev),
+      boundControllerRevision: BigInt(comm.web2_bound_controller_rev),
       activeHold: hasWeb2Hold,
     },
     hnsAuthority: hnsAuth
@@ -251,7 +265,7 @@ async function loadEligibleCommunityPollContext(
       acceptedGeneration: BigInt(comm.hns_accepted_gen),
       observedAtSec: comm.hns_observed_at !== null ? Number(comm.hns_observed_at) : null,
       validUntilSec: comm.hns_valid_until !== null ? Number(comm.hns_valid_until) : null,
-      boundControllerRevision: ctrlRev,
+      boundControllerRevision: BigInt(comm.hns_bound_controller_rev),
       activeHold: hasHnsHold,
       registryValid: comm.hns_registry_valid,
     },
@@ -371,22 +385,34 @@ const HTTP_200_INVALIDATION_CODES = new Set([
   "binding_controller_rev_mismatch",
   "binding_origin_rev_mismatch",
   "binding_origin_mismatch",
+  "binding_malformed",
   "generation_mismatch",
+  "generation_malformed",
   "delta_since_mismatch",
   "delta_meta_mismatch",
+  "delta_meta_missing",
   "stale_generation",
   "conflicting_delta_event",
+  "discovery_resync_required",
 ]);
 
+function shouldInvalidateOnHttp200Error(error: unknown): boolean {
+  if (error instanceof DiscoveryBindingError) return true;
+  return error instanceof AggregateError && HTTP_200_INVALIDATION_CODES.has(error.code);
+}
+
 /**
- * Creates a discovery poller enforcing at most one in-flight poll per (deploymentId, communityId).
+ * Creates a discovery poller enforcing at most one active poll per (deploymentId, communityId)
+ * both in-process and across instances via worker_leases (SPEC.md:31,823; PR2-R2 #9).
  */
 export function createDiscoveryPoller(options: {
   readonly egress: EgressClient;
   readonly clock?: () => number;
+  readonly workerOwnerId?: string;
 }): CommunityDiscoveryPoller {
   const inFlight = new Set<string>();
   const defaultClock = options.clock ?? (() => Date.now());
+  const ownerId = options.workerOwnerId ?? `poller-${randomUUID()}`;
 
   async function recordPollFailure(
     pool: PgPool,
@@ -482,6 +508,7 @@ export function createDiscoveryPoller(options: {
 
       const staged = await stageDiscoverySnapshotPage(pool, validated, {
         enforceEligibilityAtMs: nowFn(),
+        clock: nowFn,
       });
       attemptId = staged.attemptId;
       expectedGeneration = validated.generation;
@@ -549,6 +576,7 @@ export function createDiscoveryPoller(options: {
         ...(chainId !== undefined ? { chainId } : {}),
         attemptId: attemptId!,
         nowMs: promoteNowMs,
+        clock: nowFn,
         enforceEligibility: true,
       });
       chainId = staged.chainId;
@@ -616,15 +644,17 @@ export function createDiscoveryPoller(options: {
         });
         insist(validated.mode === "delta", "unexpected_discovery_mode", "Expected delta response", 400);
       } catch (error) {
-        if (error instanceof AggregateError && HTTP_200_INVALIDATION_CODES.has(error.code)) {
-          // Immediately invalidate the affected generation on HTTP 200 binding/generation drift (Finding 13).
+        if (shouldInvalidateOnHttp200Error(error)) {
+          const reason = error instanceof AggregateError ? error.code : "binding_malformed";
+          // Immediately invalidate the affected generation on HTTP 200 binding/generation drift or
+          // malformation, fenced by maxResponseVersion so older replies cannot revoke newer state (PR2-R2 #10).
           await invalidateCommunityDiscovery(pool, {
             deploymentId: binding.deploymentId,
             communityId: binding.communityId,
             expectedGeneration: existing.generation,
             minReconciliationVersion: binding.reconciliationVersion,
             maxResponseVersion: lastResponseVersion,
-            reason: error.code,
+            reason,
           });
           return { resyncNeeded: true };
         }
@@ -636,6 +666,7 @@ export function createDiscoveryPoller(options: {
           page: validated,
           ...(chainId !== undefined ? { chainId } : {}),
           nowMs: nowFn(),
+          clock: nowFn,
           enforceEligibility: true,
         });
         chainId = staged.chainId;
@@ -646,14 +677,15 @@ export function createDiscoveryPoller(options: {
           return { resyncNeeded: false, generation: validated.generation, seq: validated.seq };
         }
       } catch (error) {
-        if (error instanceof AggregateError && HTTP_200_INVALIDATION_CODES.has(error.code)) {
+        if (shouldInvalidateOnHttp200Error(error)) {
+          const reason = error instanceof AggregateError ? error.code : "binding_malformed";
           await invalidateCommunityDiscovery(pool, {
             deploymentId: binding.deploymentId,
             communityId: binding.communityId,
             expectedGeneration: existing.generation,
             minReconciliationVersion: binding.reconciliationVersion,
             maxResponseVersion: lastResponseVersion,
-            reason: error.code,
+            reason,
           });
           return { resyncNeeded: true };
         }
@@ -668,10 +700,20 @@ export function createDiscoveryPoller(options: {
       if (inFlight.has(lockKey)) {
         return { status: "skipped_in_flight" };
       }
+      const nowFn = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : defaultClock);
+      const timeoutMs = input.timeoutMs ?? 8_000;
+      const leaseKey = `discovery_poll:${lockKey}`;
+      const leased = await tryAcquireWorkerLease(input.pool, {
+        leaseKey,
+        ownerId,
+        nowMs: nowFn(),
+        ttlMs: Math.max(timeoutMs * 2, 30_000),
+      });
+      if (!leased) {
+        return { status: "skipped_in_flight" };
+      }
       inFlight.add(lockKey);
       try {
-        const nowFn = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : defaultClock);
-        const timeoutMs = input.timeoutMs ?? 8_000;
         const maxSnapshotPages = input.maxSnapshotPages ?? 100;
         const maxDeltaPages = input.maxDeltaPages ?? 50;
 
@@ -721,6 +763,7 @@ export function createDiscoveryPoller(options: {
         return { status: "error", code, message };
       } finally {
         inFlight.delete(lockKey);
+        await releaseWorkerLease(input.pool, leaseKey, ownerId).catch(() => {});
       }
     },
   };
@@ -738,11 +781,24 @@ function buildAuthorBatches(canonicalOrigin: string, uniqueIds: readonly Hex[]):
   return batches;
 }
 
+function validateProfileTextField(value: unknown, maxCodePoints: number, code: string): string | null {
+  if (value === null) return null;
+  insist(typeof value === "string", code);
+  insist(value.length > 0 && value.length <= maxCodePoints * 2 && value.trim() === value, code);
+  assertValidUnicodeNoNul(value, code);
+  insist(!PROFILE_CONTROL_CHAR_RE.test(value), code);
+  insist([...value].length <= maxCodePoints, code);
+  return value;
+}
+
 /**
  * Fetches /api/public/authors?ids=... in batches respecting BOTH the 32-ID endpoint cap
- * and the 2048-char URL cap, validating the real pirate.community-profile-list/1 +
- * pirate.community-profile/1 wire schema, deleting omitted requested IDs on success,
- * and guarding against older replies (Finding 14).
+ * and the 2048-char URL cap, validating the exact pinned pirate-operators
+ * pirate.community-profile-list/1 + pirate.community-profile/1 wire schema
+ * (/api/public/authors/<id>/media/{avatar,cover}/<64-hex>.png, 80/2000 Unicode code points,
+ * safe-integer revision), allocating a monotonic per-community pollSeq before each fetch so
+ * out-of-order completions can neither delete newer profiles nor resurrect deleted ones
+ * (Neon #1, PR2-R2 #11).
  */
 export async function pollCommunityAuthors(
   pool: PgPool,
@@ -785,6 +841,17 @@ export async function pollCommunityAuthors(
       preCheck.ctx.existingState.grantExpiresAtMs <= nowFn()
     ) {
       return { updated: totalUpdated, deleted: totalDeleted, skippedReason: "eligibility_lost" };
+    }
+
+    // Allocate monotonic pollSeq BEFORE the HTTP fetch to strictly order overlapping completions.
+    const pollSeq = await allocateAuthorPollSeq(pool, {
+      deploymentId: input.deploymentId,
+      communityId: input.communityId,
+      expectedReconciliationVersion: binding.reconciliationVersion,
+      expectedGeneration: existingState.generation,
+    });
+    if (pollSeq === null) {
+      return { updated: totalUpdated, deleted: totalDeleted, skippedReason: "discovery_not_ready" };
     }
 
     const url = `${binding.canonicalOrigin}/api/public/authors?ids=${batch.join(",")}`;
@@ -832,33 +899,22 @@ export async function pollCommunityAuthors(
       );
       const authorId = prof.authorId as Hex;
       seenIds.add(authorId);
-      const profileRevision = requireFiniteInt(prof.revision, 0, 2_147_483_647, "profile.revision");
+      const profileRevision = requireFiniteInt(prof.revision, 0, Number.MAX_SAFE_INTEGER - 1, "profile.revision");
 
-      let displayName: string | null = null;
-      if (prof.displayName !== null) {
-        insist(typeof prof.displayName === "string" && prof.displayName.length <= 120, "invalid_author_display_name");
-        assertValidUnicodeNoNul(prof.displayName, "profile.displayName");
-        displayName = prof.displayName;
-      }
+      const displayName = validateProfileTextField(prof.displayName, 80, "invalid_author_display_name");
+      const bio = validateProfileTextField(prof.bio, 2000, "invalid_author_bio");
 
-      let bio: string | null = null;
-      if (prof.bio !== null) {
-        insist(typeof prof.bio === "string" && prof.bio.length <= 500, "invalid_author_bio");
-        assertValidUnicodeNoNul(prof.bio, "profile.bio");
-        bio = prof.bio;
-      }
-
-      const expectedAvatarRef = `/api/public/authors/${authorId}/avatar`;
-      const expectedCoverRef = `/api/public/authors/${authorId}/cover`;
+      const avatarRe = new RegExp(`^/api/public/authors/${authorId}/media/avatar/[0-9a-f]{64}\\.png$`);
+      const coverRe = new RegExp(`^/api/public/authors/${authorId}/media/cover/[0-9a-f]{64}\\.png$`);
       let avatarRef: string | null = null;
       if (prof.avatarRef !== null) {
-        insist(prof.avatarRef === expectedAvatarRef, "invalid_author_avatar_ref");
-        avatarRef = expectedAvatarRef;
+        insist(typeof prof.avatarRef === "string" && avatarRe.test(prof.avatarRef), "invalid_author_avatar_ref");
+        avatarRef = prof.avatarRef;
       }
       let coverRef: string | null = null;
       if (prof.coverRef !== null) {
-        insist(prof.coverRef === expectedCoverRef, "invalid_author_cover_ref");
-        coverRef = expectedCoverRef;
+        insist(typeof prof.coverRef === "string" && coverRe.test(prof.coverRef), "invalid_author_cover_ref");
+        coverRef = prof.coverRef;
       }
 
       rows.push({
@@ -878,7 +934,9 @@ export async function pollCommunityAuthors(
       expectedReconciliationVersion: binding.reconciliationVersion,
       expectedGeneration: existingState.generation,
       expectedResponseVersion: preCheck.ctx.existingState.responseVersion,
+      pollSeq,
       nowMs: recvMs,
+      clock: nowFn,
       requestedAuthorIds: batch,
       authors: rows,
     });
@@ -892,8 +950,10 @@ export async function pollCommunityAuthors(
 
 /**
  * Fetches optional canonical community avatar.jpg / cover.jpg JPEGs through the SSRF-guarded
- * egress client, enforces structural JPEG validation & dimension caps, fences writes on active
- * grant/generation/response_version/display_json, and clears refs when removed (Findings 19 & 20).
+ * egress client, reauthorizing BEFORE EACH sequential request (avatar and cover), enforces
+ * structural JPEG validation & dimension caps, fences writes on active grant/generation/
+ * response_version/display_json with post-lock clock resampling, and clears refs when removed
+ * (PR2-R2 #16, Findings 19 & 20).
  */
 export async function pollCommunityImages(
   pool: PgPool,
@@ -908,23 +968,39 @@ export async function pollCommunityImages(
   },
 ): Promise<{ readonly avatarUpdated: boolean; readonly coverUpdated: boolean }> {
   const nowFn = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : () => Date.now());
-  const loaded = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn());
-  if (!loaded.ok) return { avatarUpdated: false, coverUpdated: false };
-  const { binding, existingState } = loaded.ctx;
-  if (
-    existingState === null ||
-    existingState.resyncRequired ||
-    !stateBindingMatches(existingState, binding) ||
-    existingState.grantExpiresAtMs <= nowFn()
-  ) {
-    return { avatarUpdated: false, coverUpdated: false };
-  }
-  const disp = existingState.displayJson;
 
-  const fetchOne = async (
+  const processOneSlot = async (
+    slot: "avatar" | "cover",
     expectedPath: "/api/public/community/avatar.jpg" | "/api/public/community/cover.jpg",
     ownerKind: "community_avatar" | "community_cover",
   ): Promise<boolean> => {
+    // Reauthorize independently before EACH request so authority loss during avatar fetch
+    // immediately prevents fetching cover.jpg from the old origin (PR2-R2 #16).
+    const loaded = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn());
+    if (!loaded.ok) return false;
+    const { binding, existingState } = loaded.ctx;
+    if (
+      existingState === null ||
+      existingState.resyncRequired ||
+      !stateBindingMatches(existingState, binding) ||
+      existingState.grantExpiresAtMs <= nowFn()
+    ) {
+      return false;
+    }
+    const dispUrl = slot === "avatar" ? existingState.displayJson.avatarUrl : existingState.displayJson.coverUrl;
+    if (dispUrl === null) {
+      await clearCommunityImageBlob(pool, {
+        deploymentId: input.deploymentId,
+        communityId: input.communityId,
+        expectedReconciliationVersion: binding.reconciliationVersion,
+        expectedGeneration: existingState.generation,
+        expectedResponseVersion: existingState.responseVersion,
+        ownerKind,
+      }).catch(() => {});
+      return false;
+    }
+    if (dispUrl !== expectedPath) return false;
+
     const res = await input.egress.fetch({
       url: `${binding.canonicalOrigin}${expectedPath}`,
       policy: { kind: "community", verifiedOrigin: binding.canonicalOrigin },
@@ -933,8 +1009,8 @@ export async function pollCommunityImages(
     });
     const recvMs = nowFn();
     if (res.status !== 200) return false;
-    const ct = res.headers["content-type"] ?? "";
-    if (!ct.toLowerCase().startsWith("image/jpeg")) return false;
+    const ct = (res.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
+    if (ct !== "image/jpeg") return false;
     try {
       validateImageBytes(res.body, { allowedTypes: ["image/jpeg"] });
     } catch {
@@ -950,6 +1026,7 @@ export async function pollCommunityImages(
       expectedResponseVersion: existingState.responseVersion,
       expectedDisplayUrl: expectedPath,
       nowMs: recvMs,
+      clock: nowFn,
       ownerKind,
       configRevision: binding.configurationRevision,
       storageKey: digest,
@@ -960,40 +1037,25 @@ export async function pollCommunityImages(
     return committed.applied;
   };
 
-  let avatarUpdated = false;
-  let coverUpdated = false;
-  if (disp.avatarUrl === "/api/public/community/avatar.jpg") {
-    avatarUpdated = await fetchOne("/api/public/community/avatar.jpg", "community_avatar").catch(() => false);
-  } else if (disp.avatarUrl === null) {
-    await clearCommunityImageBlob(pool, {
-      deploymentId: input.deploymentId,
-      communityId: input.communityId,
-      expectedReconciliationVersion: binding.reconciliationVersion,
-      expectedGeneration: existingState.generation,
-      expectedResponseVersion: existingState.responseVersion,
-      ownerKind: "community_avatar",
-    }).catch(() => {});
-  }
-  if (disp.coverUrl === "/api/public/community/cover.jpg") {
-    coverUpdated = await fetchOne("/api/public/community/cover.jpg", "community_cover").catch(() => false);
-  } else if (disp.coverUrl === null) {
-    await clearCommunityImageBlob(pool, {
-      deploymentId: input.deploymentId,
-      communityId: input.communityId,
-      expectedReconciliationVersion: binding.reconciliationVersion,
-      expectedGeneration: existingState.generation,
-      expectedResponseVersion: existingState.responseVersion,
-      ownerKind: "community_cover",
-    }).catch(() => {});
-  }
+  const avatarUpdated = await processOneSlot(
+    "avatar",
+    "/api/public/community/avatar.jpg",
+    "community_avatar",
+  ).catch(() => false);
+  const coverUpdated = await processOneSlot(
+    "cover",
+    "/api/public/community/cover.jpg",
+    "community_cover",
+  ).catch(() => false);
   return { avatarUpdated, coverUpdated };
 }
 
 /**
  * Fetches optional local song cover artwork from /api/public/posts/<postId>/artwork
- * through the SSRF-guarded egress client, validates image container structure + dimensions
- * (JPEG/PNG/WebP matching packages/community/artwork-image.ts) + exact overlay artwork_sha256,
- * and persists fenced to the active overlay, displayed_rev, generation, and response_version (Findings 19 & 20).
+ * through the SSRF-guarded egress client, enforcing the shared evaluatePostVisibility
+ * artwork decision BEFORE fetch AND under the DB commit lock, requiring an exact non-empty
+ * matching Content-Type header, structural image + dimension validation, and exact digest
+ * match (PR2-R2 #16, Neon #11, Findings 19 & 20).
  */
 export async function pollSongArtwork(
   pool: PgPool,
@@ -1010,66 +1072,28 @@ export async function pollSongArtwork(
 ): Promise<{ readonly updated: boolean; readonly reason?: string }> {
   const postId = requireBytes32(input.postId, "postId");
   const nowFn = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : () => Date.now());
-  const loaded = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn());
-  if (!loaded.ok) return { updated: false, reason: loaded.reason };
-  const { binding, existingState } = loaded.ctx;
-  if (
-    existingState === null ||
-    existingState.resyncRequired ||
-    !stateBindingMatches(existingState, binding) ||
-    existingState.grantExpiresAtMs <= nowFn()
-  ) {
-    return { updated: false, reason: "discovery_not_ready" };
-  }
 
-  const ovRes = await pool.query<{
-    displayed_rev: string | null;
-    chain_revision: string;
-    has_artwork: boolean;
-    artwork_sha256: Hex | null;
-    visible: boolean;
-    withdrawn: boolean;
-    lost_files: boolean;
-    approved_for_display: boolean;
-  }>(
-    `SELECT p.displayed_rev::text AS displayed_rev,
-            o.chain_revision::text AS chain_revision,
-            o.has_artwork,
-            o.artwork_sha256,
-            o.visible,
-            o.withdrawn,
-            o.lost_files,
-            o.approved_for_display
-       FROM posts p
-       JOIN community_post_overlays o
-         ON o.deployment_id = p.deployment_id
-        AND o.community_id = p.community_id
-        AND o.post_id = p.post_id
-      WHERE p.deployment_id = $1
-        AND p.community_id = $2
-        AND p.post_id = $3
-        AND p.kind = 'song'
-        AND o.bound_generation = $4`,
-    [input.deploymentId, input.communityId, postId, existingState.generation],
-  );
-  if (ovRes.rowCount !== 1) return { updated: false, reason: "overlay_missing" };
-  const ov = ovRes.rows[0]!;
+  const pre = await checkSongArtworkEligible(pool, {
+    deploymentId: input.deploymentId,
+    communityId: input.communityId,
+    postId,
+    nowMs: nowFn(),
+  });
   if (
-    ov.displayed_rev === null ||
-    ov.chain_revision !== ov.displayed_rev ||
-    !ov.has_artwork ||
-    ov.artwork_sha256 === null ||
-    !ov.visible ||
-    ov.withdrawn ||
-    ov.lost_files ||
-    !ov.approved_for_display
+    !pre.eligible ||
+    pre.displayedRev === undefined ||
+    pre.expectedArtworkSha256 === undefined ||
+    pre.expectedGeneration === undefined ||
+    pre.expectedResponseVersion === undefined ||
+    pre.expectedReconciliationVersion === undefined ||
+    pre.canonicalOrigin === undefined
   ) {
-    return { updated: false, reason: "artwork_not_approved" };
+    return { updated: false, reason: pre.reason };
   }
 
   const res = await input.egress.fetch({
-    url: `${binding.canonicalOrigin}/api/public/posts/${postId}/artwork`,
-    policy: { kind: "community", verifiedOrigin: binding.canonicalOrigin },
+    url: `${pre.canonicalOrigin}/api/public/posts/${postId}/artwork`,
+    policy: { kind: "community", verifiedOrigin: pre.canonicalOrigin },
     maxBytes: MAX_SONG_ARTWORK_BYTES,
     timeoutMs: input.timeoutMs ?? 5_000,
   });
@@ -1088,11 +1112,11 @@ export async function pollSongArtwork(
     };
   }
   const ct = (res.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
-  if (ct !== "" && ct !== imgInfo.mediaType) {
+  if (ct !== imgInfo.mediaType) {
     return { updated: false, reason: "artwork_content_type_mismatch" };
   }
   const digest = sha256Hex(res.body);
-  if (digest !== ov.artwork_sha256) {
+  if (digest !== pre.expectedArtworkSha256) {
     return { updated: false, reason: "artwork_sha256_mismatch" };
   }
 
@@ -1101,11 +1125,12 @@ export async function pollSongArtwork(
     deploymentId: input.deploymentId,
     communityId: input.communityId,
     postId,
-    displayedRev: BigInt(ov.displayed_rev),
-    expectedReconciliationVersion: binding.reconciliationVersion,
-    expectedGeneration: existingState.generation,
-    expectedResponseVersion: existingState.responseVersion,
+    displayedRev: pre.displayedRev,
+    expectedReconciliationVersion: pre.expectedReconciliationVersion,
+    expectedGeneration: pre.expectedGeneration,
+    expectedResponseVersion: pre.expectedResponseVersion,
     nowMs: recvMs,
+    clock: nowFn,
     storageKey: digest,
     sha256: digest,
     mediaType: imgInfo.mediaType,

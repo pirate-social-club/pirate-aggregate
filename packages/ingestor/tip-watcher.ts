@@ -1,9 +1,10 @@
 // Fast adverse tip watcher (SPEC.md:806-811,823,937):
 // Captures pre-walk observation time BEFORE reading the tip, enforces strict emitter
 // attribution, verifies contiguous parent-linked coverage from anchor through observed tip,
-// revalidates anchor and tip hashes AFTER log scanning (catching empty-log branch replacement),
-// bounds total pass duration, and stamps tip_watcher_state.last_ok_at with the pre-walk
-// observation time strictly fenced against concurrent/newer passes.
+// checks time budget during the walk, withholds renewal on lagging height regression,
+// fences every adverse hold against deployment version and served anchor, revalidates
+// anchor and tip hashes AFTER log scanning, and stamps tip_watcher_state.last_ok_at
+// strictly fenced against concurrent/newer passes.
 
 import type { Address, Hex } from "viem";
 import { extractAdverseHoldFromTipLog } from "../core/chain-abi.ts";
@@ -81,6 +82,7 @@ export async function runTipWatcherPass(
   const expectedServedBlock = st.served_block !== null ? BigInt(st.served_block) : null;
   const expectedServedBlockHash = st.served_block_hash;
   const expectedPriorLastOkMs = st.last_ok_ms !== null ? Number(st.last_ok_ms) : null;
+  const prevObservedTip = st.observed_tip_block !== null ? BigInt(st.observed_tip_block) : null;
 
   const dirStart = config.directory.deploymentBlock;
   const postsStart = config.posts.deploymentBlock;
@@ -88,6 +90,11 @@ export async function runTipWatcherPass(
 
   // Capture observation timestamp BEFORE sampling the tip (Finding 11).
   const observedAtMs = clock();
+
+  const checkBudget = (): boolean => {
+    const now = clock();
+    return now >= observedAtMs && now - observedAtMs <= maxPassDurationMs;
+  };
 
   const recordError = async (reason: string): Promise<void> => {
     await updateTipWatcherState(pool, {
@@ -116,31 +123,53 @@ export async function runTipWatcherPass(
     return { status: "before_start", tipBlock: latest.number };
   }
 
+  // Refuse to regress observed tip coverage or renew freshness from a lagging provider (PR2-R2 #8).
+  if (prevObservedTip !== null && latest.number < prevObservedTip) {
+    await recordError("tip_height_regressed");
+    return { status: "stale_pass", reason: "tip_height_regressed" };
+  }
+
   // Resume from previous observed_tip_block ONLY if prior covered_from_block <= anchorBlock,
   // prevTip is within [anchorBlock, latest.number], AND prevTip hash still matches the live chain.
   let walkStart = anchorBlock;
   let expectedStartHash: Hex | null = expectedServedBlock !== null ? expectedServedBlockHash : null;
   if (
-    st.observed_tip_block !== null &&
+    prevObservedTip !== null &&
     st.observed_tip_hash !== null &&
     st.covered_from_block !== null &&
-    BigInt(st.covered_from_block) <= anchorBlock
+    BigInt(st.covered_from_block) <= anchorBlock &&
+    prevObservedTip >= anchorBlock &&
+    prevObservedTip <= latest.number
   ) {
-    const prevTip = BigInt(st.observed_tip_block);
-    if (prevTip >= anchorBlock && prevTip <= latest.number) {
-      const livePrev = await source.getBlockByNumber(prevTip);
-      if (livePrev !== null && livePrev.hash === st.observed_tip_hash) {
-        walkStart = prevTip;
-        expectedStartHash = st.observed_tip_hash;
-      }
+    let livePrev: RpcBlockHeader | null;
+    try {
+      livePrev = await source.getBlockByNumber(prevObservedTip);
+    } catch {
+      await recordError("tip_prev_fetch_failed");
+      return { status: "parent_mismatch", reason: "tip_prev_fetch_failed" };
+    }
+    if (livePrev !== null && livePrev.hash === st.observed_tip_hash) {
+      walkStart = prevObservedTip;
+      expectedStartHash = st.observed_tip_hash;
     }
   }
 
-  // Walk headers [walkStart, latest.number] and verify exact parent-linked continuity.
+  // Walk headers [walkStart, latest.number] and verify exact parent-linked continuity,
+  // checking the pass time budget inside the loop to avoid unbounded serial hangs.
   const walkedHeaders = new Map<string, RpcBlockHeader>();
   let prevHdr: RpcBlockHeader | null = null;
   for (let h = walkStart; h <= latest.number; h++) {
-    const hdr = h === latest.number ? latest : await source.getBlockByNumber(h);
+    if (!checkBudget()) {
+      await recordError("tip_pass_duration_exceeded");
+      return { status: "stale_pass", reason: "tip_pass_duration_exceeded" };
+    }
+    let hdr: RpcBlockHeader | null;
+    try {
+      hdr = h === latest.number ? latest : await source.getBlockByNumber(h);
+    } catch {
+      await recordError("tip_header_fetch_failed");
+      return { status: "parent_mismatch", reason: "tip_header_fetch_failed" };
+    }
     if (hdr === null || hdr.number !== h) {
       await recordError("tip_header_missing");
       return { status: "parent_mismatch", reason: "tip_header_missing" };
@@ -168,6 +197,10 @@ export async function runTipWatcherPass(
     ];
     for (const target of targets) {
       if (latest.number < target.start) continue;
+      if (!checkBudget()) {
+        await recordError("tip_pass_duration_exceeded");
+        return { status: "stale_pass", reason: "tip_pass_duration_exceeded" };
+      }
       const from = scanFrom > target.start ? scanFrom : target.start;
       let ranges;
       try {
@@ -193,11 +226,20 @@ export async function runTipWatcherPass(
             await recordError("tip_log_header_mismatch");
             return { status: "parent_mismatch", reason: "tip_log_header_mismatch" };
           }
-          const extracted = extractAdverseHoldFromTipLog(target.kind, {
-            topics: log.topics,
-            data: log.data,
-          });
+          let extracted;
+          try {
+            extracted = extractAdverseHoldFromTipLog(target.kind, {
+              topics: log.topics,
+              data: log.data,
+            });
+          } catch (error) {
+            const code = error instanceof AggregateError ? error.code : "tip_log_decode_failed";
+            await recordError(code);
+            return { status: "parent_mismatch", reason: code };
+          }
           if (extracted === null) continue;
+          // Fence each immediate adverse hold against current reconciliation_version and served anchor
+          // so a pass suspended across rollback/recovery can never reinstate an orphan hold (PR2-R2 #8).
           const rec = await recordAdverseHold(pool, {
             deploymentId: config.deploymentId,
             scopeKind: extracted.scopeKind,
@@ -208,7 +250,13 @@ export async function runTipWatcherPass(
             observedBlockNumber: log.blockNumber,
             observedBlockHash: log.blockHash,
             logIdentity: `${log.transactionHash}:${log.logIndex}`,
+            expectedReconciliationVersion: expectedVersion,
+            expectedServedBlock,
+            expectedServedBlockHash,
           });
+          if (rec.fenced === true) {
+            return { status: "stale_pass", reason: "deployment_fenced_or_frozen" };
+          }
           if (rec.created) recordedHolds++;
         }
       }
@@ -217,10 +265,17 @@ export async function runTipWatcherPass(
 
   // Revalidate BOTH observed tip AND served anchor AFTER scanning logs to catch empty-log
   // same-height branch replacements (Finding 11).
-  const [liveTipAfter, liveAnchorAfter] = await Promise.all([
-    source.getBlockByNumber(latest.number),
-    expectedServedBlock !== null ? source.getBlockByNumber(expectedServedBlock) : Promise.resolve(null),
-  ]);
+  let liveTipAfter: RpcBlockHeader | null;
+  let liveAnchorAfter: RpcBlockHeader | null;
+  try {
+    [liveTipAfter, liveAnchorAfter] = await Promise.all([
+      source.getBlockByNumber(latest.number),
+      expectedServedBlock !== null ? source.getBlockByNumber(expectedServedBlock) : Promise.resolve(null),
+    ]);
+  } catch {
+    await recordError("tip_revalidation_fetch_failed");
+    return { status: "parent_mismatch", reason: "tip_revalidation_fetch_failed" };
+  }
   if (liveTipAfter === null || liveTipAfter.hash !== latest.hash || liveTipAfter.parentHash !== latest.parentHash) {
     await recordError("tip_replaced_during_scan");
     return { status: "parent_mismatch", reason: "tip_replaced_during_scan" };
@@ -235,14 +290,13 @@ export async function runTipWatcherPass(
   }
 
   // Bound total pass duration so a slow pass cannot renew freshness from a stale observation (Finding 11).
-  const finishedAtMs = clock();
-  if (finishedAtMs < observedAtMs || finishedAtMs - observedAtMs > maxPassDurationMs) {
+  if (!checkBudget()) {
     await recordError("tip_pass_duration_exceeded");
     return { status: "stale_pass", reason: "tip_pass_duration_exceeded" };
   }
 
   // Advance tip_watcher_state.last_ok_at stamped to pre-walk observedAtMs strictly fenced against
-  // concurrent/newer passes, served anchor drift, and freeze/reconciliation_version changes.
+  // concurrent/newer passes, served anchor drift, height regression, and freeze/reconciliation_version.
   const upd = await updateTipWatcherState(pool, {
     deploymentId: config.deploymentId,
     expectedReconciliationVersion: expectedVersion,

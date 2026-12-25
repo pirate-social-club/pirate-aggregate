@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { deflateSync } from "node:zlib";
 import { encodeAbiParameters, encodeEventTopics, keccak256, type Address, type Hex } from "viem";
 import {
   COMMUNITY_DIRECTORY_V3_ABI,
@@ -37,16 +38,21 @@ import {
   parseAndVerifyConfigManifest,
   parseAndVerifySongManifest,
   parseAndVerifyVideoManifest,
+  parseAndVerifyVideoManifestImmutable,
   probeMp3Audio48k,
   UNREGISTERED_OWNER_POLICY_HASH,
   UNREGISTERED_OWNER_POLICY_VERSION,
   verifyIpfsBytes,
 } from "../packages/core/manifests.ts";
-import { validateImageBytes, validateMp4Bytes } from "../packages/core/media-probe.ts";
+import { crc32Bytes, validateImageBytes, validateMp4Bytes } from "../packages/core/media-probe.ts";
 import {
   admitDeployment,
   commitFencedConfigHydration,
+  commitFencedHydration,
   commitScannedBlockBatch,
+  deferPostHydrationRetry,
+  invalidateCommunityDiscovery,
+  recordAdverseHold,
   recordModerationOverride,
   upsertVerifiedBlobInTx,
   withTransaction,
@@ -146,41 +152,96 @@ function buildSyntheticMp3(sampleRateHz: 44_100 | 48_000, frameCount: number): U
   return out;
 }
 
-/** Builds a structurally complete minimal JPEG (SOI + SOF0 + SOS + entropy + EOI) with exact dimensions. */
+/** Builds a genuinely structured baseline JPEG (SOI + DQT + SOF0 + DHT + SOS + entropy + EOI). */
 function buildValidJpeg(width = 640, height = 480, variantByte = 0x01): Uint8Array {
+  const dqtTable = new Array<number>(64).fill(16);
+  const dhtCounts = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const dhtSyms = [0x00];
   return new Uint8Array([
     0xff, 0xd8, // SOI
-    0xff, 0xc0, 0x00, 0x0b, // SOF0, length 11
+    0xff, 0xdb, 0x00, 0x43, 0x00, ...dqtTable, // DQT (len 67)
+    0xff, 0xc0, 0x00, 0x0b, // SOF0 (len 11)
     0x08, // 8-bit precision
     (height >>> 8) & 0xff, height & 0xff,
     (width >>> 8) & 0xff, width & 0xff,
     0x01, // 1 component
     0x01, 0x11, 0x00,
-    0xff, 0xda, 0x00, 0x08, // SOS, length 8
+    0xff, 0xc4, 0x00, 0x14, 0x00, ...dhtCounts, ...dhtSyms, // DHT (len 20)
+    0xff, 0xda, 0x00, 0x08, // SOS (len 8)
     0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
-    variantByte & 0x7f, // non-0xff entropy payload
+    variantByte & 0x7f, 0x3f, // non-empty entropy payload
     0xff, 0xd9, // EOI
   ]);
 }
 
-/** Builds a structurally complete minimal PNG (signature + IHDR + IDAT + IEND) with exact dimensions. */
-function buildValidPng(width = 512, height = 512, variantByte = 0x42): Uint8Array {
+/** Builds a genuinely decodable PNG with real CRC-32 checksums and zlib-compressed RGB scanlines. */
+function buildValidPng(width = 64, height = 64, variantByte = 0x42): Uint8Array {
   const u32 = (n: number) => [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
-  const chunk = (type: string, data: number[]) => [
-    ...u32(data.length),
-    type.charCodeAt(0), type.charCodeAt(1), type.charCodeAt(2), type.charCodeAt(3),
-    ...data,
-    0x00, 0x00, 0x00, 0x00,
-  ];
-  return new Uint8Array([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-    ...chunk("IHDR", [...u32(width), ...u32(height), 8, 2, 0, 0, 0]),
-    ...chunk("IDAT", [variantByte, 0x01, 0x02, 0x03]),
-    ...chunk("IEND", []),
-  ]);
+  const chunk = (type: string, data: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(12 + data.byteLength);
+    out.set(u32(data.byteLength), 0);
+    out[4] = type.charCodeAt(0);
+    out[5] = type.charCodeAt(1);
+    out[6] = type.charCodeAt(2);
+    out[7] = type.charCodeAt(3);
+    out.set(data, 8);
+    const crc = crc32Bytes(out, 4, 8 + data.byteLength);
+    out.set(u32(crc), 8 + data.byteLength);
+    return out;
+  };
+  const ihdr = new Uint8Array([...u32(width), ...u32(height), 8, 2, 0, 0, 0]);
+  const stride = 1 + width * 3;
+  const rawScanlines = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y++) {
+    rawScanlines[y * stride] = 0; // filter None
+    rawScanlines.fill(variantByte, y * stride + 1, (y + 1) * stride);
+  }
+  const compressed = deflateSync(rawScanlines);
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", compressed),
+      chunk("IEND", new Uint8Array(0)),
+    ]),
+  );
 }
 
-/** Builds a structurally valid ISO BMFF MP4 (ftyp + moov->trak->tkhd(width,height) + mdat). */
+/** Builds a genuinely structured WebP (VP8 keyframe, optionally wrapped in VP8X). */
+function buildValidWebp(width = 64, height = 64, extended = false): Uint8Array {
+  const u32le = (n: number) => [n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff];
+  const u24le = (n: number) => [n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff];
+  const vp8Payload = new Uint8Array([
+    0x10, 0x00, 0x00, // keyframe tag (bit 0 = 0)
+    0x9d, 0x01, 0x2a, // VP8 start code
+    width & 0xff, (width >>> 8) & 0x3f,
+    height & 0xff, (height >>> 8) & 0x3f,
+    0x01, 0x02, 0x03, 0x04, // non-empty bitstream payload
+  ]);
+  const vp8Chunk = new Uint8Array([
+    ...Buffer.from("VP8 ", "latin1"),
+    ...u32le(vp8Payload.byteLength),
+    ...vp8Payload,
+  ]);
+  const chunks = extended
+    ? Buffer.concat([
+        Buffer.from("VP8X", "latin1"),
+        Buffer.from(u32le(10)),
+        Buffer.from([0x00, 0x00, 0x00, 0x00, ...u24le(width - 1), ...u24le(height - 1)]),
+        vp8Chunk,
+      ])
+    : Buffer.from(vp8Chunk);
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from("RIFF", "latin1"),
+      Buffer.from(u32le(4 + chunks.byteLength)),
+      Buffer.from("WEBP", "latin1"),
+      chunks,
+    ]),
+  );
+}
+
+/** Builds a genuinely structured ISO BMFF MP4 (ftyp + moov->trak->(tkhd, mdia->(hdlr vide, minf->stbl->(stsd avc1, stsz, stco))) + mdat). */
 function buildValidMp4(width = 720, height = 1280): Uint8Array {
   const box = (type: string, payload: Uint8Array): Uint8Array => {
     const out = new Uint8Array(8 + payload.byteLength);
@@ -196,12 +257,48 @@ function buildValidMp4(width = 720, height = 1280): Uint8Array {
 
   const tkhdPayload = new Uint8Array(84);
   const tkhdView = new DataView(tkhdPayload.buffer);
+  tkhdView.setUint32(12, 1, false); // trackId = 1
   tkhdView.setUint32(76, (width << 16) >>> 0, false);
   tkhdView.setUint32(80, (height << 16) >>> 0, false);
   const tkhd = box("tkhd", tkhdPayload);
-  const trak = box("trak", tkhd);
-  const moov = box("moov", trak);
-  const mdat = box("mdat", new Uint8Array([0x00, 0x00, 0x00, 0x01]));
+
+  const hdlrPayload = new Uint8Array(24);
+  hdlrPayload.set(Buffer.from("vide", "latin1"), 8);
+  const hdlr = box("hdlr", hdlrPayload);
+
+  const avc1Payload = new Uint8Array(78);
+  const avc1View = new DataView(avc1Payload.buffer);
+  avc1View.setUint16(24, width, false);
+  avc1View.setUint16(26, height, false);
+  const avc1 = box("avc1", avc1Payload);
+  const stsdPayload = new Uint8Array(8 + avc1.byteLength);
+  new DataView(stsdPayload.buffer).setUint32(4, 1, false);
+  stsdPayload.set(avc1, 8);
+  const stsd = box("stsd", stsdPayload);
+
+  const stszPayload = new Uint8Array(12);
+  const stszView = new DataView(stszPayload.buffer);
+  stszView.setUint32(4, 16, false); // sampleSize = 16
+  stszView.setUint32(8, 1, false); // sampleCount = 1
+  const stsz = box("stsz", stszPayload);
+
+  const buildMoov = (mdatPayloadOffset: number): Uint8Array => {
+    const stcoPayload = new Uint8Array(12);
+    const stcoView = new DataView(stcoPayload.buffer);
+    stcoView.setUint32(4, 1, false);
+    stcoView.setUint32(8, mdatPayloadOffset, false);
+    const stco = box("stco", stcoPayload);
+    const stbl = box("stbl", new Uint8Array(Buffer.concat([stsd, stsz, stco])));
+    const minf = box("minf", stbl);
+    const mdia = box("mdia", new Uint8Array(Buffer.concat([hdlr, minf])));
+    const trak = box("trak", new Uint8Array(Buffer.concat([tkhd, mdia])));
+    return box("moov", trak);
+  };
+
+  const moovDraft = buildMoov(0);
+  const mdatPayloadOffset = ftyp.byteLength + moovDraft.byteLength + 8;
+  const moov = buildMoov(mdatPayloadOffset);
+  const mdat = box("mdat", new Uint8Array(16).fill(0x5a));
   return new Uint8Array(Buffer.concat([ftyp, moov, mdat]));
 }
 
@@ -291,7 +388,8 @@ class SyntheticChainSource implements ChainSource {
   readonly omitLogKeysInGetLogs = new Set<string>();
   readonly duplicateReceiptIndexTxs = new Set<string>();
   overrideSafeHeader: RpcBlockHeader | null = null;
-  onGetLogsHook: (() => void) | null = null;
+  onGetLogsHook: (() => void | Promise<void>) | null = null;
+  failHeaderAtBlock: bigint | null = null;
   safeBlockNumber = 0n;
   latestBlockNumber = 0n;
   maxLogWindow: bigint | null = null;
@@ -346,6 +444,9 @@ class SyntheticChainSource implements ChainSource {
   }
 
   async getBlockByNumber(blockNumber: bigint): Promise<RpcBlockHeader | null> {
+    if (this.failHeaderAtBlock !== null && blockNumber === this.failHeaderAtBlock) {
+      throw new Error("temporary RPC transport timeout");
+    }
     if (this.prunedBelowBlock !== null && blockNumber > 0n && blockNumber < this.prunedBelowBlock) {
       throw Object.assign(new Error("MegaETH RPC error 4444: pruned historical state"), { code: 4444 });
     }
@@ -385,6 +486,9 @@ class SyntheticChainSource implements ChainSource {
   }
 
   async getLogs(params: { readonly address: Address; readonly fromBlock: bigint; readonly toBlock: bigint }): Promise<readonly RpcRawLog[]> {
+    if (this.onGetLogsHook !== null) {
+      await this.onGetLogsHook();
+    }
     if (this.prunedBelowBlock !== null && params.fromBlock < this.prunedBelowBlock) {
       throw Object.assign(new Error("RPC error 4444: pruned historical state"), { code: 4444 });
     }
@@ -857,16 +961,52 @@ test("Phase 1 PR #2: Unit & contract invariants (SSRF/deadline, media probes, AB
   );
   assert.equal(sawAbortSignal, true, "Total wall-clock timeout must abort in-flight transport");
 
-  // 5. Structural JPEG/PNG/MP4 probes reject truncated 3-byte stubs & oversized dimensions (Finding 20).
+  // 5. Structural JPEG/PNG/WebP/MP4 probes require genuinely decodable payloads & consistent dimensions (Finding 20, PR2-R2 #17).
   const okJpeg = buildValidJpeg(800, 600);
-  const okPng = buildValidPng(512, 512);
+  const okPng = buildValidPng(64, 64);
+  const okWebp = buildValidWebp(64, 64, true);
   const okMp4 = buildValidMp4(720, 1280);
   assert.deepEqual(validateImageBytes(okJpeg), { mediaType: "image/jpeg", width: 800, height: 600 });
-  assert.deepEqual(validateImageBytes(okPng), { mediaType: "image/png", width: 512, height: 512 });
+  assert.deepEqual(validateImageBytes(okPng), { mediaType: "image/png", width: 64, height: 64 });
+  assert.deepEqual(validateImageBytes(okWebp), { mediaType: "image/webp", width: 64, height: 64 });
   assert.deepEqual(validateMp4Bytes(okMp4), { width: 720, height: 1280, brand: "isom" });
   assert.throws(
     () => validateImageBytes(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])),
     (err: unknown) => err instanceof AggregateError && err.code === "invalid_image_structure",
+  );
+  // Conflicting duplicate SOF dimensions in JPEG must fail closed!
+  const dupSofJpeg = new Uint8Array(
+    Buffer.concat([
+      Buffer.from(okJpeg.subarray(0, 84)), // SOI + DQT + first SOF0 (800x600)
+      Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x11, 0x00]), // second SOF0 (256x256)
+      Buffer.from(okJpeg.subarray(84)),
+    ]),
+  );
+  assert.throws(
+    () => validateImageBytes(dupSofJpeg),
+    (err: unknown) => err instanceof AggregateError && err.code === "invalid_jpeg_structure",
+  );
+  // Fake PNG with zero CRC & bogus IDAT bytes must fail closed!
+  const fakePng = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 4, 0x49, 0x44, 0x41, 0x54, 1, 2, 3, 4, 0, 0, 0, 0,
+    0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0, 0, 0, 0,
+  ]);
+  assert.throws(
+    () => validateImageBytes(fakePng),
+    (err: unknown) => err instanceof AggregateError && err.code === "invalid_png_structure",
+  );
+  // Bare WebP VP8X canvas without an image bitstream must fail closed!
+  const bareVp8x = new Uint8Array([
+    ...Buffer.from("RIFF", "latin1"), 22, 0, 0, 0,
+    ...Buffer.from("WEBP", "latin1"),
+    ...Buffer.from("VP8X", "latin1"), 10, 0, 0, 0,
+    0, 0, 0, 0, 63, 0, 0, 63, 0, 0,
+  ]);
+  assert.throws(
+    () => validateImageBytes(bareVp8x),
+    (err: unknown) => err instanceof AggregateError && err.code === "invalid_webp_structure",
   );
   assert.throws(
     () => validateImageBytes(buildValidJpeg(5000, 5000)),
@@ -876,10 +1016,87 @@ test("Phase 1 PR #2: Unit & contract invariants (SSRF/deadline, media probes, AB
     () => validateMp4Bytes(Buffer.from("00000010ftypisom00000008moov")),
     (err: unknown) => err instanceof AggregateError && err.code === "video_mp4_container_invalid",
   );
+  // Stub MP4 carrying only tkhd without mdia/stbl/video samples must fail closed!
+  const stubTkhdMp4 = (() => {
+    const mk = (t: string, p: Uint8Array) => {
+      const o = new Uint8Array(8 + p.byteLength);
+      new DataView(o.buffer).setUint32(0, o.byteLength, false);
+      o.set(Buffer.from(t, "latin1"), 4);
+      o.set(p, 8);
+      return o;
+    };
+    const tk = new Uint8Array(84);
+    new DataView(tk.buffer).setUint32(76, 720 << 16, false);
+    new DataView(tk.buffer).setUint32(80, 1280 << 16, false);
+    return new Uint8Array(Buffer.concat([
+      mk("ftyp", Buffer.from("isom\0\0\0\0", "latin1")),
+      mk("moov", mk("trak", mk("tkhd", tk))),
+      mk("mdat", new Uint8Array([1, 2, 3, 4])),
+    ]));
+  })();
+  assert.throws(
+    () => validateMp4Bytes(stubTkhdMp4),
+    (err: unknown) => err instanceof AggregateError && err.code === "video_mp4_container_invalid",
+  );
   assert.throws(
     () => validateMp4Bytes(buildValidMp4(5000, 3000)),
     (err: unknown) => err instanceof AggregateError && err.code === "video_dimensions_exceeded",
   );
+
+  // 5b. Recognition profile rejects zero namespace / zero providerBindingSha256 even with self-consistent hash (PR2-R2 #15, Neon #8).
+  for (const zeroField of ["namespace", "providerBindingSha256"] as const) {
+    const badRecPayload = {
+      schema: "pirate.recognition-profile/1" as const,
+      namespace: zeroField === "namespace" ? ZERO_BYTES32 : (`0x${"f".repeat(63)}1` as Hex),
+      origin: "https://recognition.example.invalid",
+      signer: REC_SIGNER,
+      providerBindingSha256: zeroField === "providerBindingSha256" ? ZERO_BYTES32 : (`0x${"f".repeat(63)}2` as Hex),
+    };
+    const badRec = { ...badRecPayload, sha256: hashJson(badRecPayload) };
+    const badCfgObj = {
+      schema: "pirate.community-config/4" as const,
+      chainId: 6343,
+      directory: "0x1111111111111111111111111111111111111111" as Address,
+      communityId: COMMUNITY_A,
+      communityKey: COMMUNITY_KEY_A,
+      installationId: INSTALL_A,
+      configurationRevision: 1,
+      postsContract: "0x2222222222222222222222222222222222222222" as Address,
+      controller: CONTROLLER_A,
+      publisher: PUBLISHER_A,
+      operatorPayments: ZERO_ADDRESS,
+      learningRecords: ZERO_ADDRESS,
+      app: { label: "zero-rec", origin: ORIGIN_A },
+      feed: { endpoint: `${ORIGIN_A}/api/feed`, signingKeyId: "k1" },
+      policies: {
+        admission: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH },
+        moderationSigner: MOD_SIGNER,
+        recognition: badRec,
+      },
+      publisherRevocations: [],
+    };
+    const badCfgBytes = Buffer.from(canonicalJson(badCfgObj), "utf8");
+    assert.throws(
+      () =>
+        parseAndVerifyConfigManifest(badCfgBytes, {
+          chainId: 6343,
+          directoryAddress: "0x1111111111111111111111111111111111111111" as Address,
+          postsAddress: "0x2222222222222222222222222222222222222222" as Address,
+          communityId: COMMUNITY_A,
+          communityKey: COMMUNITY_KEY_A,
+          installationId: INSTALL_A,
+          configRevision: 1n,
+          controller: CONTROLLER_A,
+          publisher: PUBLISHER_A,
+          operatorPayments: ZERO_ADDRESS,
+          learningRecords: ZERO_ADDRESS,
+          originSha256: sha256Hex(ORIGIN_A),
+          manifestSha256: sha256Hex(badCfgBytes),
+          eventBlockNumber: 98n,
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "zero_bytes32_forbidden",
+    );
+  }
 
   // 6. RPC 4444 classifier does NOT treat arbitrary block number 4444 as pruned state (Finding 9).
   assert.equal(classifyRpcError({ code: 4444, message: "pruned" }), "pruned_4444");
@@ -1469,10 +1686,14 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   const badPostsPreRes = await syncDeploymentCycle(pool, dep, { primary, secondary });
   assert.equal(badPostsPreRes.status, "frozen");
   assert.equal(badPostsPreRes.freezeReason, "posts_code_before_start");
-  // Restore clean block 98 and reopen cleanly via fenced recovery helper (Finding 10)!
+  // Restore clean block 98 and reopen cleanly at safe block 98 via fenced recovery helper (Finding 10)!
   primary.blocks.set(98n, block98);
   secondary.blocks.set(98n, block98);
+  primary.safeBlockNumber = 98n;
+  secondary.safeBlockNumber = 98n;
   await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+  primary.safeBlockNumber = 100n;
+  secondary.safeBlockNumber = 100n;
 
   // Finding 9: Single-source 4444 on getCode (and adaptive window + log failover) fails over cleanly to archive!
   primary.prunedCodeAtBlock = 98n;
@@ -1829,12 +2050,19 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   secondary.addUnconfirmedTip(104n, bh(104, "3"), bh(103, "3"), 1_766_660_104);
 
   // 4a. Wrong emitter address in getLogs freezes with log_emitter_mismatch!
+  const reopenAt102 = async () => {
+    primary.safeBlockNumber = 102n;
+    secondary.safeBlockNumber = 102n;
+    await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+    primary.safeBlockNumber = 103n;
+    secondary.safeBlockNumber = 103n;
+  };
   primary.extraLogsAtBlock.set(103n, [{ ...block103Events.receipts[0]!.logs[0]!, address: ROGUE_CONTRACT }]);
   const wrongEmitRes = await syncDeploymentCycle(pool, dep, { primary, secondary });
   assert.equal(wrongEmitRes.status, "frozen");
   assert.equal(wrongEmitRes.freezeReason, "log_emitter_mismatch");
   primary.extraLogsAtBlock.clear();
-  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+  await reopenAt102();
 
   // 4b. Duplicate logIndex in receipt freezes with receipt_duplicate_log_index!
   primary.duplicateReceiptIndexTxs.add(tx("a103sib"));
@@ -1844,7 +2072,7 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   assert.equal(dupIdxRes.freezeReason, "receipt_duplicate_log_index");
   primary.duplicateReceiptIndexTxs.clear();
   secondary.duplicateReceiptIndexTxs.clear();
-  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+  await reopenAt102();
 
   // 4c. Missing sibling Directory log omitted from BOTH getLogs calls freezes with receipt_sibling_log_missing!
   primary.omitLogKeysInGetLogs.add(`${tx("a103sib")}:1`);
@@ -1854,7 +2082,7 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   assert.equal(missSibRes.freezeReason, "receipt_sibling_log_missing");
   primary.omitLogKeysInGetLogs.clear();
   secondary.omitLogKeysInGetLogs.clear();
-  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+  await reopenAt102();
 
   // 4d. Stale safe anchor hash mismatch (Finding 8) freezes with stale_safe_anchor_mismatch!
   primary.overrideSafeHeader = { number: 103n, hash: bh(103, "8"), parentHash: bh(102, "2"), timestampSec: 1_766_660_103 };
@@ -1862,7 +2090,7 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   assert.equal(staleAnchorRes.status, "frozen");
   assert.equal(staleAnchorRes.freezeReason, "stale_safe_anchor_mismatch");
   primary.overrideSafeHeader = null;
-  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+  await reopenAt102();
 
   // 5a. Skipped intermediate post revision (video rev 1 -> rev 3 skipping rev 2) freezes with post_revision_gap!
   const block103Gap: SyntheticBlockSpec = {
@@ -1898,12 +2126,8 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   secondary.blocks.set(103n, block103Events);
   primary.blocks.set(104n, { number: 104n, hash: bh(104, "3"), parentHash: bh(103, "3"), timestampSec: 1_766_660_104, receipts: [] });
   secondary.blocks.set(104n, { number: 104n, hash: bh(104, "3"), parentHash: bh(103, "3"), timestampSec: 1_766_660_104, receipts: [] });
-  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
-  // Roll back the unapplied bad block-103 scan cleanly to block 102 before testing 5b!
-  const rollbackGap103 = await syncDeploymentCycle(pool, dep, { primary, secondary });
-  assert.equal(rollbackGap103.status, "reorg_rolled_back");
-  assert.equal(rollbackGap103.ancestorBlockNumber, 102n);
-  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+  // Recovery discards suspect unserved block-103 scan WHILE FROZEN and reopens cleanly at 102!
+  await reopenAt102();
 
   // 5b. BOTH RPC histories omit ALL logs at block 103 while on-chain getPost / getCommunity reflect the hide/delist ->
   //     on-chain state reconciliation freezes with onchain_state_reconciliation_mismatch and withholds publication!
@@ -1920,8 +2144,43 @@ test("Phase 1 PR #2: Dual-source chain ingestion, pin checks, emitter/sibling/st
   primary.dropLogsAtBlock = null;
   secondary.dropLogsAtBlock = null;
 
-  // Finding 18: Revoking a publisher who NEVER issued an earlier config (PUBLISHER_C) is marked invalid by commitFencedConfigHydration!
+  // PR2-R2 #1: Same-hash recovery after restoring block 103 logs MUST discard the bad empty unserved suffix
+  // while frozen, refetch block 103, reconcile, publish served_block=103 + unfreeze, AND apply the actual
+  // COMMUNITY_A delist and VIDEO_POST_1 rev 2 hide before any later fork!
   await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+  const afterSameHashRec = (
+    await pool.query<{ served_block: string | null; freeze_reason: string | null }>(
+      `SELECT served_block::text AS served_block, freeze_reason FROM deployments WHERE deployment_id = $1`,
+      [dep.deploymentId],
+    )
+  ).rows[0]!;
+  assert.equal(afterSameHashRec.served_block, "103", "Same-hash recovery must refetch and publish block 103");
+  assert.equal(afterSameHashRec.freeze_reason, null);
+  const commADelisted = (
+    await pool.query<{ listed_at_block: boolean; listing_revision: string }>(
+      `SELECT listed_at_block, listing_revision::text AS listing_revision FROM communities WHERE deployment_id = $1 AND community_id = $2`,
+      [dep.deploymentId, COMMUNITY_A],
+    )
+  ).rows[0]!;
+  assert.equal(commADelisted.listed_at_block, false, "Same-hash recovery must apply restored COMMUNITY_A delist");
+  assert.equal(commADelisted.listing_revision, "2");
+  await hydratePendingPostRevisions(pool, {
+    deploymentId: dep.deploymentId,
+    egress: ipfsEgress,
+    blobStore,
+    gatewayOrigins: [gatewayOrigin],
+    nowMs: 1_766_660_208_000,
+  });
+  const vidHidden103 = (
+    await pool.query<{ displayed_rev: string | null; recovery_state: string }>(
+      `SELECT displayed_rev::text AS displayed_rev, recovery_state FROM posts WHERE deployment_id = $1 AND post_id = $2`,
+      [dep.deploymentId, VIDEO_POST_1],
+    )
+  ).rows[0]!;
+  assert.equal(vidHidden103.displayed_rev, null, "Same-hash recovery must apply restored video rev 2 hide");
+  assert.equal(vidHidden103.recovery_state, "hidden");
+
+  // Finding 15: Attempt to downgrade already-verified cfg1 via invalid write -> refused (applied=false)!
   const verBeforeRevTest = BigInt(
     (await pool.query<{ reconciliation_version: string }>(`SELECT reconciliation_version FROM deployments WHERE deployment_id = $1`, [dep.deploymentId])).rows[0]!.reconciliation_version,
   );
@@ -2083,12 +2342,13 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
   const manifestShaVid = `0x${"f".repeat(64)}` as Hex;
   const songKeyA = songKeyOf({ chainId: 6343, posts: dep.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_A });
 
-  const artPngV1 = buildValidPng(512, 512, 0x11);
+  const artPngV1 = buildValidPng(64, 64, 0x11);
   const artShaV1 = sha256Hex(artPngV1);
-  const artPngV2 = buildValidPng(512, 512, 0x22);
+  const artPngV2 = buildValidPng(64, 64, 0x22);
   const artShaV2 = sha256Hex(artPngV2);
   const avatarJpegV1 = buildValidJpeg(400, 400, 0x11);
   const avatarJpegV2 = buildValidJpeg(400, 400, 0x22);
+  const coverJpegV1 = buildValidJpeg(800, 400, 0x33);
 
   await pool.query(
     `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
@@ -2119,15 +2379,17 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
   await pool.query(
     `INSERT INTO communities (
        deployment_id, community_id, community_key, installation_id, controller, publisher,
-       origin_url, origin_sha256, origin_revision, controller_revision, config_revision, config_sha256,
+       origin_url, origin_sha256, origin_revision, controller_revision, config_revision, config_sha256, config_uri,
        listed_at_block, listing_revision,
        web2_verified_at_block, web2_revision, web2_accepted_gen, web2_observed_at, web2_valid_until,
-       hns_verified_at_block, hns_revision, hns_accepted_gen, hns_observed_at, hns_valid_until, hns_registry, hns_registry_valid,
+       web2_bound_origin_rev, web2_bound_controller_rev,
+       hns_verified_at_block, hns_revision, hns_accepted_gen, hns_observed_at, hns_valid_until,
+       hns_bound_controller_rev, hns_registry, hns_registry_valid,
        policy_state
      ) VALUES
-       ($1,$2,$3,$4,$5,$6,$7,$8,1,1,1,$9,TRUE,1, TRUE,1,1,$10,$11, FALSE,0,0,NULL,NULL,NULL,FALSE, 'ok'),
-       ($1,$12,$13,$14,$5,$6,$15,$16,1,1,1,$17,TRUE,1, FALSE,0,0,NULL,NULL, TRUE,1,1,$10,$18,$19,TRUE, 'ok'),
-       ($1,$20,$21,$22,$5,$6,$23,$24,1,1,1,$25,TRUE,1, TRUE,1,1,$10,$11, FALSE,0,0,NULL,NULL,NULL,FALSE, 'ok')`,
+       ($1,$2,$3,$4,$5,$6,$7,$8,1,1,1,$9,'ipfs://bafy-test3-cfg-a',TRUE,1, TRUE,1,1,$10,$11,1,1, FALSE,0,0,NULL,NULL,0,NULL,FALSE, 'ok'),
+       ($1,$12,$13,$14,$5,$6,$15,$16,1,1,1,$17,'ipfs://bafy-test3-cfg-b',TRUE,1, FALSE,0,0,NULL,NULL,0,0, TRUE,1,1,$10,$18,1,$19,TRUE, 'ok'),
+       ($1,$20,$21,$22,$5,$6,$23,$24,1,1,1,$25,'ipfs://bafy-test3-cfg-c',TRUE,1, TRUE,1,1,$10,$11,1,1, FALSE,0,0,NULL,NULL,0,NULL,FALSE, 'ok')`,
     [
       dep.deploymentId,
       COMMUNITY_A, COMMUNITY_KEY_A, INSTALL_A, CONTROLLER_A, PUBLISHER_A,
@@ -2175,8 +2437,8 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
       `INSERT INTO post_revisions (
          deployment_id, community_id, post_id, revision, config_revision,
          block_number, block_hash, tx_hash, tx_index, log_index,
-         manifest_uri, manifest_sha256, hydration_state
-       ) VALUES ($1,$2,$3,1,1,100,$4,$5,0,1,'ipfs://bafy-test3-song-a',$6,'ok')`,
+         manifest_uri, manifest_sha256, rating, hydration_state
+       ) VALUES ($1,$2,$3,1,1,100,$4,$5,0,1,'ipfs://bafy-test3-song-a',$6,'general','ok')`,
       [dep.deploymentId, COMMUNITY_A, SONG_POST_A, bh(100), tx("p3001"), manifestShaSong],
     );
   });
@@ -2229,6 +2491,9 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
       if (url.pathname === "/api/public/community/avatar.jpg") {
         return { status: 200, headers: { "content-type": "image/jpeg" }, body: currentAvatarBytes };
       }
+      if (url.pathname === "/api/public/community/cover.jpg") {
+        return { status: 200, headers: { "content-type": "image/jpeg" }, body: coverJpegV1 };
+      }
       if (url.pathname === `/api/public/posts/${SONG_POST_A}/artwork`) {
         return { status: 200, headers: { "content-type": "image/png" }, body: currentArtworkBytes };
       }
@@ -2236,6 +2501,9 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
         const ids = (url.searchParams.get("ids") ?? "").split(",");
         assert.ok(ids.length <= 32, "Authors request must never exceed 32 IDs");
         assert.ok(url.toString().length <= 2048, "Authors URL must fit within 2048 chars");
+        const longBio = "Singer bio ".repeat(60).trim(); // > 600 chars, valid <= 2000 Unicode code points!
+        const avHash = "a".repeat(64);
+        const cvHash = "b".repeat(64);
         const profiles = ids
           .filter((id) => !(omitAuthorB && id === AUTHOR_B))
           .map((id) => ({
@@ -2244,9 +2512,9 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
             authorId: id,
             revision: emitAuthorsRev,
             displayName: id === AUTHOR_A ? `Artist A rev ${emitAuthorsRev}` : "Artist B",
-            bio: "Singer",
-            avatarRef: `/api/public/authors/${id}/avatar`,
-            coverRef: null,
+            bio: longBio,
+            avatarRef: `/api/public/authors/${id}/media/avatar/${avHash}.png`,
+            coverRef: id === AUTHOR_A ? `/api/public/authors/${id}/media/cover/${cvHash}.png` : null,
           }));
         return {
           status: 200,
@@ -2572,4 +2840,1332 @@ test("Phase 1 PR #2: Discovery poller (eligibility/moderation, moving clock, HTT
     clock: () => fakeNowMs,
   });
   assert.equal(expiredProofPoll.status, "skipped_ineligible");
+});
+
+test("Phase 1 PR #2: Round 2 scanner proof reconciliation, lagging-safe RPC error, concurrent cycles, 65-block anchor linkage & 4444 backfill, and tip-watcher regressions", async (t) => {
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) {
+    t.skip("DATABASE_URL not set");
+    return;
+  }
+  const iso = await openIsolatedTestDatabase(dbUrl);
+  const pool: PgPool = iso.pool;
+  t.after(async () => {
+    await iso.close();
+  });
+
+  const rawRegistry = await readFile(new URL("../config/deployments.v1.json", import.meta.url), "utf8");
+  const registry = parseDeploymentRegistry(rawRegistry);
+  const prod6343 = registry.deployments.find((d): d is AdmittedDeploymentConfig => d.enabled);
+  assert.ok(prod6343);
+
+  const dirCode = "0x608060405200aa01" as Hex;
+  const postsCode = "0x608060405200bb02" as Hex;
+  const depBase = buildSyntheticLowStartDeployment(prod6343, 98n);
+  const dep: AdmittedDeploymentConfig = {
+    ...depBase,
+    directory: { ...depBase.directory, deploymentBlock: 98n, runtimeHash: keccak256(dirCode) },
+    posts: { ...depBase.posts, deploymentBlock: 98n, runtimeHash: keccak256(postsCode) },
+  };
+  await admitDeployment(pool, dep);
+
+  const makeSource = (name: string, group: string) =>
+    new SyntheticChainSource({
+      name,
+      providerGroup: group,
+      chainId: 6343,
+      genesisHash: dep.genesisHash,
+      directoryAddress: dep.directory.address,
+      directoryCode: dirCode,
+      directoryStartBlock: 98n,
+      postsAddress: dep.posts.address,
+      postsCode,
+      postsStartBlock: 98n,
+    });
+  const primary = makeSource("primary-r2", "group-alpha");
+  const secondary = makeSource("secondary-r2", "group-beta");
+
+  const cfg1 = buildCanonicalConfigManifest({
+    chainId: 6343,
+    directory: dep.directory.address,
+    postsContract: dep.posts.address,
+    communityKey: COMMUNITY_KEY_A,
+    communityId: COMMUNITY_A,
+    installationId: INSTALL_A,
+    configurationRevision: 1,
+    controller: CONTROLLER_A,
+    publisher: PUBLISHER_A,
+    origin: ORIGIN_A,
+  });
+  const cfg1Uri = (await computeIpfsUnixfsUri(cfg1.bytes)).uri;
+
+  // PR2-R2 #6 (replaced dirStart after baseline initialization before first scan):
+  const block97: SyntheticBlockSpec = { number: 97n, hash: bh(97), parentHash: bh(96), timestampSec: 1_766_660_097, receipts: [] };
+  const block98Orig: SyntheticBlockSpec = {
+    number: 98n,
+    hash: bh(98),
+    parentHash: bh(97),
+    timestampSec: 1_766_660_098,
+    receipts: [
+      {
+        transactionHash: tx("2980"),
+        blockNumber: 98n,
+        blockHash: bh(98),
+        transactionIndex: 0,
+        status: "success",
+        logs: [
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 0, "CommunityRegistered", { communityId: COMMUNITY_A }, [{ type: "address" }], [CONTROLLER_A]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 1, "CommunityBound", { communityId: COMMUNITY_A, communityKey: COMMUNITY_KEY_A, installationId: INSTALL_A }, [], []),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 2, "OriginConfigured", { communityId: COMMUNITY_A, configurationRevision: 1n }, [{ type: "tuple", components: [{ name: "originSha256", type: "bytes32" }, { name: "revision", type: "uint64" }, { name: "controllerRevision", type: "uint64" }] }], [{ originSha256: sha256Hex(ORIGIN_A), revision: 1n, controllerRevision: 1n }]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 3, "ConfigurationPublished", { communityId: COMMUNITY_A, revision: 1n }, [{ type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }], [CONTROLLER_A, PUBLISHER_A, ZERO_ADDRESS, ZERO_ADDRESS, cfg1.sha256, cfg1Uri]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 4, "ListingChanged", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "bool" }, { type: "bytes32" }], [1n, true, ZERO_BYTES32]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 5, "Web2Verified", { communityId: COMMUNITY_A, verificationRevision: 1n }, [{ type: "tuple", components: [{ name: "originRevision", type: "uint64" }, { name: "controllerRevision", type: "uint64" }, { name: "observedAt", type: "uint64" }, { name: "validUntil", type: "uint64" }, { name: "evidenceSha256", type: "bytes32" }] }], [{ originRevision: 1n, controllerRevision: 1n, observedAt: 1_766_660_000n, validUntil: 1_766_800_000n, evidenceSha256: `0x${"5".repeat(64)}` }]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("2980"), 0, 6, "Web2ProofGenerationAccepted", { communityId: COMMUNITY_A, verificationRevision: 1n }, [{ type: "uint64" }], [1n]),
+        ],
+      },
+    ],
+  };
+  const block99: SyntheticBlockSpec = { number: 99n, hash: bh(99), parentHash: bh(98), timestampSec: 1_766_660_099, receipts: [] };
+  const block100: SyntheticBlockSpec = { number: 100n, hash: bh(100), parentHash: bh(99), timestampSec: 1_766_660_100, receipts: [] };
+  const block101: SyntheticBlockSpec = { number: 101n, hash: bh(101), parentHash: bh(100), timestampSec: 1_766_660_101, receipts: [] };
+  const block102: SyntheticBlockSpec = { number: 102n, hash: bh(102), parentHash: bh(101), timestampSec: 1_766_660_102, receipts: [] };
+  const block103: SyntheticBlockSpec = { number: 103n, hash: bh(103), parentHash: bh(102), timestampSec: 1_766_660_103, receipts: [] };
+
+  for (const s of [primary, secondary]) {
+    s.addBlock(block97, false);
+    s.addBlock(block98Orig, true);
+    s.addUnconfirmedTip(99n, bh(99), bh(98), 1_766_660_099);
+  }
+
+  // Seed orphaned baseline at dirStart with stale hash while scanned_block IS NULL -> MUST freeze with conflicting_proof_baseline!
+  await pool.query(
+    `INSERT INTO proof_authority_baselines (deployment_id, proof_type, verifier, generation, invalidated_at, block_number, block_hash)
+     VALUES ($1,'web2',$2,1,0,98,$3), ($1,'hns',$2,1,0,98,$3)`,
+    [dep.deploymentId, VERIFIER_INIT, bh(98, "d")],
+  );
+  await pool.query(
+    `INSERT INTO proof_authorities (deployment_id, proof_type, verifier, generation, invalidated_at, block_number)
+     VALUES ($1,'web2',$2,1,0,98), ($1,'hns',$2,1,0,98)`,
+    [dep.deploymentId, VERIFIER_INIT],
+  );
+  const replacedStartRes = await syncDeploymentCycle(pool, dep, { primary, secondary });
+  assert.equal(replacedStartRes.status, "frozen");
+  assert.equal(replacedStartRes.freezeReason, "conflicting_proof_baseline");
+  await pool.query(`DELETE FROM proof_authority_baselines WHERE deployment_id = $1`, [dep.deploymentId]);
+  await pool.query(`DELETE FROM proof_authorities WHERE deployment_id = $1`, [dep.deploymentId]);
+  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+
+  // PR2-R2 #2: Identical providers agreeing on earlier web2ValidUntil OR different bound originRevision
+  // vs stored DB state MUST fail closed on idle publication AND block recovery until reconciled!
+  await pool.query(
+    `UPDATE communities SET web2_valid_until = 1766999999 WHERE deployment_id = $1 AND community_id = $2`,
+    [dep.deploymentId, COMMUNITY_A],
+  );
+  const idleProofDrift = await syncDeploymentCycle(pool, dep, { primary, secondary });
+  assert.equal(idleProofDrift.status, "frozen");
+  assert.equal(idleProofDrift.freezeReason, "onchain_state_reconciliation_mismatch");
+  await assert.rejects(
+    () => reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }),
+    (err: unknown) => err instanceof AggregateError && err.code === "onchain_state_reconciliation_mismatch",
+  );
+  // Restore valid_until, then tamper ONLY web2_bound_origin_rev -> STILL rejected on recovery!
+  await pool.query(
+    `UPDATE communities SET web2_valid_until = 1766800000, web2_bound_origin_rev = 99 WHERE deployment_id = $1 AND community_id = $2`,
+    [dep.deploymentId, COMMUNITY_A],
+  );
+  await assert.rejects(
+    () => reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }),
+    (err: unknown) => err instanceof AggregateError && err.code === "onchain_state_reconciliation_mismatch",
+  );
+  await pool.query(
+    `UPDATE communities SET web2_bound_origin_rev = 1 WHERE deployment_id = $1 AND community_id = $2`,
+    [dep.deploymentId, COMMUNITY_A],
+  );
+  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+
+  // Advance cleanly to safe block 102 (tip 103).
+  for (const s of [primary, secondary]) {
+    s.addBlock(block99, true);
+    s.addBlock(block100, true);
+    s.addBlock(block101, true);
+    s.addBlock(block102, true);
+    s.addUnconfirmedTip(103n, bh(103), bh(102), 1_766_660_103);
+  }
+  const sync102 = await syncDeploymentCycle(pool, dep, { primary, secondary });
+  assert.equal(sync102.status, "synced");
+  assert.equal(sync102.servedBlock, 102n);
+
+  // PR2-R2 #5 & Neon #5: Lagging safe tag (100) + transient RPC error at scanned 102 ->
+  // MUST freeze with evidence intact (NO rollback of 101..102!), then recover original 102 cleanly!
+  primary.safeBlockNumber = 100n;
+  secondary.safeBlockNumber = 100n;
+  primary.failHeaderAtBlock = 102n;
+  const lagRpcErr = await syncDeploymentCycle(pool, dep, { primary, secondary });
+  assert.equal(lagRpcErr.status, "frozen");
+  assert.equal(lagRpcErr.freezeReason, "history_source_unavailable");
+  assert.equal(
+    (await pool.query<{ scanned_block: string | null }>(`SELECT scanned_block::text AS scanned_block FROM deployments WHERE deployment_id = $1`, [dep.deploymentId])).rows[0]?.scanned_block,
+    "102",
+    "Transient RPC failure at lagging safe head must NOT roll back canonical blocks 101..102",
+  );
+  primary.failHeaderAtBlock = null;
+  primary.safeBlockNumber = 102n;
+  secondary.safeBlockNumber = 102n;
+  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary });
+  assert.equal(
+    (await pool.query<{ served_block: string | null; freeze_reason: string | null }>(`SELECT served_block::text AS served_block, freeze_reason FROM deployments WHERE deployment_id = $1`, [dep.deploymentId])).rows[0]?.served_block,
+    "102",
+  );
+
+  // PR2-R2 #6: Concurrent same-cursor scanner cycles (102 -> 103) -> one succeeds, one returns stale_worker,
+  // and deployment remains UNFROZEN at 103!
+  for (const s of [primary, secondary]) {
+    s.addBlock(block103, true);
+    s.addUnconfirmedTip(104n, bh(104), bh(103), 1_766_660_104);
+  }
+  const [c1, c2] = await Promise.all([
+    syncDeploymentCycle(pool, dep, { primary, secondary }),
+    syncDeploymentCycle(pool, dep, { primary, secondary }),
+  ]);
+  const statuses = [c1.status, c2.status].sort();
+  assert.ok(
+    statuses.includes("synced") && !statuses.includes("frozen"),
+    `Concurrent same-cursor scans must never freeze deployment (got ${statuses.join(", ")})`,
+  );
+  assert.equal(
+    (await pool.query<{ served_block: string | null; freeze_reason: string | null }>(`SELECT served_block::text AS served_block, freeze_reason FROM deployments WHERE deployment_id = $1`, [dep.deploymentId])).rows[0]?.freeze_reason,
+    null,
+  );
+
+  // PR2-R2 #7 & Neon #4: Build 66 blocks (104..169, safe=168, tip=169) and test:
+  // (a) Disconnected 65-block gap (corrupt parentHash at block 135) -> MUST freeze with stale_safe_anchor_mismatch!
+  for (let n = 104; n <= 168; n++) {
+    const blk: SyntheticBlockSpec = {
+      number: BigInt(n),
+      hash: bh(n),
+      parentHash: bh(n - 1),
+      timestampSec: 1_766_660_000 + n,
+      receipts: [],
+    };
+    primary.addBlock(blk, true);
+    secondary.addBlock(blk, true);
+  }
+  primary.addUnconfirmedTip(169n, bh(169), bh(168), 1_766_660_169);
+  secondary.addUnconfirmedTip(169n, bh(169), bh(168), 1_766_660_169);
+
+  const orig135 = primary.blocks.get(135n)!;
+  const broken135: SyntheticBlockSpec = { ...orig135, parentHash: bh(134, "f") };
+  primary.blocks.set(135n, broken135);
+  secondary.blocks.set(135n, broken135);
+  const disconn65 = await syncDeploymentCycle(pool, dep, { primary, secondary }, { maxBlocksPerCycle: 1n });
+  assert.equal(disconn65.status, "frozen");
+  assert.equal(disconn65.freezeReason, "stale_safe_anchor_mismatch");
+  primary.blocks.set(135n, orig135);
+  secondary.blocks.set(135n, orig135);
+
+  // (b) Single-source MegaETH 4444 pruning ABOVE the capped historical target (primary pruned below 150,
+  //     capped target = 104, live safe anchor = 168) -> recovery + sync succeed via archive secondary!
+  primary.prunedBelowBlock = 150n;
+  await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, { maxBlocksPerCycle: 1n });
+  const cappedPrunedSync = await syncDeploymentCycle(pool, dep, { primary, secondary }, { maxBlocksPerCycle: 1n });
+  assert.equal(cappedPrunedSync.status, "synced");
+  assert.equal(cappedPrunedSync.servedBlock, 105n);
+  assert.equal(cappedPrunedSync.usedArchiveFailover, true);
+  primary.prunedBelowBlock = null;
+
+  // PR2-R2 #8: Tip watcher lagging height regression + overlapping pass suspended across rollback cannot reinstate hold!
+  const twNow = 1_766_660_500_000;
+  primary.latestBlockNumber = 108n;
+  const twOk = await runTipWatcherPass(pool, dep, primary, { nowMs: twNow });
+  assert.equal(twOk.status, "ok");
+  assert.equal(twOk.observedTipBlock, 108n);
+
+  // Lagging provider reports tip 106 after 108 was observed -> MUST refuse renewal (tip_height_regressed)!
+  primary.latestBlockNumber = 106n;
+  const twLag = await runTipWatcherPass(pool, dep, primary, { nowMs: twNow + 5_000 });
+  assert.equal(twLag.status, "stale_pass");
+  assert.equal(twLag.reason, "tip_height_regressed");
+  const twAfterLag = (
+    await pool.query<{ observed_tip_block: string; observed_at_ms: string }>(
+      `SELECT observed_tip_block::text AS observed_tip_block, observed_at_ms::text AS observed_at_ms
+         FROM tip_watcher_state WHERE deployment_id = $1`,
+      [dep.deploymentId],
+    )
+  ).rows[0]!;
+  assert.equal(twAfterLag.observed_tip_block, "108");
+  assert.equal(Number(twAfterLag.observed_at_ms), twNow, "Lagging tip regression must not renew freshness");
+
+  // Overlapping tip watcher pass suspended across a reconciliation_version bump (e.g. rollback/recovery)
+  // carrying an adverse ListingChanged(false) log MUST NOT reinstate an orphan hold!
+  const delistLog109 = encodeDirLog(
+    dep.directory.address, 109n, bh(109), tx("2109"), 0, 0,
+    "ListingChanged",
+    { communityId: COMMUNITY_A },
+    [{ type: "uint64" }, { type: "bool" }, { type: "bytes32" }],
+    [2n, false, ZERO_BYTES32],
+  );
+  primary.blocks.set(109n, {
+    number: 109n,
+    hash: bh(109),
+    parentHash: bh(108),
+    timestampSec: 1_766_660_109,
+    receipts: [{ transactionHash: tx("2109"), blockNumber: 109n, blockHash: bh(109), transactionIndex: 0, status: "success", logs: [delistLog109] }],
+  });
+  primary.latestBlockNumber = 109n;
+  let bumpedDuringTw = false;
+  primary.onGetLogsHook = async () => {
+    if (!bumpedDuringTw) {
+      bumpedDuringTw = true;
+      // Simulate rollback/recovery advancing reconciliation_version while watcher is suspended.
+      await pool.query(
+        `UPDATE deployments SET reconciliation_version = reconciliation_version + 1 WHERE deployment_id = $1`,
+        [dep.deploymentId],
+      );
+    }
+  };
+  const suspendedTw = await runTipWatcherPass(pool, dep, primary, { nowMs: twNow + 6_000 });
+  primary.onGetLogsHook = null;
+  assert.equal(suspendedTw.status, "stale_pass");
+  assert.equal(
+    (await pool.query(`SELECT 1 FROM adverse_holds WHERE deployment_id = $1 AND cleared_at IS NULL`, [dep.deploymentId])).rowCount,
+    0,
+    "Suspended watcher pass across reconciliation_version change must NOT reinstate orphan hold",
+  );
+});
+
+test("Phase 1 PR #2: Round 2 numeric 11-rev config repair, video offset isolation, non-starving hydration, concurrent song+video, post-lock discovery expiry, malformed binding, ordered profiles, artwork & deadlock freedom", async (t) => {
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) {
+    t.skip("DATABASE_URL not set");
+    return;
+  }
+  const iso = await openIsolatedTestDatabase(dbUrl);
+  const pool: PgPool = iso.pool;
+  t.after(async () => {
+    await iso.close();
+  });
+
+  const rawRegistry = await readFile(new URL("../config/deployments.v1.json", import.meta.url), "utf8");
+  const registry = parseDeploymentRegistry(rawRegistry);
+  const prod6343 = registry.deployments.find((d): d is AdmittedDeploymentConfig => d.enabled);
+  assert.ok(prod6343);
+  const dep = buildSyntheticLowStartDeployment(prod6343, 98n);
+  await admitDeployment(pool, dep);
+
+  let fakeNowMs = 1_766_660_600_000;
+  const NOW_SEC = Math.floor(fakeNowMs / 1000);
+  const gatewayOrigin = "https://ipfs.filebase.io";
+
+  await pool.query(
+    `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+     VALUES ($1, 100, $2, $3, $4, TRUE), ($1, 101, $5, $2, $6, TRUE)`,
+    [dep.deploymentId, bh(100), ZERO_BYTES32, NOW_SEC - 20, bh(101), NOW_SEC - 10],
+  );
+  await pool.query(
+    `UPDATE deployments
+        SET scanned_block = 101, scanned_block_hash = $2,
+            reconciled_block = 101, reconciled_block_hash = $2, reconciled_block_ts = $3,
+            served_block = 101, served_block_hash = $2, served_block_ts = $3
+      WHERE deployment_id = $1`,
+    [dep.deploymentId, bh(101), NOW_SEC - 10],
+  );
+  await pool.query(
+    `UPDATE tip_watcher_state
+        SET observed_tip_block = 101, observed_tip_hash = $2, covered_from_block = 98,
+            last_ok_at = to_timestamp($3::double precision), observed_at_ms = $4, last_error = NULL
+      WHERE deployment_id = $1`,
+    [dep.deploymentId, bh(101), (fakeNowMs - 2_000) / 1000, fakeNowMs - 2_000],
+  );
+  await pool.query(
+    `INSERT INTO proof_authorities (deployment_id, proof_type, verifier, generation, invalidated_at, block_number)
+     VALUES ($1,'web2',$2,1,0,98), ($1,'hns',$2,1,0,98)`,
+    [dep.deploymentId, VERIFIER_INIT],
+  );
+
+  // 1. PR2-R2 #3: 11-revision config history testing numeric ordering (1, 2, ..., 10, 11 vs text 1, 10, 11, 2)!
+  //    Rev 1..2 use PUBLISHER_A & PUBLISHER_B; rev 3 is initially 'missing'; rev 10 (PUBLISHER_C) revokes PUBLISHER_B
+  //    (first seen at rev 2!), rev 11 carries it forward. Late repair of rev 3 MUST keep rev 10 & 11 'ok'!
+  const cfgBytesByRev = new Map<number, { bytes: Buffer; sha: Hex; uri: string; pub: Address }>();
+  const revPublishers = (rev: number): Address => (rev === 1 ? PUBLISHER_A : rev <= 9 ? PUBLISHER_B : PUBLISHER_C);
+  for (let r = 1; r <= 11; r++) {
+    const pub = revPublishers(r);
+    const revoc = r >= 10 ? [{ postsContract: dep.posts.address, publisher: PUBLISHER_B, fromBlock: "100" }] : [];
+    const built = buildCanonicalConfigManifest({
+      chainId: 6343,
+      directory: dep.directory.address,
+      postsContract: dep.posts.address,
+      communityKey: COMMUNITY_KEY_A,
+      communityId: COMMUNITY_A,
+      installationId: INSTALL_A,
+      configurationRevision: r,
+      controller: CONTROLLER_A,
+      publisher: pub,
+      origin: ORIGIN_A,
+      revocations: revoc,
+    });
+    cfgBytesByRev.set(r, { bytes: built.bytes, sha: built.sha256, uri: (await computeIpfsUnixfsUri(built.bytes)).uri, pub });
+  }
+  const cfg11 = cfgBytesByRev.get(11)!;
+  await pool.query(
+    `INSERT INTO communities (
+       deployment_id, community_id, community_key, installation_id, controller, publisher,
+       origin_url, origin_sha256, origin_revision, controller_revision, config_revision, config_sha256, config_uri,
+       listed_at_block, listing_revision,
+       web2_verified_at_block, web2_revision, web2_accepted_gen, web2_observed_at, web2_valid_until,
+       web2_bound_origin_rev, web2_bound_controller_rev,
+       hns_verified_at_block, hns_revision, hns_accepted_gen, hns_observed_at, hns_valid_until,
+       hns_bound_controller_rev, hns_registry, hns_registry_valid,
+       policy_state
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,1,11,$9,$10,TRUE,1, TRUE,1,1,$11,$12,1,1, FALSE,0,0,NULL,NULL,0,NULL,FALSE, 'pending')`,
+    [
+      dep.deploymentId, COMMUNITY_A, COMMUNITY_KEY_A, INSTALL_A, CONTROLLER_A, PUBLISHER_C,
+      ORIGIN_A, sha256Hex(ORIGIN_A), cfg11.sha, cfg11.uri, NOW_SEC - 100, NOW_SEC + 86_400,
+    ],
+  );
+  for (let r = 1; r <= 11; r++) {
+    const info = cfgBytesByRev.get(r)!;
+    const txHash = tx(`c110${r.toString(16).padStart(2, "0")}`);
+    const rawLog = encodeDirLog(
+      dep.directory.address, 100n, bh(100), txHash, r, 0,
+      "ConfigurationPublished",
+      { communityId: COMMUNITY_A, revision: BigInt(r) },
+      [{ type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }],
+      [CONTROLLER_A, info.pub, ZERO_ADDRESS, ZERO_ADDRESS, info.sha, info.uri],
+    );
+    await pool.query(
+      `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex, canonical)
+       VALUES ($1,$2,$3,$4,0,100,$5,$6,$7,$8::jsonb,$9,TRUE)`,
+      [dep.deploymentId, dep.directory.address, bh(100), txHash, ZERO_BYTES32, r, rawLog.topics[0]!, JSON.stringify(rawLog.topics), rawLog.data],
+    );
+    const isMissing = r === 3;
+    await pool.query(
+      `INSERT INTO config_revisions (
+         deployment_id, community_id, config_revision, block_number, block_hash, tx_hash,
+         tx_index, log_index, publisher, controller, origin_url, origin_sha256,
+         origin_revision, controller_revision, manifest_uri, manifest_sha256,
+         raw_manifest_bytes, verified_revocations_json, validation_state
+       ) VALUES ($1,$2,$3,100,$4,$5,$6,0,$7,$8,$9,$10,1,1,$11,$12,$13,$14::jsonb,$15)`,
+      [
+        dep.deploymentId, COMMUNITY_A, r, bh(100), txHash, r, info.pub, CONTROLLER_A,
+        ORIGIN_A, sha256Hex(ORIGIN_A), info.uri, info.sha,
+        isMissing ? null : info.bytes,
+        isMissing ? null : JSON.stringify(r >= 10 ? [`${PUBLISHER_B.toLowerCase()}:100`] : []),
+        isMissing ? "missing" : "ok",
+      ],
+    );
+    if (!isMissing && r >= 10) {
+      await pool.query(
+        `INSERT INTO publisher_revocations (deployment_id, community_id, posts_address, publisher, from_block, authorized_config_rev)
+         VALUES ($1,$2,$3,$4,100,$5)`,
+        [dep.deploymentId, COMMUNITY_A, dep.posts.address, PUBLISHER_B.toLowerCase(), r],
+      );
+    }
+  }
+  const fenceVer = BigInt((await pool.query<{ reconciliation_version: string }>(`SELECT reconciliation_version FROM deployments WHERE deployment_id = $1`, [dep.deploymentId])).rows[0]!.reconciliation_version);
+  const repairRev3 = await commitFencedConfigHydration(pool, {
+    deploymentId: dep.deploymentId,
+    expectedReconciliationVersion: fenceVer,
+    expectedBlockHash: bh(100),
+    expectedTxHash: tx("c11003"),
+    expectedLogIndex: 0,
+    communityId: COMMUNITY_A,
+    configRevision: 3n,
+    originUrl: ORIGIN_A,
+    rawManifestBytes: cfgBytesByRev.get(3)!.bytes,
+    validationState: "ok",
+    revocations: [],
+  });
+  assert.equal(repairRev3.applied, true);
+  assert.equal(repairRev3.policyState, "ok", "Numeric config ordering must keep rev 10 & 11 valid after repairing rev 3");
+  const rev10State = (await pool.query<{ validation_state: string }>(`SELECT validation_state FROM config_revisions WHERE deployment_id = $1 AND community_id = $2 AND config_revision = 10`, [dep.deploymentId, COMMUNITY_A])).rows[0]?.validation_state;
+  assert.equal(rev10State, "ok");
+
+  // Also test dropped cutoff (later rev omits earlier revocation) AND revoking a never-authorized publisher!
+  const neverPub = `0x${"4".repeat(40)}` as Address;
+  await pool.query(
+    `INSERT INTO communities (
+       deployment_id, community_id, community_key, installation_id, controller, publisher,
+       origin_url, origin_sha256, origin_revision, controller_revision, config_revision, config_sha256, config_uri,
+       listed_at_block, listing_revision,
+       web2_verified_at_block, web2_revision, web2_accepted_gen, web2_observed_at, web2_valid_until,
+       web2_bound_origin_rev, web2_bound_controller_rev,
+       hns_verified_at_block, hns_revision, hns_accepted_gen, hns_observed_at, hns_valid_until,
+       hns_bound_controller_rev, hns_registry, hns_registry_valid,
+       policy_state
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,1,4,$9,'ipfs://bafy-b4',TRUE,1, TRUE,1,1,$10,$11,1,1, FALSE,0,0,NULL,NULL,0,NULL,FALSE, 'pending')`,
+    [
+      dep.deploymentId, COMMUNITY_B, COMMUNITY_KEY_B, INSTALL_B, CONTROLLER_A, PUBLISHER_B,
+      ORIGIN_B, sha256Hex(ORIGIN_B), cfg11.sha, NOW_SEC - 100, NOW_SEC + 86_400,
+    ],
+  );
+  const seedCommBCfg = async (rev: number, pub: Address, valState: "ok" | "missing", rawBytes: Buffer, revocs: readonly { publisher: Address; fromBlock: bigint }[]) => {
+    const txh = tx(`cb0${rev.toString(16)}`);
+    const sha = sha256Hex(rawBytes);
+    const lg = encodeDirLog(dep.directory.address, 100n, bh(100), txh, 20 + rev, 0, "ConfigurationPublished", { communityId: COMMUNITY_B, revision: BigInt(rev) }, [{ type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }], [CONTROLLER_A, pub, ZERO_ADDRESS, ZERO_ADDRESS, sha, `ipfs://bafy-cb-${rev}`]);
+    await pool.query(
+      `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex, canonical)
+       VALUES ($1,$2,$3,$4,0,100,$5,$6,$7,$8::jsonb,$9,TRUE)`,
+      [dep.deploymentId, dep.directory.address, bh(100), txh, ZERO_BYTES32, 20 + rev, lg.topics[0]!, JSON.stringify(lg.topics), lg.data],
+    );
+    await pool.query(
+      `INSERT INTO config_revisions (
+         deployment_id, community_id, config_revision, block_number, block_hash, tx_hash,
+         tx_index, log_index, publisher, controller, origin_url, origin_sha256,
+         origin_revision, controller_revision, manifest_uri, manifest_sha256,
+         raw_manifest_bytes, verified_revocations_json, validation_state
+       ) VALUES ($1,$2,$3,100,$4,$5,$6,0,$7,$8,$9,$10,1,1,$11,$12,$13,$14::jsonb,$15)`,
+      [
+        dep.deploymentId, COMMUNITY_B, rev, bh(100), txh, 20 + rev, pub, CONTROLLER_A,
+        ORIGIN_B, sha256Hex(ORIGIN_B), `ipfs://bafy-cb-${rev}`, sha,
+        valState === "ok" ? rawBytes : null,
+        valState === "ok" ? JSON.stringify(revocs.map((x) => `${x.publisher.toLowerCase()}:${x.fromBlock}`)) : null,
+        valState,
+      ],
+    );
+    for (const rv of revocs) {
+      await pool.query(
+        `INSERT INTO publisher_revocations (deployment_id, community_id, posts_address, publisher, from_block, authorized_config_rev)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [dep.deploymentId, COMMUNITY_B, dep.posts.address, rv.publisher.toLowerCase(), rv.fromBlock.toString(), rev],
+      );
+    }
+    return txh;
+  };
+  await seedCommBCfg(1, PUBLISHER_A, "ok", Buffer.from("cb1"), []);
+  const txCb2 = await seedCommBCfg(2, PUBLISHER_B, "missing", Buffer.from("cb2"), []);
+  await seedCommBCfg(3, PUBLISHER_B, "ok", Buffer.from("cb3"), []); // drops rev 2's cutoff!
+  // Repair rev 2 with a never-authorized publisher -> MUST be marked 'invalid'!
+  const txCb2Never = await seedCommBCfg(4, PUBLISHER_B, "missing", Buffer.from("cb4"), []);
+  const invNeverRes = await commitFencedConfigHydration(pool, {
+    deploymentId: dep.deploymentId,
+    expectedReconciliationVersion: fenceVer,
+    expectedBlockHash: bh(100),
+    expectedTxHash: txCb2Never,
+    expectedLogIndex: 0,
+    communityId: COMMUNITY_B,
+    configRevision: 4n,
+    originUrl: ORIGIN_B,
+    rawManifestBytes: Buffer.from("cb4"),
+    validationState: "ok",
+    revocations: [{ publisher: neverPub, fromBlock: 100n }],
+  });
+  assert.equal(invNeverRes.applied, true);
+  assert.equal(
+    (await pool.query<{ validation_state: string }>(`SELECT validation_state FROM config_revisions WHERE deployment_id = $1 AND community_id = $2 AND config_revision = 4`, [dep.deploymentId, COMMUNITY_B])).rows[0]?.validation_state,
+    "invalid",
+    "Revoking a never-authorized publisher must mark config invalid",
+  );
+  // Now repair rev 2 introducing legitimate revocation of PUBLISHER_A -> rev 3 (which dropped it) MUST become 'invalid'!
+  await commitFencedConfigHydration(pool, {
+    deploymentId: dep.deploymentId,
+    expectedReconciliationVersion: fenceVer,
+    expectedBlockHash: bh(100),
+    expectedTxHash: txCb2,
+    expectedLogIndex: 0,
+    communityId: COMMUNITY_B,
+    configRevision: 2n,
+    originUrl: ORIGIN_B,
+    rawManifestBytes: Buffer.from("cb2"),
+    validationState: "ok",
+    revocations: [{ publisher: PUBLISHER_A, fromBlock: 100n }],
+  });
+  assert.equal(
+    (await pool.query<{ validation_state: string }>(`SELECT validation_state FROM config_revisions WHERE deployment_id = $1 AND community_id = $2 AND config_revision = 3`, [dep.deploymentId, COMMUNITY_B])).rows[0]?.validation_state,
+    "invalid",
+    "Later config dropping an earlier revocation cutoff must be invalidated on late repair",
+  );
+
+  // 2. PR2-R2 #4, #12, #13, #14 & Neon #2:
+  //    - Video startSample = 2147483648 / 3000000000 rejected cleanly without crashing batch, while a valid
+  //      song in COMMUNITY_C completes in the SAME pass!
+  //    - Concurrent first hydration of song + referencing video promotes BOTH cleanly (PR2-R2 #13)!
+  //    - Late 'missing' cannot downgrade 'ok', and stale branch deferral cannot defer replacement branch (PR2-R2 #12)!
+  //    - Permanently missing prefix of 9 configs / 17 songs never starves later reachable items or videos (PR2-R2 #14)!
+  const mp3Bytes = buildSyntheticMp3(48_000, 1000); // 1,152,000 samples (24s)
+  const mp3Uri = (await computeIpfsUnixfsUri(mp3Bytes)).uri;
+  const mp3Sha = sha256Hex(mp3Bytes);
+  const mp4Bytes = buildValidMp4(720, 1280);
+  const mp4Uri = (await computeIpfsUnixfsUri(mp4Bytes)).uri;
+  const mp4Sha = sha256Hex(mp4Bytes);
+
+  const cfgC1 = buildCanonicalConfigManifest({
+    chainId: 6343,
+    directory: dep.directory.address,
+    postsContract: dep.posts.address,
+    communityKey: COMMUNITY_KEY_C,
+    communityId: COMMUNITY_C,
+    installationId: INSTALL_C,
+    configurationRevision: 1,
+    controller: CONTROLLER_A,
+    publisher: PUBLISHER_A,
+    origin: ORIGIN_C,
+    catalogPolicy: false,
+  });
+  const cfgC1Uri = (await computeIpfsUnixfsUri(cfgC1.bytes)).uri;
+  const parsedCfgC1 = JSON.parse(cfgC1.bytes.toString("utf8")) as Record<string, unknown>;
+  await pool.query(
+    `INSERT INTO communities (
+       deployment_id, community_id, community_key, installation_id, controller, publisher,
+       origin_url, origin_sha256, origin_revision, controller_revision, config_revision, config_sha256, config_uri,
+       listed_at_block, listing_revision,
+       web2_verified_at_block, web2_revision, web2_accepted_gen, web2_observed_at, web2_valid_until,
+       web2_bound_origin_rev, web2_bound_controller_rev,
+       hns_verified_at_block, hns_revision, hns_accepted_gen, hns_observed_at, hns_valid_until,
+       hns_bound_controller_rev, hns_registry, hns_registry_valid,
+       policy_state
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,1,1,$9,$10,TRUE,1, TRUE,1,1,$11,$12,1,1, FALSE,0,0,NULL,NULL,0,NULL,FALSE, 'ok')`,
+    [dep.deploymentId, COMMUNITY_C, COMMUNITY_KEY_C, INSTALL_C, CONTROLLER_A, PUBLISHER_A, ORIGIN_C, sha256Hex(ORIGIN_C), cfgC1.sha256, cfgC1Uri, NOW_SEC - 100, NOW_SEC + 86_400],
+  );
+  await pool.query(
+    `INSERT INTO config_revisions (
+       deployment_id, community_id, config_revision, block_number, block_hash, tx_hash,
+       tx_index, log_index, publisher, controller, origin_url, origin_sha256,
+       origin_revision, controller_revision, manifest_uri, manifest_sha256,
+       raw_manifest_bytes, parsed_manifest_json, verified_revocations_json, validation_state
+     ) VALUES ($1,$2,1,100,$3,$4,50,0,$5,$6,$7,$8,1,1,$9,$10,$11,$12::jsonb,'[]'::jsonb,'ok')`,
+    [dep.deploymentId, COMMUNITY_C, bh(100), tx("cc01"), PUBLISHER_A, CONTROLLER_A, ORIGIN_C, sha256Hex(ORIGIN_C), cfgC1Uri, cfgC1.sha256, cfgC1.bytes, JSON.stringify(parsedCfgC1)],
+  );
+
+  // Also ensure COMMUNITY_A rev 1 has parsed_manifest_json so songs under COMMUNITY_A can hydrate.
+  const cfgA1Parsed = JSON.parse(cfgBytesByRev.get(1)!.bytes.toString("utf8")) as Record<string, unknown>;
+  await pool.query(
+    `UPDATE config_revisions SET parsed_manifest_json = $3::jsonb
+      WHERE deployment_id = $1 AND community_id = $2 AND config_revision = 1`,
+    [dep.deploymentId, COMMUNITY_A, JSON.stringify(cfgA1Parsed)],
+  );
+
+  const songCGood = {
+    schema: "pirate.community-post/4",
+    chainId: 6343,
+    postsContract: dep.posts.address,
+    communityId: COMMUNITY_C,
+    postId: SONG_POST_B,
+    authorId: AUTHOR_A,
+    kind: 0,
+    revision: 1,
+    configurationRevision: 1,
+    rating: "general",
+    language: "en",
+    title: "Valid Song C",
+    artist: "Artist C",
+    allowsDerivatives: true,
+    admissionPolicy: { version: UNREGISTERED_OWNER_POLICY_VERSION, sha256: UNREGISTERED_OWNER_POLICY_HASH },
+    audio: { uri: mp3Uri, sha256: mp3Sha, byteLength: mp3Bytes.byteLength, mediaType: "audio/mpeg", durationMs: 24_000 },
+    lyrics: null,
+  };
+  const songCGoodBytes = Buffer.from(canonicalJson(songCGood), "utf8");
+  const songCGoodSha = sha256Hex(songCGoodBytes);
+  const songCGoodUri = (await computeIpfsUnixfsUri(songCGoodBytes)).uri;
+
+  // Adversarial video with startSample = 3_000_000_000 (> 32-bit INTEGER max AND > 15-min song max)!
+  const badVidDoc = {
+    chainId: 6343,
+    postsContract: dep.posts.address,
+    communityId: COMMUNITY_A,
+    postId: VIDEO_POST_1,
+    authorId: AUTHOR_A,
+    kind: 1,
+    revision: 1,
+    configurationRevision: 1,
+    schema: "pirate.community-video/1",
+    visibility: "public",
+    video: { uri: mp4Uri, byteLength: mp4Bytes.byteLength, sha256: mp4Sha, mediaType: "video/mp4" },
+    song: {
+      postId: SONG_POST_A,
+      manifestSha256: songCGoodSha,
+      revision: 1,
+      audioSha256: mp3Sha,
+      startSample: 3_000_000_000,
+      durationSamples: 288_000,
+      sampleRate: 48_000,
+    },
+    clip: "song",
+    referenceId: null,
+  };
+  const badVidBytes = Buffer.from(canonicalJson(badVidDoc), "utf8");
+  const badVidSha = sha256Hex(badVidBytes);
+  const badVidUri = (await computeIpfsUnixfsUri(badVidBytes)).uri;
+
+  const seedPendingPost = async (opts: {
+    communityId: Hex;
+    postId: Hex;
+    kind: "song" | "video";
+    txHash: Hex;
+    logIdx: number;
+    uri: string;
+    sha: Hex;
+  }) => {
+    const rawLog = encodePostsLog(dep.posts.address, 100n, bh(100), opts.txHash, 60 + opts.logIdx, opts.logIdx, {
+      communityId: opts.communityId,
+      postId: opts.postId,
+      authorId: AUTHOR_A,
+      kindCode: opts.kind === "song" ? 0 : 1,
+      revision: 1n,
+      configurationRevision: 1n,
+      manifestSha256: opts.sha,
+      manifestUri: opts.uri,
+    });
+    await pool.query(
+      `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex, canonical)
+       VALUES ($1,$2,$3,$4,$5,100,$6,$7,$8,$9::jsonb,$10,TRUE)`,
+      [dep.deploymentId, dep.posts.address, bh(100), opts.txHash, opts.logIdx, ZERO_BYTES32, 60 + opts.logIdx, rawLog.topics[0]!, JSON.stringify(rawLog.topics), rawLog.data],
+    );
+    await withTransaction(pool, async (client) => {
+      await client.query(
+        `INSERT INTO posts (
+           deployment_id, community_id, post_id, song_key, author_id, kind,
+           chain_latest_rev, displayed_rev, recovery_state, first_block_number, first_tx_index, first_log_index, first_block_ts
+         ) VALUES ($1,$2,$3,$4,$5,$6,1,NULL,'pending',100,$7,$8,$9)`,
+        [
+          dep.deploymentId, opts.communityId, opts.postId,
+          opts.kind === "song" ? songKeyOf({ chainId: 6343, posts: dep.posts.address, communityId: opts.communityId, postId: opts.postId }) : null,
+          AUTHOR_A, opts.kind, 60 + opts.logIdx, opts.logIdx, NOW_SEC - 20,
+        ],
+      );
+      await client.query(
+        `INSERT INTO post_revisions (
+           deployment_id, community_id, post_id, revision, config_revision,
+           block_number, block_hash, tx_hash, tx_index, log_index,
+           manifest_uri, manifest_sha256, hydration_state
+         ) VALUES ($1,$2,$3,1,1,100,$4,$5,$6,$7,$8,$9,'pending')`,
+        [dep.deploymentId, opts.communityId, opts.postId, bh(100), opts.txHash, 60 + opts.logIdx, opts.logIdx, opts.uri, opts.sha],
+      );
+      await client.query(
+        `INSERT INTO projection_applied_events (
+           deployment_id, contract_address, block_hash, tx_hash, log_index,
+           block_number, tx_index, event_kind, community_id, target_id, effect_json, reconciliation_version
+         ) VALUES ($1,$2,$3,$4,$5,100,$6,'post_revision_applied',$7,$8,'{"revision":"1"}'::jsonb,$9)`,
+        [dep.deploymentId, dep.posts.address, bh(100), opts.txHash, opts.logIdx, 60 + opts.logIdx, opts.communityId, opts.postId, fenceVer.toString()],
+      );
+    });
+  };
+  await seedPendingPost({ communityId: COMMUNITY_A, postId: VIDEO_POST_1, kind: "video", txHash: tx("bad01"), logIdx: 1, uri: badVidUri, sha: badVidSha });
+  await seedPendingPost({ communityId: COMMUNITY_C, postId: SONG_POST_B, kind: "song", txHash: tx("0c5c1"), logIdx: 2, uri: songCGoodUri, sha: songCGoodSha });
+
+  // Also verify boundary 2^31 (2_147_483_648) is rejected cleanly by parseAndVerifyVideoManifestImmutable (PR2-R2 #4)!
+  const edgeOffsetDoc = { ...badVidDoc, song: { ...badVidDoc.song, startSample: 2_147_483_648 } };
+  const edgeOffsetBytes = Buffer.from(canonicalJson(edgeOffsetDoc), "utf8");
+  const edgeOffsetRes = parseAndVerifyVideoManifestImmutable(edgeOffsetBytes, {
+    chainId: 6343,
+    postsContract: dep.posts.address,
+    communityId: COMMUNITY_A,
+    postId: VIDEO_POST_1,
+    authorId: AUTHOR_A,
+    revision: 1n,
+    configurationRevision: 1n,
+    manifestSha256: sha256Hex(edgeOffsetBytes),
+    manifestUri: (await computeIpfsUnixfsUri(edgeOffsetBytes)).uri,
+  });
+  assert.equal(edgeOffsetRes.kind, "suppressed");
+
+  const blobMap = new Map<string, Uint8Array>([
+    [`/ipfs/${mp3Uri.slice(7)}`, mp3Bytes],
+    [`/ipfs/${mp4Uri.slice(7)}`, mp4Bytes],
+    [`/ipfs/${songCGoodUri.slice(7)}`, songCGoodBytes],
+    [`/ipfs/${badVidUri.slice(7)}`, badVidBytes],
+  ]);
+  const ipfsEgress = createEgressClient({
+    lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+    transport: async ({ url }): Promise<EgressResponse> => {
+      const b = blobMap.get(url.pathname);
+      if (!b) return { status: 404, headers: {}, body: new Uint8Array() };
+      return { status: 200, headers: { "content-type": "application/octet-stream" }, body: b };
+    },
+  });
+  const blobStore = createMemoryBlobStorage();
+  const hydrOut = await hydratePendingPostRevisions(pool, {
+    deploymentId: dep.deploymentId,
+    egress: ipfsEgress,
+    blobStore,
+    gatewayOrigins: [gatewayOrigin],
+    clock: () => fakeNowMs,
+  });
+  assert.equal(hydrOut.invalidOrSuppressed, 1, "Out-of-range video startSample must be suppressed without aborting pass");
+  assert.equal(hydrOut.hydrated, 1, "Valid song in another community must still complete in the same pass");
+
+  // PR2-R2 #12: Late 'missing' cannot overwrite 'ok', and stale-branch deferPostHydrationRetry is fenced!
+  const lateMiss = await commitFencedHydration(pool, {
+    deploymentId: dep.deploymentId,
+    expectedReconciliationVersion: fenceVer,
+    expectedBlockHash: bh(100),
+    expectedTxHash: tx("0c5c1"),
+    expectedLogIndex: 2,
+    communityId: COMMUNITY_C,
+    postId: SONG_POST_B,
+    revision: 1n,
+    hydrationState: "missing",
+    hydrationReason: "late_timeout",
+    retryAfterMs: fakeNowMs + 15_000,
+  });
+  assert.equal(lateMiss.applied, false, "Late missing result must NOT overwrite already-hydrated song");
+  const staleDefer = await deferPostHydrationRetry(pool, {
+    deploymentId: dep.deploymentId,
+    expectedReconciliationVersion: fenceVer + 99n,
+    expectedBlockHash: bh(100),
+    expectedTxHash: tx("0c5c1"),
+    expectedLogIndex: 2,
+    communityId: COMMUNITY_C,
+    postId: SONG_POST_B,
+    revision: 1n,
+    retryAfterMs: fakeNowMs + 60_000,
+    lastError: "stale_branch_error",
+  });
+  assert.equal(staleDefer.deferred, false, "Stale-version deferral must not affect replacement branch");
+
+  // PR2-R2 #13: Concurrent first hydration of song + referencing video MUST promote BOTH without stranding!
+  const concSongId = `0x${"d".repeat(63)}1` as Hex;
+  const concVidUuid = "770e8400-e29b-41d4-a716-446655440099";
+  const concVidId = videoPostIdOf(COMMUNITY_C, concVidUuid);
+  const concSongSha = `0x${"d".repeat(63)}2` as Hex;
+  const concVidSha = `0x${"d".repeat(63)}3` as Hex;
+  await seedPendingPost({ communityId: COMMUNITY_C, postId: concSongId, kind: "song", txHash: tx("c50a1"), logIdx: 3, uri: "ipfs://bafy-csong", sha: concSongSha });
+  await seedPendingPost({ communityId: COMMUNITY_C, postId: concVidId, kind: "video", txHash: tx("c50b1"), logIdx: 4, uri: "ipfs://bafy-cvid", sha: concVidSha });
+  await Promise.all([
+    commitFencedHydration(pool, {
+      deploymentId: dep.deploymentId,
+      expectedReconciliationVersion: fenceVer,
+      expectedBlockHash: bh(100),
+      expectedTxHash: tx("c50a1"),
+      expectedLogIndex: 3,
+      communityId: COMMUNITY_C,
+      postId: concSongId,
+      revision: 1n,
+      hydrationState: "ok",
+      hydrationReason: null,
+      schemaName: "pirate.community-post/4",
+      rating: "general",
+      language: "en",
+      originalTitle: "Concurrent Backing Song",
+      audioDurationSamples48k: 1_152_000,
+      allowsDerivatives: true,
+      blobs: [
+        { ownerKind: "audio", ownerId: concSongId, ownerRev: 1n, storageKey: mp3Sha, sha256: mp3Sha, cid: null, mediaType: "audio/mpeg", byteLength: mp3Bytes.byteLength, storagePath: "mem://mp3" },
+      ],
+    }),
+    commitFencedHydration(pool, {
+      deploymentId: dep.deploymentId,
+      expectedReconciliationVersion: fenceVer,
+      expectedBlockHash: bh(100),
+      expectedTxHash: tx("c50b1"),
+      expectedLogIndex: 4,
+      communityId: COMMUNITY_C,
+      postId: concVidId,
+      revision: 1n,
+      hydrationState: "ok",
+      hydrationReason: null,
+      schemaName: "pirate.community-video/1",
+      backingSongPostId: concSongId,
+      backingSongRev: 1n,
+      backingSongManifestSha256: concSongSha,
+      backingAudioSha256: mp3Sha,
+      backingStartSample: 0,
+      backingDurationSamples: 288_000,
+    }),
+  ]);
+  const concVidState = (await pool.query<{ displayed_rev: string | null; recovery_state: string }>(`SELECT displayed_rev::text AS displayed_rev, recovery_state FROM posts WHERE deployment_id = $1 AND post_id = $2`, [dep.deploymentId, concVidId])).rows[0]!;
+  assert.equal(concVidState.displayed_rev, "1", "Concurrent first hydration must promote valid video without stranding");
+  assert.equal(concVidState.recovery_state, "ok");
+
+  // PR2-R2 #14: Permanently missing prefix of 4 songs (exceeding maxPerCommunity=2) + later reachable song + untouched video ->
+  // across slow passes (clock jumps > backoff!), BOTH the reachable song AND the untouched video hydrate without starvation!
+  for (let i = 1; i <= 4; i++) {
+    await seedPendingPost({
+      communityId: COMMUNITY_C,
+      postId: `0x${"e".repeat(62)}${i.toString(16).padStart(2, "0")}` as Hex,
+      kind: "song",
+      txHash: tx(`a155${i.toString(16).padStart(2, "0")}`),
+      logIdx: 10 + i,
+      uri: `ipfs://bafy-missing-song-${i}`,
+      sha: `0x${"e".repeat(62)}${i.toString(16).padStart(2, "0")}` as Hex,
+    });
+  }
+  const reachableSongId = `0x${"e".repeat(62)}05` as Hex;
+  const reachableSongDoc = { ...songCGood, postId: reachableSongId, title: "Reachable After Prefix" };
+  const reachableSongBytes = Buffer.from(canonicalJson(reachableSongDoc), "utf8");
+  const reachableSongSha = sha256Hex(reachableSongBytes);
+  const reachableSongUri = (await computeIpfsUnixfsUri(reachableSongBytes)).uri;
+  blobMap.set(`/ipfs/${reachableSongUri.slice(7)}`, reachableSongBytes);
+  await seedPendingPost({ communityId: COMMUNITY_C, postId: reachableSongId, kind: "song", txHash: tx("a15599"), logIdx: 15, uri: reachableSongUri, sha: reachableSongSha });
+
+  const starvVidId = videoPostIdOf(COMMUNITY_C, "880e8400-e29b-41d4-a716-446655440001");
+  const starvVidDoc = {
+    ...badVidDoc,
+    communityId: COMMUNITY_C,
+    postId: starvVidId,
+    song: { ...badVidDoc.song, postId: SONG_POST_B, manifestSha256: songCGoodSha, startSample: 0 },
+  };
+  const starvVidBytes = Buffer.from(canonicalJson(starvVidDoc), "utf8");
+  const starvVidSha = sha256Hex(starvVidBytes);
+  const starvVidUri = (await computeIpfsUnixfsUri(starvVidBytes)).uri;
+  blobMap.set(`/ipfs/${starvVidUri.slice(7)}`, starvVidBytes);
+  await seedPendingPost({ communityId: COMMUNITY_C, postId: starvVidId, kind: "video", txHash: tx("a155aa"), logIdx: 16, uri: starvVidUri, sha: starvVidSha });
+
+  // Run 3 slow passes (each jumping +30s > 15s backoff, maxPerCommunity=2, limit=3):
+  // Pass 1 attempts 2 missing songs + video (video reserved slot hydrates on pass 1!),
+  // Pass 2 attempts next 2 missing songs, Pass 3 attempts untouched reachableSongId and hydrates it!
+  let totalStarvHydr = 0;
+  for (let p = 0; p < 3; p++) {
+    fakeNowMs += 30_000;
+    const r = await hydratePendingPostRevisions(pool, {
+      deploymentId: dep.deploymentId,
+      egress: ipfsEgress,
+      blobStore,
+      gatewayOrigins: [gatewayOrigin],
+      maxPerCommunity: 2,
+      limit: 3,
+      clock: () => fakeNowMs,
+      retryBackoffMs: 15_000,
+    });
+    totalStarvHydr += r.hydrated;
+  }
+  assert.equal(totalStarvHydr, 2, "Permanently missing prefix must NOT starve later reachable song or untouched video across slow passes");
+
+  // 3. PR2-R2 #9, #10, #11, #16 & Neon #1, #3:
+  //    Discovery post-lock expiry, HTTP 200 malformed binding invalidation vs older reply protection,
+  //    safe-integer profile revision + BOTH out-of-order omission/resurrection orders,
+  //    image per-request reauthorization, shared artwork predicate, and deadlock-free concurrency!
+  const bindingC = {
+    chainId: 6343,
+    directoryAddress: dep.directory.address,
+    postsAddress: dep.posts.address,
+    communityId: COMMUNITY_C,
+    installationId: INSTALL_C,
+    configurationRevision: "1",
+    configurationSha256: cfgC1.sha256,
+    controllerRevision: "1",
+    originRevision: "1",
+    canonicalOrigin: ORIGIN_C,
+  };
+  const featuresC = { study: true, karaoke: true, dance: false, rewards: false, live: false, videos: true };
+  const displayC = {
+    name: "Community C",
+    description: "Desc",
+    lang: "en",
+    dir: "ltr",
+    avatarUrl: "/api/public/community/avatar.jpg",
+    coverUrl: "/api/public/community/cover.jpg",
+    reportUrl: `${ORIGIN_C}/report`,
+  };
+  const artPng = buildValidPng(64, 64, 0x33);
+  const artSha = sha256Hex(artPng);
+  const avJpeg = buildValidJpeg(320, 320, 0x15);
+  const cvJpeg = buildValidJpeg(640, 320, 0x25);
+  let discSnapCount = 0;
+  let discRespVer = 1n;
+  let injectMalformedBinding = false;
+  let failSnapshotResync = false;
+  let injectStaleMalformedVer: bigint | null = null;
+  let overlayArtManifestSha: Hex = songCGoodSha;
+  let overlayItemExpiresAtMs: number | null = null;
+  let artContentType = "image/png";
+  let coverFetched = false;
+  let revokeWeb2AfterAvatar = false;
+  const songKeyC = songKeyOf({ chainId: 6343, posts: dep.posts.address, communityId: COMMUNITY_C, postId: SONG_POST_B });
+
+  const discEgress = createEgressClient({
+    lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+    transport: async ({ url }): Promise<EgressResponse> => {
+      if (url.pathname === "/api/public/community/avatar.jpg") {
+        if (revokeWeb2AfterAvatar) {
+          revokeWeb2AfterAvatar = false;
+          await pool.query(
+            `UPDATE communities SET web2_verified_at_block = FALSE WHERE deployment_id = $1 AND community_id = $2`,
+            [dep.deploymentId, COMMUNITY_C],
+          );
+        }
+        return { status: 200, headers: { "content-type": "image/jpeg" }, body: avJpeg };
+      }
+      if (url.pathname === "/api/public/community/cover.jpg") {
+        coverFetched = true;
+        return { status: 200, headers: { "content-type": "image/jpeg" }, body: cvJpeg };
+      }
+      if (url.pathname === `/api/public/posts/${SONG_POST_B}/artwork`) {
+        return { status: 200, headers: artContentType ? { "content-type": artContentType } : {}, body: artPng };
+      }
+      const mode = url.searchParams.get("mode");
+      if (mode === "snapshot") {
+        if (failSnapshotResync) {
+          return { status: 503, headers: {}, body: new Uint8Array() };
+        }
+        discSnapCount++;
+        discRespVer++;
+        return {
+          status: 200,
+          headers: {},
+          body: Buffer.from(
+            JSON.stringify({
+              schema: "pirate.community-discovery/1",
+              mode: "snapshot",
+              binding: bindingC,
+              generation: GEN_1,
+              snapshotId: `c-snap-${discSnapCount}`,
+              baseSeq: "10",
+              headSeq: "10",
+              compactionFloorSeq: "0",
+              responseVersion: discRespVer.toString(),
+              offset: 0,
+              totalCount: 1,
+              issuedAtMs: fakeNowMs,
+              expiresAtMs: fakeNowMs + 30_000,
+              complete: true,
+              nextCursor: null,
+              features: featuresC,
+              communityDisplay: displayC,
+              posts: [
+                {
+                  postId: SONG_POST_B,
+                  songKey: songKeyC,
+                  kind: "song",
+                  chainRevision: "1",
+                  manifestSha256: overlayArtManifestSha,
+                  visible: true,
+                  withdrawn: false,
+                  lostFiles: false,
+                  catalogState: "published",
+                  titleOverride: null,
+                  artistOverride: null,
+                  hasArtwork: true,
+                  artworkSha256: artSha,
+                  approvedForDisplay: true,
+                  activities: { study: true, karaoke: true, dance: false },
+                  expiresAtMs: overlayItemExpiresAtMs,
+                },
+              ],
+              livePostsComplete: true,
+              livePosts: [],
+              openDrawsComplete: true,
+              openDraws: [],
+            }),
+          ),
+        };
+      }
+      // Delta mode
+      const since = url.searchParams.get("since") ?? "10";
+      if (injectStaleMalformedVer !== null) {
+        const staleVer = injectStaleMalformedVer;
+        injectStaleMalformedVer = null;
+        return {
+          status: 200,
+          headers: {},
+          body: Buffer.from(
+            JSON.stringify({
+              schema: "pirate.community-discovery/1",
+              mode: "delta",
+              binding: { ...bindingC, configurationSha256: "not-hex" },
+              generation: GEN_1,
+              since,
+              seq: since,
+              headSeq: since,
+              compactionFloorSeq: "0",
+              responseVersion: staleVer.toString(),
+              hasMore: false,
+              issuedAtMs: fakeNowMs,
+              expiresAtMs: fakeNowMs + 30_000,
+              features: featuresC,
+              communityDisplay: displayC,
+              events: [],
+              livePostsComplete: true,
+              livePosts: [],
+              openDrawsComplete: true,
+              openDraws: [],
+            }),
+          ),
+        };
+      }
+      discRespVer++;
+      if (injectMalformedBinding) {
+        injectMalformedBinding = false;
+        return {
+          status: 200,
+          headers: {},
+          body: Buffer.from(
+            JSON.stringify({
+              schema: "pirate.community-discovery/1",
+              mode: "delta",
+              binding: { ...bindingC, configurationSha256: "not-a-bytes32-digest" },
+              generation: GEN_1,
+              since,
+              seq: since,
+              headSeq: since,
+              compactionFloorSeq: "0",
+              responseVersion: discRespVer.toString(),
+              hasMore: false,
+              issuedAtMs: fakeNowMs,
+              expiresAtMs: fakeNowMs + 30_000,
+              features: featuresC,
+              communityDisplay: displayC,
+              events: [],
+              livePostsComplete: true,
+              livePosts: [],
+              openDrawsComplete: true,
+              openDraws: [],
+            }),
+          ),
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        body: Buffer.from(
+          JSON.stringify({
+            schema: "pirate.community-discovery/1",
+            mode: "delta",
+            binding: bindingC,
+            generation: GEN_1,
+            since,
+            seq: since,
+            headSeq: since,
+            compactionFloorSeq: "0",
+            responseVersion: discRespVer.toString(),
+            hasMore: false,
+            issuedAtMs: fakeNowMs,
+            expiresAtMs: fakeNowMs + 30_000,
+            features: featuresC,
+            communityDisplay: displayC,
+            events: [],
+            livePostsComplete: true,
+            livePosts: [],
+            openDrawsComplete: true,
+            openDraws: [],
+          }),
+        ),
+      };
+    },
+  });
+
+  // Refresh watcher freshness so COMMUNITY_C is eligible at current fakeNowMs!
+  await pool.query(
+    `UPDATE tip_watcher_state SET last_ok_at = to_timestamp($2::double precision), observed_at_ms = $3 WHERE deployment_id = $1`,
+    [dep.deploymentId, (fakeNowMs - 1_000) / 1000, fakeNowMs - 1_000],
+  );
+  await pool.query(
+    `UPDATE deployments SET served_block_ts = $2 WHERE deployment_id = $1`,
+    [dep.deploymentId, Math.floor(fakeNowMs / 1000) - 5],
+  );
+  const pollerC = createDiscoveryPoller({ egress: discEgress, clock: () => fakeNowMs });
+  const initSnapC = await pollerC.pollCommunity({ pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_C, clock: () => fakeNowMs });
+  assert.equal(initSnapC.status, "ok");
+
+  // PR2-R2 #10a: Older malformed reply (responseVersion <= active) MUST NOT revoke active grant!
+  injectStaleMalformedVer = 1n;
+  const staleMalRes = await pollerC.pollCommunity({ pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_C, clock: () => fakeNowMs });
+  assert.equal(staleMalRes.status, "error");
+  assert.equal(staleMalRes.code, "stale_response_version");
+  const stillActiveAfterStale = (await pool.query<{ resync_required: boolean; grant_expires_at_ms: string }>(`SELECT resync_required, grant_expires_at_ms::text AS grant_expires_at_ms FROM community_discovery_state WHERE deployment_id = $1 AND community_id = $2`, [dep.deploymentId, COMMUNITY_C])).rows[0]!;
+  assert.equal(stillActiveAfterStale.resync_required, false);
+  assert.ok(Number(stillActiveAfterStale.grant_expires_at_ms) > fakeNowMs);
+
+  // PR2-R2 #10b: Fresh malformed binding on HTTP 200 with failing resync MUST immediately revoke active grant!
+  injectMalformedBinding = true;
+  failSnapshotResync = true;
+  const malBindRes = await pollerC.pollCommunity({ pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_C, clock: () => fakeNowMs });
+  assert.equal(malBindRes.status, "error");
+  const revokedAfterMal = (await pool.query<{ resync_required: boolean; grant_expires_at_ms: string }>(`SELECT resync_required, grant_expires_at_ms::text AS grant_expires_at_ms FROM community_discovery_state WHERE deployment_id = $1 AND community_id = $2`, [dep.deploymentId, COMMUNITY_C])).rows[0]!;
+  assert.equal(revokedAfterMal.resync_required, true, "Malformed HTTP 200 binding must immediately mark resync_required");
+  assert.equal(Number(revokedAfterMal.grant_expires_at_ms), 0, "Malformed HTTP 200 binding must immediately clear active grant");
+  failSnapshotResync = false;
+  const recoverSnapC = await pollerC.pollCommunity({ pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_C, clock: () => fakeNowMs });
+  assert.equal(recoverSnapC.status, "ok");
+
+  // PR2-R2 #9: Expiry during DB lock wait MUST reject promotion via post-lock clock resampling!
+  const lockerClient = await pool.connect();
+  try {
+    await lockerClient.query("BEGIN");
+    await lockerClient.query(
+      `SELECT 1 FROM communities WHERE deployment_id = $1 AND community_id = $2 FOR UPDATE`,
+      [dep.deploymentId, COMMUNITY_C],
+    );
+    const pendingDeltaPromise = pollerC.pollCommunity({ pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_C, clock: () => fakeNowMs });
+    // Wait briefly so poller completes HTTP and blocks on communities FOR UPDATE, then advance clock past 30s grant!
+    await new Promise((r) => setTimeout(r, 120));
+    fakeNowMs += 31_000;
+    await lockerClient.query("COMMIT");
+    const lockedExpiryRes = await pendingDeltaPromise;
+    assert.equal(lockedExpiryRes.status, "error", "Expired grant during lock wait must be rejected after acquiring lock");
+  } finally {
+    lockerClient.release();
+  }
+  // Restore freshness & grant after lock test.
+  await pool.query(
+    `UPDATE tip_watcher_state SET last_ok_at = to_timestamp($2::double precision), observed_at_ms = $3 WHERE deployment_id = $1`,
+    [dep.deploymentId, (fakeNowMs - 1_000) / 1000, fakeNowMs - 1_000],
+  );
+  await pool.query(
+    `UPDATE deployments SET served_block_ts = $2 WHERE deployment_id = $1`,
+    [dep.deploymentId, Math.floor(fakeNowMs / 1000) - 5],
+  );
+  await pollerC.pollCommunity({ pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_C, clock: () => fakeNowMs });
+
+  // PR2-R2 #11 & Neon #1: Safe-integer profile_revision (3_000_000_000 > 32-bit INTEGER) + BOTH out-of-order
+  // completion orders for overlapping author polls!
+  let releaseFirstAuth!: () => void;
+  const firstAuthGate = new Promise<void>((r) => { releaseFirstAuth = r; });
+  let authCallIdx = 0;
+  const avHash1 = "1".repeat(64);
+  const outOfOrderAuthEgress = createEgressClient({
+    lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+    transport: async (): Promise<EgressResponse> => {
+      const idx = ++authCallIdx;
+      if (idx === 1) {
+        await firstAuthGate;
+        // Older poll (pollSeq 1) finishes SECOND omitting AUTHOR_B!
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(JSON.stringify({ schema: "pirate.community-profile-list/1", communityId: COMMUNITY_C, profiles: [] })),
+        };
+      }
+      // Newer poll (pollSeq 2) finishes FIRST with safe-integer revision 3_000_000_000!
+      return {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: Buffer.from(
+          JSON.stringify({
+            schema: "pirate.community-profile-list/1",
+            communityId: COMMUNITY_C,
+            profiles: [
+              {
+                schema: "pirate.community-profile/1",
+                communityId: COMMUNITY_C,
+                authorId: AUTHOR_B,
+                revision: 3_000_000_000,
+                displayName: "High Rev Artist",
+                bio: "B".repeat(750),
+                avatarRef: `/api/public/authors/${AUTHOR_B}/media/avatar/${avHash1}.png`,
+                coverRef: null,
+              },
+            ],
+          }),
+        ),
+      };
+    },
+  });
+  const pAuth1 = pollCommunityAuthors(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, authorIds: [AUTHOR_B], egress: outOfOrderAuthEgress, clock: () => fakeNowMs });
+  await new Promise((r) => setTimeout(r, 40));
+  const pAuth2 = await pollCommunityAuthors(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, authorIds: [AUTHOR_B], egress: outOfOrderAuthEgress, clock: () => fakeNowMs });
+  assert.equal(pAuth2.updated, 1);
+  releaseFirstAuth();
+  await pAuth1;
+  const authBAfterLateOmit = (await pool.query<{ profile_revision: string }>(`SELECT profile_revision::text AS profile_revision FROM community_authors WHERE deployment_id = $1 AND community_id = $2 AND author_id = $3`, [dep.deploymentId, COMMUNITY_C, AUTHOR_B])).rows[0];
+  assert.equal(authBAfterLateOmit?.profile_revision, "3000000000", "Late older omission must NOT delete newer safe-integer profile");
+
+  // Reverse completion order: newer poll omits AUTHOR_B first (tombstones), then older poll returns stale profile -> MUST stay deleted!
+  let releaseOldResurrect!: () => void;
+  const oldResurrectGate = new Promise<void>((r) => { releaseOldResurrect = r; });
+  let authCallIdx2 = 0;
+  const reverseOrderEgress = createEgressClient({
+    lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+    transport: async (): Promise<EgressResponse> => {
+      const idx = ++authCallIdx2;
+      if (idx === 1) {
+        await oldResurrectGate;
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({
+              schema: "pirate.community-profile-list/1",
+              communityId: COMMUNITY_C,
+              profiles: [
+                {
+                  schema: "pirate.community-profile/1",
+                  communityId: COMMUNITY_C,
+                  authorId: AUTHOR_B,
+                  revision: 2,
+                  displayName: "Stale Ghost",
+                  bio: null,
+                  avatarRef: null,
+                  coverRef: null,
+                },
+              ],
+            }),
+          ),
+        };
+      }
+      return {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: Buffer.from(JSON.stringify({ schema: "pirate.community-profile-list/1", communityId: COMMUNITY_C, profiles: [] })),
+      };
+    },
+  });
+  const pOldProf = pollCommunityAuthors(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, authorIds: [AUTHOR_B], egress: reverseOrderEgress, clock: () => fakeNowMs });
+  await new Promise((r) => setTimeout(r, 40));
+  const pNewDel = await pollCommunityAuthors(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, authorIds: [AUTHOR_B], egress: reverseOrderEgress, clock: () => fakeNowMs });
+  assert.equal(pNewDel.deleted, 1);
+  releaseOldResurrect();
+  await pOldProf;
+  assert.equal(
+    (await pool.query(`SELECT 1 FROM community_authors WHERE deployment_id = $1 AND community_id = $2 AND author_id = $3`, [dep.deploymentId, COMMUNITY_C, AUTHOR_B])).rowCount,
+    0,
+    "Older profile response arriving after newer omission must NOT resurrect deleted author",
+  );
+
+  // PR2-R2 #16 & Neon #11: Song artwork shared eligibility predicate (empty Content-Type, active post hold,
+  // changed manifest_sha256 at same revision, expired item) + per-request image reauthorization!
+  artContentType = "";
+  const noCtArt = await pollSongArtwork(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, postId: SONG_POST_B, egress: discEgress, blobStore, clock: () => fakeNowMs });
+  assert.equal(noCtArt.updated, false);
+  assert.equal(noCtArt.reason, "artwork_content_type_mismatch");
+  artContentType = "image/png";
+
+  // Active post hold blocks artwork!
+  const postHold = await recordAdverseHold(pool, {
+    deploymentId: dep.deploymentId,
+    scopeKind: "post",
+    communityId: COMMUNITY_C,
+    targetId: SONG_POST_B,
+    reasonCode: "post_tip_update",
+    observedBlockNumber: 102n,
+    observedBlockHash: bh(102),
+    logIdentity: `${tx("f102")}:0`,
+  });
+  const heldArt = await pollSongArtwork(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, postId: SONG_POST_B, egress: discEgress, blobStore, clock: () => fakeNowMs });
+  assert.equal(heldArt.updated, false);
+  assert.equal(heldArt.reason, "artwork_not_approved");
+  await pool.query(`UPDATE adverse_holds SET cleared_at = now(), cleared_reason = 'test' WHERE hold_id = $1`, [postHold.holdId]);
+
+  // Manifest digest mismatch at same revision blocks artwork!
+  await pool.query(
+    `UPDATE community_post_overlays SET manifest_sha256 = $3 WHERE deployment_id = $1 AND community_id = $2 AND post_id = $4`,
+    [dep.deploymentId, COMMUNITY_C, `0x${"9".repeat(64)}`, SONG_POST_B],
+  );
+  const badManifestArt = await pollSongArtwork(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, postId: SONG_POST_B, egress: discEgress, blobStore, clock: () => fakeNowMs });
+  assert.equal(badManifestArt.updated, false);
+  assert.equal(badManifestArt.reason, "artwork_not_approved");
+  await pool.query(
+    `UPDATE community_post_overlays SET manifest_sha256 = $3, item_expires_at_ms = $4 WHERE deployment_id = $1 AND community_id = $2 AND post_id = $5`,
+    [dep.deploymentId, COMMUNITY_C, songCGoodSha, fakeNowMs - 1, SONG_POST_B],
+  );
+  const expiredItemArt = await pollSongArtwork(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, postId: SONG_POST_B, egress: discEgress, blobStore, clock: () => fakeNowMs });
+  assert.equal(expiredItemArt.updated, false);
+  assert.equal(expiredItemArt.reason, "artwork_not_approved");
+  await pool.query(
+    `UPDATE community_post_overlays SET item_expires_at_ms = NULL WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
+    [dep.deploymentId, COMMUNITY_C, SONG_POST_B],
+  );
+
+  // Neon #3: Concurrent discovery invalidation + artwork + community images + authors MUST NOT deadlock (40P01)!
+  await Promise.all([
+    invalidateCommunityDiscovery(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, reason: "concurrent_stress" }),
+    pollSongArtwork(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, postId: SONG_POST_B, egress: discEgress, blobStore, clock: () => fakeNowMs }),
+    pollCommunityImages(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, egress: discEgress, blobStore, clock: () => fakeNowMs }),
+    pollCommunityAuthors(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, authorIds: [AUTHOR_A], egress: outOfOrderAuthEgress, clock: () => fakeNowMs }),
+  ]);
+
+  // Re-establish clean discovery grant, then lose Web2 authority between avatar.jpg and cover.jpg ->
+  // avatar updates, cover MUST NOT be fetched!
+  await pollerC.pollCommunity({ pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_C, clock: () => fakeNowMs });
+  coverFetched = false;
+  revokeWeb2AfterAvatar = true;
+  const splitImg = await pollCommunityImages(pool, {
+    deploymentId: dep.deploymentId,
+    communityId: COMMUNITY_C,
+    egress: discEgress,
+    blobStore,
+    clock: () => fakeNowMs,
+  });
+  assert.equal(splitImg.avatarUpdated, false, "Avatar commit must fail closed once Web2 revoked before commit");
+  assert.equal(splitImg.coverUpdated, false);
+  assert.equal(coverFetched, false, "Cover must NOT be fetched once Web2 authority was lost during avatar fetch");
 });
