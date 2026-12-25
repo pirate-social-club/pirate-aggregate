@@ -444,11 +444,11 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
 
     const h = (n: number) => `0x${"1".repeat(62)}${n.toString(16).padStart(2, "0")}` as Hex;
     const orphanH105 = `0x${"e".repeat(64)}` as Hex;
-    for (let b = 100; b <= 111; b++) {
+    for (let b = 98; b <= 111; b++) {
       await pool.query(
         `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp)
          VALUES ($1,$2,$3,$4,$5)`,
-        [dep6343.deploymentId, b, h(b), b === 100 ? `0x${"0".repeat(64)}` : h(b - 1), 1_766_660_300 + b],
+        [dep6343.deploymentId, b, h(b), b === 98 ? `0x${"0".repeat(64)}` : h(b - 1), 1_766_660_300 + b],
       );
     }
     await pool.query(
@@ -519,7 +519,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         txSongBRev2,
         h(100),
         txPostARev1,
-        `0x${"0".repeat(64)}`,
+        h(99),
         txPostBRev1,
         txPostQRev1,
         txWeb2Rot,
@@ -1116,10 +1116,69 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal((await pool.query<{ served_block: string | null }>(`SELECT served_block FROM deployments WHERE deployment_id = $1`, [dep6343.deploymentId])).rows[0]?.served_block, null);
     assert.equal((await pool.query<{ listed_at_block: boolean }>(`SELECT listed_at_block FROM communities WHERE deployment_id = $1 AND community_id = $2`, [dep6343.deploymentId, COMMUNITY_A])).rows[0]?.listed_at_block, true);
 
-    // Atomic reduction at block 105: delist + global Web2 invalidation + post rev 2 + orphan hold clear cleanly!
-    const published = await publishSafeStateAndResolveHolds(pool, {
+    // R12 High 2: Initial publication with served_block=NULL MUST detect an intermediate header gap
+    // (removing block 102, which has no raw logs or configs!), keep served_block NULL, freeze under lock,
+    // advance reconciliation_version, and fence pre-freeze workers!
+    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 102`, [dep6343.deploymentId]);
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: 0n,
+          safeBlockNumber: 105n,
+          safeBlockHash: h(105),
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+    );
+    const depAfterInitGap = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(depAfterInitGap.served_block, null, "Initial header gap must keep served_block NULL");
+    assert.equal(depAfterInitGap.freeze_reason, "canonical_header_coverage_break");
+    let test2FenceVer = BigInt(depAfterInitGap.reconciliation_version);
+    assert.equal(test2FenceVer, 1n, "Initial header gap freeze must advance reconciliation_version");
+    const preInitFreezeWorker = await commitFencedHydration(pool, {
       deploymentId: dep6343.deploymentId,
       expectedReconciliationVersion: 0n,
+      expectedBlockHash: h(105),
+      expectedTxHash: txPostRev2,
+      expectedLogIndex: 0,
+      communityId: COMMUNITY_A,
+      postId: SONG_POST_A,
+      revision: 2n,
+      hydrationState: "ok",
+      hydrationReason: null,
+    });
+    assert.equal(preInitFreezeWorker.applied, false, "Worker using pre-freeze version must be fenced");
+
+    // Restore block 102 header, unfreeze, publish initial block 98, and then advance 98 -> 105
+    // (R12 Medium 4: crossing the 99 -> 100 decimal boundary must sort numerically and succeed!).
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,102,$2,$3,1766660402,TRUE)`,
+      [dep6343.deploymentId, h(102), h(101)],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: test2FenceVer,
+      safeBlockNumber: 98n,
+      safeBlockHash: h(98),
+      resolutions: [],
+    });
+    assert.equal(
+      (await pool.query<{ served_block: string | null }>(`SELECT served_block FROM deployments WHERE deployment_id = $1`, [dep6343.deploymentId])).rows[0]?.served_block,
+      "98",
+    );
+
+    // Atomic reduction advancing 98 -> 105 (spanning 99 and 100): delist + global Web2 invalidation + post rev 2 + orphan hold clear cleanly!
+    const published = await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: test2FenceVer,
       safeBlockNumber: 105n,
       safeBlockHash: h(105),
       applyReduction: async (ctx) => {
@@ -1180,7 +1239,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     let proofReplayApplied = true;
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: 0n,
+      expectedReconciliationVersion: test2FenceVer,
       safeBlockNumber: 105n,
       safeBlockHash: h(105),
       applyReduction: async (ctx) => {
@@ -1208,7 +1267,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: 0n,
+          expectedReconciliationVersion: test2FenceVer,
           safeBlockNumber: 105n,
           safeBlockHash: h(105),
           applyReduction: async (ctx) => {
@@ -1245,7 +1304,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: 0n,
+          expectedReconciliationVersion: test2FenceVer,
           safeBlockNumber: 105n,
           safeBlockHash: h(105),
           resolutions: [
@@ -1261,7 +1320,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     // Delayed resolution of holdTamperedWeb2 succeeds once verifier matches ordered rotation evidence!
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: 0n,
+      expectedReconciliationVersion: test2FenceVer,
       safeBlockNumber: 105n,
       safeBlockHash: h(105),
       resolutions: [
@@ -1412,7 +1471,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     // stores hydration_state='ok' verification evidence WITHOUT promoting displayed_rev or recovery_state!
     const earlySongCHydr = await commitFencedHydration(pool, {
       deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: 0n,
+      expectedReconciliationVersion: test2FenceVer,
       expectedBlockHash: h(106),
       expectedTxHash: txSongCRev1,
       expectedLogIndex: 0,
@@ -1446,7 +1505,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     );
     const delayedHydr2 = await commitFencedHydration(pool, {
       deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: 0n,
+      expectedReconciliationVersion: test2FenceVer,
       expectedBlockHash: h(105),
       expectedTxHash: txPostRev2,
       expectedLogIndex: 0,
@@ -1476,7 +1535,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: 0n,
+          expectedReconciliationVersion: test2FenceVer,
           safeBlockNumber: 105n,
           safeBlockHash: h(105),
           applyReduction: async (ctx) => {
@@ -1498,7 +1557,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: 0n,
+          expectedReconciliationVersion: test2FenceVer,
           safeBlockNumber: 105n,
           safeBlockHash: h(105),
           applyReduction: async (ctx) => {
@@ -1525,7 +1584,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: 0n,
+          expectedReconciliationVersion: test2FenceVer,
           safeBlockNumber: 105n,
           safeBlockHash: h(105),
           applyReduction: async (ctx) => {
@@ -1546,7 +1605,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     let identicalReplayApplied = true;
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: 0n,
+      expectedReconciliationVersion: test2FenceVer,
       safeBlockNumber: 105n,
       safeBlockHash: h(105),
       applyReduction: async (ctx) => {
@@ -1577,7 +1636,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     });
     const pub106 = await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: 0n,
+      expectedReconciliationVersion: test2FenceVer,
       safeBlockNumber: 106n,
       safeBlockHash: h(106),
       applyReduction: async (ctx) => {
@@ -1655,7 +1714,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     // Delayed invalid hydration of SONG_POST_A rev 3 recovers to highest validated older edition rev 2 ('recovered').
     const recoveredSongA = await commitFencedHydration(pool, {
       deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: 0n,
+      expectedReconciliationVersion: test2FenceVer,
       expectedBlockHash: h(106),
       expectedTxHash: txPostRev3,
       expectedLogIndex: 0,
@@ -1781,7 +1840,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: 0n,
+          expectedReconciliationVersion: test2FenceVer,
           safeBlockNumber: 107n,
           safeBlockHash: h(107),
           resolutions: [
@@ -1806,7 +1865,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: 0n,
+          expectedReconciliationVersion: test2FenceVer,
           safeBlockNumber: 107n,
           safeBlockHash: h(107),
           applyReduction: async (ctx) => {
@@ -1834,7 +1893,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     //    revoking PUBLISHER_A from block 107 inclusive, clearing the real origin_configured_tip hold!
     const pub107 = await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: 0n,
+      expectedReconciliationVersion: test2FenceVer,
       safeBlockNumber: 107n,
       safeBlockHash: h(107),
       applyReduction: async (ctx) => {
@@ -1891,7 +1950,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     //    AND publisher suppression stays derived cleanly from publisher_revocations (independent of quarantined)!
     const lateQHydr = await commitFencedHydration(pool, {
       deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: 0n,
+      expectedReconciliationVersion: test2FenceVer,
       expectedBlockHash: h(107),
       expectedTxHash: txSongQRev2,
       expectedLogIndex: 0,
@@ -1910,6 +1969,75 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       "Rev-2 overlay must be denied while rev 2 publisher is revoked and rev 1 is recovered",
     );
 
+    // R12 High 2: Stale caller hash against an intact canonical chain rejects normally (NO freeze),
+    // whereas republishing served block 107 after its stored header disappears MUST check the anchor first,
+    // freeze under lock, keep served_block at 107, bump reconciliation_version, and fence old workers!
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 108n,
+          safeBlockHash: `0x${"f".repeat(64)}` as Hex,
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "safe_header_not_canonical",
+    );
+    const depAfterStaleHash = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(depAfterStaleHash.served_block, "107");
+    assert.equal(depAfterStaleHash.freeze_reason, null, "Stale caller hash on intact chain must not freeze");
+    assert.equal(BigInt(depAfterStaleHash.reconciliation_version), test2FenceVer);
+
+    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 107`, [dep6343.deploymentId]);
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          safeBlockNumber: 107n,
+          safeBlockHash: h(107),
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+    );
+    const depAfterMissing107 = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(depAfterMissing107.served_block, "107");
+    assert.equal(depAfterMissing107.freeze_reason, "canonical_header_coverage_break", "Missing served anchor on same-height retry must freeze");
+    assert.equal(BigInt(depAfterMissing107.reconciliation_version), test2FenceVer + 1n);
+    assert.equal(
+      (await commitFencedHydration(pool, {
+        deploymentId: dep6343.deploymentId,
+        expectedReconciliationVersion: test2FenceVer,
+        expectedBlockHash: h(106),
+        expectedTxHash: txPostRev3,
+        expectedLogIndex: 0,
+        communityId: COMMUNITY_A,
+        postId: SONG_POST_A,
+        revision: 3n,
+        hydrationState: "ok",
+        hydrationReason: null,
+      })).applied,
+      false,
+      "Old worker fence must be rejected after anchor-missing freeze",
+    );
+    test2FenceVer = BigInt(depAfterMissing107.reconciliation_version);
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,107,$2,$3,1766660407,TRUE)`,
+      [dep6343.deploymentId, h(107), h(106)],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [dep6343.deploymentId]);
+
     // R11 Blocking 1: Missing OR mismatched intermediate header at block 108 MUST NOT hide block 108's
     // unreduced configuration when attempting to skip from 107 to 109; keeps served_block at 107 AND
     // triggers durable deployment freeze!
@@ -1918,7 +2046,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: 0n,
+          expectedReconciliationVersion: test2FenceVer,
           safeBlockNumber: 109n,
           safeBlockHash: h(109),
           applyReduction: async (ctx) => {
@@ -1975,7 +2103,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     ).rows[0]!;
     assert.equal(depAfterMissing108.served_block, "107", "Missing intermediate 108 header must keep served_block at 107");
     assert.equal(depAfterMissing108.freeze_reason, "canonical_header_coverage_break", "Missing intermediate header must trigger durable freeze");
-    assert.equal(BigInt(depAfterMissing108.reconciliation_version), 1n);
+    assert.equal(BigInt(depAfterMissing108.reconciliation_version), test2FenceVer + 1n);
+    test2FenceVer = BigInt(depAfterMissing108.reconciliation_version);
 
     // Mismatched canonical header at block 108 also fails closed and durably freezes!
     const h108Mismatched = `0x${"9".repeat(62)}08` as Hex;
@@ -1989,7 +2118,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
-          expectedReconciliationVersion: 1n,
+          expectedReconciliationVersion: test2FenceVer,
           safeBlockNumber: 109n,
           safeBlockHash: h(109),
           resolutions: [],
@@ -2004,8 +2133,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     ).rows[0]!;
     assert.equal(depAfterMismatch108.served_block, "107");
     assert.equal(depAfterMismatch108.freeze_reason, "canonical_header_coverage_break");
-    const test2FenceVer = BigInt(depAfterMismatch108.reconciliation_version);
-    assert.equal(test2FenceVer, 2n);
+    assert.equal(BigInt(depAfterMismatch108.reconciliation_version), test2FenceVer + 1n);
+    test2FenceVer = BigInt(depAfterMismatch108.reconciliation_version);
 
     // Restore genuine canonical block 108 header and unfreeze!
     await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = 108`, [dep6343.deploymentId]);
@@ -2389,8 +2518,10 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       [dep6343.deploymentId, txCfgBOrigin4],
     );
 
-    // R7 Blocking 3: Origin change on COMMUNITY_B (block 110) advances origin_revision, invalidates Web2 proof,
-    // clears real origin_configured_tip hold, and rejects conflicting replay with an altered originUrl!
+    // R7 Blocking 3 + R12 Blocking 1: Changed origin on COMMUNITY_B (block 110) with UNAVAILABLE
+    // manifest (originUrl=null, nonzero on-chain originSha256, validationState='missing') MUST NOT stall
+    // the deployment: persists decoded digest + origin_revision=2 with origin_url=NULL and pending policy,
+    // clears Web2 authority, clears holdOriginB4, and keeps COMMUNITY_A policy ok!
     const holdOriginB4 = await recordAdverseHold(pool, {
       deploymentId: dep6343.deploymentId,
       scopeKind: "community",
@@ -2400,13 +2531,15 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       observedBlockHash: h(110),
       logIdentity: `${txCfgBOrigin4}:0`,
     });
+    const newOriginB4Url = "https://community-b-new.example.invalid";
+    const newOriginB4Sha = sha256Hex(newOriginB4Url);
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
       expectedReconciliationVersion: test2FenceVer,
       safeBlockNumber: 110n,
       safeBlockHash: h(110),
       applyReduction: async (ctx) => {
-        await applyCommunityConfigAndRevocationsInTx(ctx, {
+        const resB4 = await applyCommunityConfigAndRevocationsInTx(ctx, {
           blockHash: h(110),
           txHash: txCfgBOrigin4,
           logIndex: 1,
@@ -2416,30 +2549,141 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           configRevision: 4n,
           publisher: PUBLISHER_B,
           controller: CONTROLLER_A,
-          originUrl: "https://community-b-new.example.invalid",
-          originSha256: sha256Hex("https://community-b-new.example.invalid"),
+          originUrl: null,
+          originSha256: newOriginB4Sha,
           originRevision: 2n,
           controllerRevision: 1n,
           manifestUri: "ipfs://bafy-b4",
           manifestSha256: sha256Hex(cfgB4Bytes),
-          rawManifestBytes: cfgB4Bytes,
-          validationState: "ok",
-          revocations: [{ publisher: PUBLISHER_A, fromBlock: 109n }],
+          rawManifestBytes: null,
+          validationState: "missing",
+          revocations: [],
         });
+        assert.equal(resB4.applied, true);
+        assert.equal(resB4.policyState, "pending");
       },
       resolutions: [
         { holdId: holdOriginB4.holdId, outcome: "applied", contractAddress: dep6343.directory.address, txHash: txCfgBOrigin4, logIndex: 0 },
       ],
     });
+    const commBAfterMissingOrigin = (
+      await pool.query<{
+        origin_url: string | null;
+        origin_sha256: string | null;
+        origin_revision: string;
+        policy_state: string;
+        web2_verified_at_block: boolean;
+      }>(
+        `SELECT origin_url, origin_sha256, origin_revision, policy_state, web2_verified_at_block
+           FROM communities WHERE deployment_id = $1 AND community_id = $2`,
+        [dep6343.deploymentId, COMMUNITY_B],
+      )
+    ).rows[0]!;
+    assert.equal(commBAfterMissingOrigin.origin_url, null, "Unavailable changed-origin manifest keeps origin_url NULL until repaired");
+    assert.equal(commBAfterMissingOrigin.origin_sha256, newOriginB4Sha);
+    assert.equal(commBAfterMissingOrigin.origin_revision, "2");
+    assert.equal(commBAfterMissingOrigin.policy_state, "pending");
+    assert.equal(commBAfterMissingOrigin.web2_verified_at_block, false, "Origin change must invalidate bound Web2 proof");
+    assert.equal(
+      (await pool.query<{ policy_state: string }>(`SELECT policy_state FROM communities WHERE deployment_id = $1 AND community_id = $2`, [dep6343.deploymentId, COMMUNITY_A])).rows[0]?.policy_state,
+      "ok",
+      "Unaffected COMMUNITY_A must stay ok when COMMUNITY_B has an unavailable changed-origin manifest",
+    );
+
+    // Fenced repair without matching originUrl (omitted or wrong URL) MUST reject with origin_sha256_mismatch!
+    await assert.rejects(
+      () =>
+        commitFencedConfigHydration(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          expectedBlockHash: h(110),
+          expectedTxHash: txCfgBOrigin4,
+          expectedLogIndex: 1,
+          communityId: COMMUNITY_B,
+          configRevision: 4n,
+          rawManifestBytes: cfgB4Bytes,
+          validationState: "ok",
+          revocations: [{ publisher: PUBLISHER_A, fromBlock: 109n }],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "origin_sha256_mismatch",
+    );
+    await assert.rejects(
+      () =>
+        commitFencedConfigHydration(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: test2FenceVer,
+          expectedBlockHash: h(110),
+          expectedTxHash: txCfgBOrigin4,
+          expectedLogIndex: 1,
+          communityId: COMMUNITY_B,
+          configRevision: 4n,
+          originUrl: "https://community-b-wrong.example.invalid",
+          rawManifestBytes: cfgB4Bytes,
+          validationState: "ok",
+          revocations: [{ publisher: PUBLISHER_A, fromBlock: 109n }],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "origin_sha256_mismatch",
+    );
+    // Genuine fenced repair with verified originUrl restores BOTH config_revisions.origin_url and communities.origin_url!
+    const repairB4 = await commitFencedConfigHydration(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: test2FenceVer,
+      expectedBlockHash: h(110),
+      expectedTxHash: txCfgBOrigin4,
+      expectedLogIndex: 1,
+      communityId: COMMUNITY_B,
+      configRevision: 4n,
+      originUrl: newOriginB4Url,
+      rawManifestBytes: cfgB4Bytes,
+      validationState: "ok",
+      revocations: [{ publisher: PUBLISHER_A, fromBlock: 109n }],
+    });
+    assert.equal(repairB4.applied, true);
+    assert.equal(repairB4.policyState, "ok");
     const commBAfterOrigin = (
-      await pool.query<{ origin_url: string; origin_revision: string; web2_verified_at_block: boolean }>(
+      await pool.query<{ origin_url: string | null; origin_revision: string; web2_verified_at_block: boolean }>(
         `SELECT origin_url, origin_revision, web2_verified_at_block FROM communities WHERE deployment_id = $1 AND community_id = $2`,
         [dep6343.deploymentId, COMMUNITY_B],
       )
     ).rows[0]!;
-    assert.equal(commBAfterOrigin.origin_url, "https://community-b-new.example.invalid");
+    assert.equal(commBAfterOrigin.origin_url, newOriginB4Url, "Fenced repair must restore communities.origin_url");
     assert.equal(commBAfterOrigin.origin_revision, "2");
-    assert.equal(commBAfterOrigin.web2_verified_at_block, false, "Origin change must invalidate bound Web2 proof");
+    assert.equal(commBAfterOrigin.web2_verified_at_block, false);
+
+    // Replaying block 110 with the now-known originUrl matches the immutable on-chain checkpoint cleanly (no-op)!
+    let replayB4Applied = true;
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: test2FenceVer,
+      safeBlockNumber: 110n,
+      safeBlockHash: h(110),
+      applyReduction: async (ctx) => {
+        replayB4Applied = (
+          await applyCommunityConfigAndRevocationsInTx(ctx, {
+            blockHash: h(110),
+            txHash: txCfgBOrigin4,
+            logIndex: 1,
+            originLogIndex: 0,
+            blockNumber: 110n,
+            communityId: COMMUNITY_B,
+            configRevision: 4n,
+            publisher: PUBLISHER_B,
+            controller: CONTROLLER_A,
+            originUrl: newOriginB4Url,
+            originSha256: newOriginB4Sha,
+            originRevision: 2n,
+            controllerRevision: 1n,
+            manifestUri: "ipfs://bafy-b4",
+            manifestSha256: sha256Hex(cfgB4Bytes),
+            rawManifestBytes: cfgB4Bytes,
+            validationState: "ok",
+            revocations: [{ publisher: PUBLISHER_A, fromBlock: 109n }],
+          })
+        ).applied;
+      },
+      resolutions: [],
+    });
+    assert.equal(replayB4Applied, false, "Replay after origin URL hydration must match immutable checkpoint");
 
     await assert.rejects(
       () =>
@@ -2513,6 +2757,175 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       (await pool.query<{ served_block: string | null }>(`SELECT served_block FROM deployments WHERE deployment_id = $1`, [dep6343.deploymentId])).rows[0]?.served_block,
       "110",
     );
+
+    // R12 Blocking 1 (late repair after a newer revision): publish valid block 111, then at block 112
+    // reduce COMMUNITY_B rev 5 (changed origin v5, manifest missing -> origin_url=NULL) followed by
+    // COMMUNITY_B rev 6 (newer changed origin v6, manifest ok -> origin_url=v6). Late repair of rev 5
+    // updates historical config_revisions[rev 5].origin_url = v5 and unlocks policy_state='ok' WITHOUT
+    // overwriting communities.origin_url (which stays v6)!
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: test2FenceVer,
+      safeBlockNumber: 111n,
+      safeBlockHash: h(111),
+      applyReduction: async (ctx) => {
+        await applyCommunityConfigAndRevocationsInTx(ctx, {
+          blockHash: h(111),
+          txHash: txCfgRev7,
+          logIndex: 1,
+          originLogIndex: 0,
+          blockNumber: 111n,
+          communityId: COMMUNITY_A,
+          configRevision: 7n,
+          publisher: PUBLISHER_B,
+          controller: CONTROLLER_A,
+          originUrl: "https://community-a.example.invalid",
+          originSha256: originShaCommATest2,
+          originRevision: 1n,
+          controllerRevision: 1n,
+          manifestUri: "ipfs://bafy-cfg7",
+          manifestSha256: sha256Hex(cfg7Bytes),
+          rawManifestBytes: cfg7Bytes,
+          validationState: "ok",
+          revocations: [{ publisher: PUBLISHER_A, fromBlock: 100n }],
+        });
+      },
+      resolutions: [],
+    });
+    const txCfgBOrigin5 = `0x${"2".repeat(63)}b` as Hex;
+    const txCfgBOrigin6 = `0x${"2".repeat(63)}c` as Hex;
+    const cfgB5Bytes = Buffer.from('{"cfg":"b5-origin-v5"}', "utf8");
+    const cfgB6Bytes = Buffer.from('{"cfg":"b6-origin-v6"}', "utf8");
+    const originB5Url = "https://community-b-v5.example.invalid";
+    const originB6Url = "https://community-b-v6.example.invalid";
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,112,$2,$3,1766660412,TRUE)`,
+      [dep6343.deploymentId, h(112), h(111)],
+    );
+    await insertEncodedDirectoryConfigPair(pool, {
+      deploymentId: dep6343.deploymentId,
+      directoryAddress: dep6343.directory.address,
+      blockNumber: 112n,
+      blockHash: h(112),
+      parentHash: h(111),
+      txHash: txCfgBOrigin5,
+      txIndex: 0,
+      communityId: COMMUNITY_B,
+      configRevision: 5n,
+      controller: CONTROLLER_A,
+      publisher: PUBLISHER_B,
+      manifestSha256: sha256Hex(cfgB5Bytes),
+      manifestUri: "ipfs://bafy-b5",
+      originSha256: sha256Hex(originB5Url),
+      originRevision: 3n,
+      controllerRevision: 1n,
+    });
+    await insertEncodedDirectoryConfigPair(pool, {
+      deploymentId: dep6343.deploymentId,
+      directoryAddress: dep6343.directory.address,
+      blockNumber: 112n,
+      blockHash: h(112),
+      parentHash: h(111),
+      txHash: txCfgBOrigin6,
+      txIndex: 1,
+      communityId: COMMUNITY_B,
+      configRevision: 6n,
+      controller: CONTROLLER_A,
+      publisher: PUBLISHER_B,
+      manifestSha256: sha256Hex(cfgB6Bytes),
+      manifestUri: "ipfs://bafy-b6",
+      originSha256: sha256Hex(originB6Url),
+      originRevision: 4n,
+      controllerRevision: 1n,
+    });
+    await pool.query(
+      `UPDATE deployments SET scanned_block = 112, scanned_block_hash = $2 WHERE deployment_id = $1`,
+      [dep6343.deploymentId, h(112)],
+    );
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: test2FenceVer,
+      safeBlockNumber: 112n,
+      safeBlockHash: h(112),
+      applyReduction: async (ctx) => {
+        const resB5 = await applyCommunityConfigAndRevocationsInTx(ctx, {
+          blockHash: h(112),
+          txHash: txCfgBOrigin5,
+          logIndex: 1,
+          originLogIndex: 0,
+          blockNumber: 112n,
+          communityId: COMMUNITY_B,
+          configRevision: 5n,
+          publisher: PUBLISHER_B,
+          controller: CONTROLLER_A,
+          originUrl: null,
+          originSha256: sha256Hex(originB5Url),
+          originRevision: 3n,
+          controllerRevision: 1n,
+          manifestUri: "ipfs://bafy-b5",
+          manifestSha256: sha256Hex(cfgB5Bytes),
+          rawManifestBytes: null,
+          validationState: "missing",
+          revocations: [],
+        });
+        assert.equal(resB5.policyState, "pending");
+        const resB6 = await applyCommunityConfigAndRevocationsInTx(ctx, {
+          blockHash: h(112),
+          txHash: txCfgBOrigin6,
+          logIndex: 1,
+          originLogIndex: 0,
+          blockNumber: 112n,
+          communityId: COMMUNITY_B,
+          configRevision: 6n,
+          publisher: PUBLISHER_B,
+          controller: CONTROLLER_A,
+          originUrl: originB6Url,
+          originSha256: sha256Hex(originB6Url),
+          originRevision: 4n,
+          controllerRevision: 1n,
+          manifestUri: "ipfs://bafy-b6",
+          manifestSha256: sha256Hex(cfgB6Bytes),
+          rawManifestBytes: cfgB6Bytes,
+          validationState: "ok",
+          revocations: [{ publisher: PUBLISHER_A, fromBlock: 109n }],
+        });
+        assert.equal(resB6.policyState, "pending", "COMMUNITY_B must stay pending until missing rev 5 is repaired");
+      },
+      resolutions: [],
+    });
+    const lateRepairB5 = await commitFencedConfigHydration(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: test2FenceVer,
+      expectedBlockHash: h(112),
+      expectedTxHash: txCfgBOrigin5,
+      expectedLogIndex: 1,
+      communityId: COMMUNITY_B,
+      configRevision: 5n,
+      originUrl: originB5Url,
+      rawManifestBytes: cfgB5Bytes,
+      validationState: "ok",
+      revocations: [{ publisher: PUBLISHER_A, fromBlock: 109n }],
+    });
+    assert.equal(lateRepairB5.applied, true);
+    assert.equal(lateRepairB5.policyState, "ok", "Repairing missing rev 5 unlocks contiguous history 1..6");
+    const histB5Row = (
+      await pool.query<{ origin_url: string | null; validation_state: string }>(
+        `SELECT origin_url, validation_state FROM config_revisions WHERE deployment_id = $1 AND community_id = $2 AND config_revision = 5`,
+        [dep6343.deploymentId, COMMUNITY_B],
+      )
+    ).rows[0]!;
+    assert.equal(histB5Row.origin_url, originB5Url, "Historical rev 5 must record its repaired origin_url");
+    assert.equal(histB5Row.validation_state, "ok");
+    const commBAfterLateB5 = (
+      await pool.query<{ origin_url: string | null; origin_revision: string; policy_state: string }>(
+        `SELECT origin_url, origin_revision, policy_state FROM communities WHERE deployment_id = $1 AND community_id = $2`,
+        [dep6343.deploymentId, COMMUNITY_B],
+      )
+    ).rows[0]!;
+    assert.equal(commBAfterLateB5.origin_url, originB6Url, "Late repair of older rev 5 must NOT overwrite newer rev 6 origin_url");
+    assert.equal(commBAfterLateB5.origin_revision, "4");
+    assert.equal(commBAfterLateB5.policy_state, "ok");
 
     // Clean up test-2 synthetic posts, revocations, configs, sibling COMMUNITY_B, authorities, and restore COMMUNITY_A baseline for Test 3.
     await withTransaction(pool, async (client) => {
@@ -4273,6 +4686,100 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(rolledNoRanges.scannedBlock, null, "No scan_ranges means unproven coverage -> NULL");
     assert.equal(rolledNoRanges.reconciledBlock, null);
     assert.equal(rolledNoRanges.servedBlock, null);
+
+    // R12 High 2 (post-rewind-to-NULL initial coverage from admittedStart):
+    // Removing an intermediate empty header (dirStartBlk+1) OR removing admittedStart itself (dirStartBlk)
+    // when served_block=NULL MUST detect the break, keep served_block NULL, freeze under lock, and bump fence!
+    const hd = (offset: number) => `0x${"3".repeat(61)}d${offset.toString(16).padStart(2, "0")}` as Hex;
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES
+         ($1,$2,$3,$4,1766659501,TRUE),
+         ($1,$5,$6,$3,1766659502,TRUE),
+         ($1,$7,$8,$6,1766659503,TRUE)`,
+      [
+        dep6343.deploymentId,
+        String(dirStartBlk + 1),
+        hd(1),
+        hDirStart,
+        String(dirStartBlk + 2),
+        hd(2),
+        String(dirStartBlk + 3),
+        hd(3),
+      ],
+    );
+    await pool.query(
+      `UPDATE deployments SET freeze_reason = NULL, scanned_block = $2, scanned_block_hash = $3 WHERE deployment_id = $1`,
+      [dep6343.deploymentId, String(dirStartBlk + 3), hd(3)],
+    );
+    const verBeforeNullGap = rolledNoRanges.reconciliationVersion;
+    await pool.query(
+      `DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = $2`,
+      [dep6343.deploymentId, String(dirStartBlk + 1)],
+    );
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: verBeforeNullGap,
+          safeBlockNumber: BigInt(dirStartBlk + 3),
+          safeBlockHash: hd(3),
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+    );
+    const afterNullGap = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterNullGap.served_block, null);
+    assert.equal(afterNullGap.freeze_reason, "canonical_header_coverage_break");
+    assert.equal(BigInt(afterNullGap.reconciliation_version), verBeforeNullGap + 1n);
+
+    // Also test missing admittedStart header itself (dirStartBlk) while served_block=NULL!
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,$2,$3,$4,1766659501,TRUE)`,
+      [dep6343.deploymentId, String(dirStartBlk + 1), hd(1), hDirStart],
+    );
+    await pool.query(
+      `DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = $2`,
+      [dep6343.deploymentId, String(dirStartBlk)],
+    );
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: verBeforeNullGap + 1n,
+          safeBlockNumber: BigInt(dirStartBlk + 3),
+          safeBlockHash: hd(3),
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+    );
+    const afterMissingStart = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterMissingStart.served_block, null);
+    assert.equal(afterMissingStart.freeze_reason, "canonical_header_coverage_break");
+    assert.equal(BigInt(afterMissingStart.reconciliation_version), verBeforeNullGap + 2n);
+
+    // Restore dirStartBlk and remove temporary dirStartBlk+1..3 headers before 8b.
+    await pool.query(
+      `DELETE FROM block_headers WHERE deployment_id = $1 AND block_number IN ($2,$3,$4)`,
+      [dep6343.deploymentId, String(dirStartBlk + 1), String(dirStartBlk + 2), String(dirStartBlk + 3)],
+    );
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,$2,$3,$4,1766659500,TRUE)`,
+      [dep6343.deploymentId, String(dirStartBlk), hDirStart, `0x${"0".repeat(64)}`],
+    );
 
     // 8b. Divergent boundary hash on a canonical range fails AND leaves the deployment durably frozen!
     await pool.query(`UPDATE block_headers SET canonical = TRUE WHERE deployment_id = $1`, [dep6343.deploymentId]);
@@ -7737,5 +8244,426 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(finalConcComm.policy_state, "ok");
     assert.equal(finalConcPost.displayed_rev, "1");
     assert.equal(finalConcPost.recovery_state, "ok");
+
+    // R12 High 3: Lock-held freeze verification across two connections using deterministic
+    // pg_blocking_pids synchronization:
+    // (3A) A queued worker (both commitFencedConfigHydration and commitFencedHydration) waiting
+    //      behind publishSafeStateAndResolveHolds MUST NOT slip through with the old fence when a
+    //      coverage break triggers a freeze under the held deployments FOR UPDATE lock!
+    // (3B) A competing rollbackDeploymentToAncestor waiting behind publishSafeStateAndResolveHolds
+    //      MUST run cleanly AFTER the lock-held freeze commits without being overwritten or
+    //      invalidated with reconciliation_version_mismatch!
+    const waitForBlockedByPid = async (blockerPid: number, minCount = 1): Promise<readonly number[]> => {
+      for (let attempt = 0; attempt < 60; attempt++) {
+        const res = await pool.query<{ pid: number }>(
+          `SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`,
+          [blockerPid],
+        );
+        if (res.rows.length >= minCount) return res.rows.map((r) => r.pid);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      return [];
+    };
+
+    const h6R12Lock = `0x${"9".repeat(61)}706` as Hex;
+    const h7R12Lock = `0x${"9".repeat(61)}707` as Hex;
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES ($1,$2,$3,$4,1766660007,TRUE)`,
+      [dep6343.deploymentId, String(baseB + 7), h7R12Lock, h6R12Lock],
+    );
+    await pool.query(
+      `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count, canonical)
+       VALUES
+         ($1,$2,$3,$3,$4,$4,3,TRUE),
+         ($1,$5,$3,$3,$4,$4,1,TRUE)`,
+      [dep6343.deploymentId, dep6343.directory.address, String(baseB + 5), h5R8CtrlB, dep6343.posts.address],
+    );
+    await pool.query(
+      `UPDATE deployments SET freeze_reason = NULL, scanned_block = $2, scanned_block_hash = $3 WHERE deployment_id = $1`,
+      [dep6343.deploymentId, String(baseB + 7), h7R12Lock],
+    );
+    const lockPreVer = rolledR8Ctrl2.reconciliationVersion;
+
+    // 3A: Queued config + post workers waiting behind lock-held coverage freeze
+    const lockBarrierA = await pool.connect();
+    let lockBarrierAOpen = false;
+    try {
+      await lockBarrierA.query("BEGIN");
+      lockBarrierAOpen = true;
+      const barrierAPid = (await lockBarrierA.query<{ pid: number }>(`SELECT pg_backend_pid() AS pid`)).rows[0]!.pid;
+      await lockBarrierA.query(
+        `UPDATE tip_watcher_state SET last_error = last_error WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      );
+      const freezePubPromise = publishSafeStateAndResolveHolds(pool, {
+        deploymentId: dep6343.deploymentId,
+        expectedReconciliationVersion: lockPreVer,
+        safeBlockNumber: BigInt(baseB + 7),
+        safeBlockHash: h7R12Lock,
+        resolutions: [],
+      });
+      const pubPids = await waitForBlockedByPid(barrierAPid, 1);
+      assert.ok(pubPids.length >= 1, "publishSafeStateAndResolveHolds must acquire deployments FOR UPDATE and pause on tip_watcher_state");
+      const pubPid = pubPids[0]!;
+
+      const queuedCfgWorker = commitFencedConfigHydration(pool, {
+        deploymentId: dep6343.deploymentId,
+        expectedReconciliationVersion: lockPreVer,
+        expectedBlockHash: h5R8CtrlB,
+        expectedTxHash: txR8ConcCfg3,
+        expectedLogIndex: 1,
+        communityId: COMMUNITY_A,
+        configRevision: 3n,
+        rawManifestBytes: r8ConcCfg3Bytes,
+        validationState: "ok",
+        revocations: [],
+      });
+      const queuedPostWorker = commitFencedHydration(pool, {
+        deploymentId: dep6343.deploymentId,
+        expectedReconciliationVersion: lockPreVer,
+        expectedBlockHash: h5R8CtrlB,
+        expectedTxHash: txR8ConcPost,
+        expectedLogIndex: 0,
+        communityId: COMMUNITY_A,
+        postId: SONG_POST_B,
+        revision: 1n,
+        hydrationState: "ok",
+        hydrationReason: null,
+      });
+      const workerBlockedPids = await waitForBlockedByPid(pubPid, 2);
+      assert.ok(workerBlockedPids.length >= 2, "Both queued workers must wait on deployments lock held by publishSafeStateAndResolveHolds");
+
+      await lockBarrierA.query("COMMIT");
+      lockBarrierAOpen = false;
+      await assert.rejects(
+        () => freezePubPromise,
+        (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+      );
+      const [queuedCfgRes, queuedPostRes] = await Promise.all([queuedCfgWorker, queuedPostWorker]);
+      assert.equal(queuedCfgRes.applied, false, "Queued config worker must see lock-held freeze and fence increment");
+      assert.equal(queuedPostRes.applied, false, "Queued post worker must see lock-held freeze and fence increment");
+    } finally {
+      if (lockBarrierAOpen) {
+        await lockBarrierA.query("ROLLBACK").catch(() => {});
+      }
+      lockBarrierA.release();
+    }
+    const afterLockA = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT served_block, freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterLockA.served_block, String(baseB + 5));
+    assert.equal(afterLockA.freeze_reason, "canonical_header_coverage_break");
+    assert.equal(BigInt(afterLockA.reconciliation_version), lockPreVer + 1n);
+
+    // 3B: Competing rollbackDeploymentToAncestor waiting behind lock-held coverage freeze
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    const lockBarrierB = await pool.connect();
+    let lockBarrierBOpen = false;
+    let competingRollbackVer = 0n;
+    try {
+      await lockBarrierB.query("BEGIN");
+      lockBarrierBOpen = true;
+      const barrierBPid = (await lockBarrierB.query<{ pid: number }>(`SELECT pg_backend_pid() AS pid`)).rows[0]!.pid;
+      await lockBarrierB.query(
+        `UPDATE tip_watcher_state SET last_error = last_error WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      );
+      const freezePubPromiseB = publishSafeStateAndResolveHolds(pool, {
+        deploymentId: dep6343.deploymentId,
+        expectedReconciliationVersion: lockPreVer + 1n,
+        safeBlockNumber: BigInt(baseB + 7),
+        safeBlockHash: h7R12Lock,
+        resolutions: [],
+      });
+      const pubPidsB = await waitForBlockedByPid(barrierBPid, 1);
+      assert.ok(pubPidsB.length >= 1, "publishSafeStateAndResolveHolds must pause on tip_watcher_state while holding deployments lock");
+      const pubPidB = pubPidsB[0]!;
+
+      const competingRollbackPromise = rollbackDeploymentToAncestor(pool, {
+        deploymentId: dep6343.deploymentId,
+        ancestorBlockNumber: BigInt(baseB + 5),
+        ancestorBlockHash: h5R8CtrlB,
+        freezeReason: "competing_reorg_recovery",
+      });
+      const rollbackBlockedPids = await waitForBlockedByPid(pubPidB, 1);
+      assert.ok(rollbackBlockedPids.length >= 1, "Competing rollback must queue behind deployments lock held by publishSafeStateAndResolveHolds");
+
+      await lockBarrierB.query("COMMIT");
+      lockBarrierBOpen = false;
+      await assert.rejects(
+        () => freezePubPromiseB,
+        (err: unknown) => err instanceof AggregateError && err.code === "canonical_header_coverage_break",
+      );
+      const competingRollbackRes = await competingRollbackPromise;
+      competingRollbackVer = competingRollbackRes.reconciliationVersion;
+      assert.equal(competingRollbackRes.reconciliationVersion, lockPreVer + 3n, "Competing rollback must run cleanly after lock-held freeze (+1 freeze, +1 rollback)");
+      assert.equal(competingRollbackRes.servedBlock, BigInt(baseB + 5));
+    } finally {
+      if (lockBarrierBOpen) {
+        await lockBarrierB.query("ROLLBACK").catch(() => {});
+      }
+      lockBarrierB.release();
+    }
+    const afterLockB = (
+      await pool.query<{ freeze_reason: string | null; reconciliation_version: string }>(
+        `SELECT freeze_reason, reconciliation_version FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterLockB.freeze_reason, "competing_reorg_recovery", "Lock-held coverage freeze must not overwrite later competing recovery freeze_reason");
+    assert.equal(BigInt(afterLockB.reconciliation_version), competingRollbackVer);
+
+    // R12 Fixture Note: Complete CommunityDirectoryV3 controller-transfer receipt matching
+    // CommunityDirectoryV3.sol:462-486 (same receipt emits ListingChanged(listingRevision=3, listed=false)
+    // at log 0, OriginConfigured(originRevision=2, controllerRevision=2) at log 1, and
+    // ConfigurationPublished(configRevision=2) at log 2), followed by explicit relist at revision 4,
+    // verifying two-step rollback back to baseB+4 and baseB+3!
+    const h4R12Full = `0x${"9".repeat(61)}804` as Hex;
+    const h5R12Full = `0x${"9".repeat(61)}805` as Hex;
+    const txR12Relist2 = `0x${"9".repeat(61)}d01` as Hex;
+    const txR12CtrlFull = `0x${"9".repeat(61)}d02` as Hex;
+    const txR12Relist4 = `0x${"9".repeat(61)}d03` as Hex;
+    const r12CtrlFullBytes = Buffer.from('{"cfg":"r12-ctrl-full-2"}', "utf8");
+
+    await pool.query(`UPDATE block_headers SET canonical = FALSE WHERE deployment_id = $1 AND block_number > $2`, [dep6343.deploymentId, String(baseB + 3)]);
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
+       VALUES
+         ($1,$2,$3,$4,1766660004,TRUE),
+         ($1,$5,$6,$3,1766660005,TRUE)`,
+      [dep6343.deploymentId, String(baseB + 4), h4R12Full, hb(3), String(baseB + 5), h5R12Full],
+    );
+    await resetDeploymentProjectionForFixture(pool, dep6343.deploymentId);
+    await pool.query(
+      `UPDATE communities
+          SET config_revision = 1,
+              config_sha256 = $3,
+              publisher = $4,
+              controller = $5,
+              origin_url = 'https://community-a.example.invalid',
+              origin_sha256 = $6,
+              origin_revision = 1,
+              controller_revision = 1,
+              listed_at_block = FALSE,
+              listing_revision = 0,
+              policy_state = 'ok'
+        WHERE deployment_id = $1 AND community_id = $2`,
+      [dep6343.deploymentId, COMMUNITY_A, r8Cfg1Sha, PUBLISHER_A, CONTROLLER_A, originShaCommA],
+    );
+    await pool.query(
+      `INSERT INTO config_revisions (
+         deployment_id, community_id, config_revision, block_number, block_hash, tx_hash,
+         tx_index, log_index, publisher, controller, origin_url, origin_sha256,
+         origin_revision, controller_revision, manifest_uri, manifest_sha256,
+         raw_manifest_bytes, validation_state
+       ) VALUES ($1,$2,1,$3,$4,$5,0,0,$6,$7,'https://community-a.example.invalid',$8,1,1,'ipfs://bafy-r8-1',$9,$10,'ok')`,
+      [dep6343.deploymentId, COMMUNITY_A, String(baseB), hb(0), txOrphanPost, PUBLISHER_A, CONTROLLER_A, originShaCommA, r8Cfg1Sha, r8Cfg1Bytes],
+    );
+    await pool.query(
+      `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex, canonical)
+       VALUES
+         ($1,$2,$3,$4,0,$5,$6,0,$7,'[]'::jsonb,'0x',TRUE),
+         ($1,$2,$8,$9,0,$10,$3,0,$7,'[]'::jsonb,'0x',TRUE),
+         ($1,$2,$11,$12,0,$13,$8,0,$7,'[]'::jsonb,'0x',TRUE)`,
+      [
+        dep6343.deploymentId,
+        dep6343.directory.address,
+        hb(3),
+        txR12Relist2,
+        String(baseB + 3),
+        hb(2),
+        `0x${"a".repeat(64)}`,
+        h4R12Full,
+        txR12CtrlFull,
+        String(baseB + 4),
+        h5R12Full,
+        txR12Relist4,
+        String(baseB + 5),
+      ],
+    );
+    await insertEncodedDirectoryConfigPair(pool, {
+      deploymentId: dep6343.deploymentId,
+      directoryAddress: dep6343.directory.address,
+      blockNumber: BigInt(baseB + 4),
+      blockHash: h4R12Full,
+      parentHash: hb(3),
+      txHash: txR12CtrlFull,
+      txIndex: 0,
+      originLogIndex: 1,
+      configLogIndex: 2,
+      communityId: COMMUNITY_A,
+      configRevision: 2n,
+      controller: PUBLISHER_B,
+      publisher: PUBLISHER_A,
+      manifestSha256: sha256Hex(r12CtrlFullBytes),
+      manifestUri: "ipfs://bafy-r12-ctrlfull2",
+      originSha256: originShaCommA,
+      originRevision: 2n,
+      controllerRevision: 2n,
+    });
+    await pool.query(
+      `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
+       VALUES
+         ($1,$2,$3,$4,$5,$6,1),
+         ($1,$2,$7,$7,$8,$8,3),
+         ($1,$2,$9,$9,$10,$10,1),
+         ($1,$11,$12,$4,$13,$6,0),
+         ($1,$11,$7,$7,$8,$8,0),
+         ($1,$11,$9,$9,$10,$10,0)`,
+      [
+        dep6343.deploymentId,
+        dep6343.directory.address,
+        String(dirStartBlk),
+        String(baseB + 3),
+        hDirStart,
+        hb(3),
+        String(baseB + 4),
+        h4R12Full,
+        String(baseB + 5),
+        h5R12Full,
+        dep6343.posts.address,
+        String(baseB),
+        hb(0),
+      ],
+    );
+    await pool.query(
+      `UPDATE deployments
+          SET freeze_reason = NULL,
+              scanned_block = $2, scanned_block_hash = $3,
+              reconciled_block = $4, reconciled_block_hash = $5, reconciled_block_ts = 1766660002,
+              served_block = $4, served_block_hash = $5, served_block_ts = 1766660002
+        WHERE deployment_id = $1`,
+      [dep6343.deploymentId, String(baseB + 5), h5R12Full, String(baseB + 2), hb(2)],
+    );
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: competingRollbackVer,
+      safeBlockNumber: BigInt(baseB + 3),
+      safeBlockHash: hb(3),
+      applyReduction: async (ctx) => {
+        await applyCommunityListingChangeInTx(ctx, {
+          blockHash: hb(3),
+          txHash: txR12Relist2,
+          logIndex: 0,
+          blockNumber: BigInt(baseB + 3),
+          communityId: COMMUNITY_A,
+          listed: true,
+          listingRevision: 2n,
+        });
+      },
+      resolutions: [],
+    });
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: competingRollbackVer,
+      safeBlockNumber: BigInt(baseB + 4),
+      safeBlockHash: h4R12Full,
+      applyReduction: async (ctx) => {
+        await applyCommunityListingChangeInTx(ctx, {
+          blockHash: h4R12Full,
+          txHash: txR12CtrlFull,
+          logIndex: 0,
+          blockNumber: BigInt(baseB + 4),
+          communityId: COMMUNITY_A,
+          listed: false,
+          listingRevision: 3n,
+        });
+        await applyCommunityConfigAndRevocationsInTx(ctx, {
+          blockHash: h4R12Full,
+          txHash: txR12CtrlFull,
+          logIndex: 2,
+          originLogIndex: 1,
+          blockNumber: BigInt(baseB + 4),
+          communityId: COMMUNITY_A,
+          configRevision: 2n,
+          publisher: PUBLISHER_A,
+          controller: PUBLISHER_B,
+          originUrl: "https://community-a.example.invalid",
+          originSha256: originShaCommA,
+          originRevision: 2n,
+          controllerRevision: 2n,
+          manifestUri: "ipfs://bafy-r12-ctrlfull2",
+          manifestSha256: sha256Hex(r12CtrlFullBytes),
+          rawManifestBytes: r12CtrlFullBytes,
+          validationState: "ok",
+          revocations: [],
+        });
+      },
+      resolutions: [],
+    });
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: competingRollbackVer,
+      safeBlockNumber: BigInt(baseB + 5),
+      safeBlockHash: h5R12Full,
+      applyReduction: async (ctx) => {
+        await applyCommunityListingChangeInTx(ctx, {
+          blockHash: h5R12Full,
+          txHash: txR12Relist4,
+          logIndex: 0,
+          blockNumber: BigInt(baseB + 5),
+          communityId: COMMUNITY_A,
+          listed: true,
+          listingRevision: 4n,
+        });
+      },
+      resolutions: [],
+    });
+    const fullCtrlAfterRelist4 = (
+      await pool.query<{ listed_at_block: boolean; listing_revision: string; origin_revision: string; controller_revision: string; controller: string }>(
+        `SELECT listed_at_block, listing_revision, origin_revision, controller_revision, controller
+           FROM communities WHERE deployment_id = $1 AND community_id = $2`,
+        [dep6343.deploymentId, COMMUNITY_A],
+      )
+    ).rows[0]!;
+    assert.equal(fullCtrlAfterRelist4.listed_at_block, true);
+    assert.equal(fullCtrlAfterRelist4.listing_revision, "4");
+    assert.equal(fullCtrlAfterRelist4.origin_revision, "2");
+    assert.equal(fullCtrlAfterRelist4.controller_revision, "2");
+    assert.equal(fullCtrlAfterRelist4.controller, PUBLISHER_B);
+
+    // Step 1 rollback (baseB+5 -> baseB+4): restores controller-transfer delist at listing_revision=3, origin_revision=2!
+    await rollbackDeploymentToAncestor(pool, {
+      deploymentId: dep6343.deploymentId,
+      ancestorBlockNumber: BigInt(baseB + 4),
+      ancestorBlockHash: h4R12Full,
+      freezeReason: "r12_ctrl_full_rewind_1",
+    });
+    const fullCtrlRewind1 = (
+      await pool.query<{ listed_at_block: boolean; listing_revision: string; origin_revision: string; controller_revision: string; controller: string }>(
+        `SELECT listed_at_block, listing_revision, origin_revision, controller_revision, controller
+           FROM communities WHERE deployment_id = $1 AND community_id = $2`,
+        [dep6343.deploymentId, COMMUNITY_A],
+      )
+    ).rows[0]!;
+    assert.equal(fullCtrlRewind1.listed_at_block, false);
+    assert.equal(fullCtrlRewind1.listing_revision, "3");
+    assert.equal(fullCtrlRewind1.origin_revision, "2");
+    assert.equal(fullCtrlRewind1.controller_revision, "2");
+    assert.equal(fullCtrlRewind1.controller, PUBLISHER_B);
+
+    // Step 2 rollback (baseB+4 -> baseB+3): restores pre-transfer relist at listing_revision=2, origin_revision=1, CONTROLLER_A!
+    await rollbackDeploymentToAncestor(pool, {
+      deploymentId: dep6343.deploymentId,
+      ancestorBlockNumber: BigInt(baseB + 3),
+      ancestorBlockHash: hb(3),
+      freezeReason: "r12_ctrl_full_rewind_2",
+    });
+    const fullCtrlRewind2 = (
+      await pool.query<{ listed_at_block: boolean; listing_revision: string; origin_revision: string; controller_revision: string; controller: string }>(
+        `SELECT listed_at_block, listing_revision, origin_revision, controller_revision, controller
+           FROM communities WHERE deployment_id = $1 AND community_id = $2`,
+        [dep6343.deploymentId, COMMUNITY_A],
+      )
+    ).rows[0]!;
+    assert.equal(fullCtrlRewind2.listed_at_block, true);
+    assert.equal(fullCtrlRewind2.listing_revision, "2");
+    assert.equal(fullCtrlRewind2.origin_revision, "1");
+    assert.equal(fullCtrlRewind2.controller_revision, "1");
+    assert.equal(fullCtrlRewind2.controller, CONTROLLER_A);
   });
 });

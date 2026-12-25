@@ -3283,13 +3283,28 @@ export async function applyCommunityConfigAndRevocationsInTx(
     "Paired OriginConfigured log must precede ConfigurationPublished in the same receipt",
     400,
   );
-  const expectedOriginSha = input.originUrl === null ? null : sha256Hex(input.originUrl);
-  insist(
-    input.originSha256 === expectedOriginSha,
-    "origin_sha256_mismatch",
-    "originSha256 must match SHA-256 of originUrl",
-    400,
-  );
+  if (input.originSha256 === null) {
+    insist(
+      input.originUrl === null,
+      "origin_sha256_mismatch",
+      "originUrl must be null when on-chain originSha256 is null",
+      400,
+    );
+  } else if (input.originUrl !== null) {
+    insist(
+      sha256Hex(input.originUrl) === input.originSha256,
+      "origin_sha256_mismatch",
+      "originSha256 must match SHA-256 of originUrl",
+      400,
+    );
+  } else {
+    insist(
+      input.validationState !== "ok",
+      "origin_sha256_mismatch",
+      "Validated configuration with nonzero originSha256 requires matching originUrl",
+      400,
+    );
+  }
   if (input.validationState === "ok") {
     insist(
       input.rawManifestBytes !== null && sha256Hex(input.rawManifestBytes) === input.manifestSha256,
@@ -3306,12 +3321,11 @@ export async function applyCommunityConfigAndRevocationsInTx(
     fromBlock: r.fromBlock.toString(),
   }));
 
-  // Immutable on-chain event identity ONLY (excludes mutable validationState / revocations).
+  // Immutable on-chain event identity ONLY (excludes off-chain hydrated originUrl, validationState, and revocations).
   const configEffectJson = {
     configRevision: input.configRevision.toString(),
     publisher: normPublisher,
     controller: normController,
-    originUrl: input.originUrl,
     originSha256: input.originSha256,
     originRevision: input.originRevision.toString(),
     controllerRevision: input.controllerRevision.toString(),
@@ -3321,7 +3335,6 @@ export async function applyCommunityConfigAndRevocationsInTx(
   };
   const originEffectJson = {
     configRevision: input.configRevision.toString(),
-    originUrl: input.originUrl,
     originSha256: input.originSha256,
     originRevision: input.originRevision.toString(),
     controllerRevision: input.controllerRevision.toString(),
@@ -3514,7 +3527,18 @@ export async function applyCommunityConfigAndRevocationsInTx(
   const curControllerRev = BigInt(cur.controller_revision);
   insist(input.originRevision >= curOriginRev, "origin_revision_regressed", "originRevision cannot regress", 409);
   insist(input.controllerRevision >= curControllerRev, "controller_revision_regressed", "controllerRevision cannot regress", 409);
-  const originChanged = input.originUrl !== cur.origin_url || input.originSha256 !== cur.origin_sha256;
+  let resolvedOriginUrl: string | null =
+    input.originUrl !== null
+      ? input.originUrl
+      : input.originSha256 !== null &&
+          input.originSha256 === cur.origin_sha256 &&
+          cur.origin_url !== null &&
+          sha256Hex(cur.origin_url) === input.originSha256
+        ? cur.origin_url
+        : null;
+  const originChanged =
+    input.originSha256 !== cur.origin_sha256 ||
+    (resolvedOriginUrl !== null && cur.origin_url !== null && resolvedOriginUrl !== cur.origin_url);
   const controllerChanged = normController !== cur.controller;
   if (originChanged) {
     insist(input.originRevision > curOriginRev, "origin_revision_did_not_advance", "Origin change must advance originRevision", 409);
@@ -3611,7 +3635,6 @@ export async function applyCommunityConfigAndRevocationsInTx(
         ec.log_index === input.logIndex &&
         ec.publisher === normPublisher &&
         ec.controller === normController &&
-        ec.origin_url === input.originUrl &&
         ec.origin_sha256 === input.originSha256 &&
         ec.origin_revision === input.originRevision.toString() &&
         ec.controller_revision === input.controllerRevision.toString() &&
@@ -3621,6 +3644,13 @@ export async function applyCommunityConfigAndRevocationsInTx(
       "Existing retained config_revisions row conflicts with canonical ConfigurationPublished event",
       409,
     );
+    const retainedOriginUrlValid =
+      ec.origin_sha256 === null
+        ? ec.origin_url === null
+        : ec.origin_url !== null && sha256Hex(ec.origin_url) === ec.origin_sha256.toLowerCase();
+    if (resolvedOriginUrl === null && ec.origin_url !== null && retainedOriginUrlValid) {
+      resolvedOriginUrl = ec.origin_url;
+    }
 
     const storedSameRevRes = await ctx.client.query<{ publisher: string; from_block: string }>(
       `SELECT publisher, from_block::text AS from_block
@@ -3643,10 +3673,11 @@ export async function applyCommunityConfigAndRevocationsInTx(
           409,
         );
       }
-      // Always persist the freshly authenticated bytes and clear any stale unauthenticated parsed JSON.
+      // Always persist the freshly authenticated bytes and verified origin_url, clearing stale parsed JSON.
       await ctx.client.query(
         `UPDATE config_revisions
-            SET raw_manifest_bytes = $4,
+            SET origin_url = $6,
+                raw_manifest_bytes = $4,
                 parsed_manifest_json = NULL,
                 verified_revocations_json = COALESCE(verified_revocations_json, $5::jsonb),
                 validation_state = 'ok'
@@ -3657,6 +3688,7 @@ export async function applyCommunityConfigAndRevocationsInTx(
           input.configRevision.toString(),
           Buffer.from(input.rawManifestBytes!),
           JSON.stringify(incomingKeys),
+          resolvedOriginUrl,
         ],
       );
       for (const rev of normRevocations) {
@@ -3678,7 +3710,8 @@ export async function applyCommunityConfigAndRevocationsInTx(
     } else if (input.validationState === "invalid") {
       await ctx.client.query(
         `UPDATE config_revisions
-            SET raw_manifest_bytes = CASE
+            SET origin_url = COALESCE(origin_url, $6),
+                raw_manifest_bytes = CASE
                   WHEN verified_revocations_json IS NOT NULL OR validation_state = 'ok' THEN raw_manifest_bytes
                   ELSE COALESCE($4, raw_manifest_bytes)
                 END,
@@ -3698,13 +3731,17 @@ export async function applyCommunityConfigAndRevocationsInTx(
           input.configRevision.toString(),
           input.rawManifestBytes === null ? null : Buffer.from(input.rawManifestBytes),
           JSON.stringify(storedSameRevKeys),
+          resolvedOriginUrl,
         ],
       );
     } else if (ec.validation_state === "ok") {
-      // Metadata-only reuse requires retained bytes to match canonical manifest_sha256 AND
-      // stored revocations to cover every applied predecessor revocation; otherwise keep pending.
+      // Metadata-only reuse requires retained bytes to match canonical manifest_sha256,
+      // origin_url to match canonical origin_sha256, and stored revocations to cover every
+      // applied predecessor revocation; otherwise keep pending.
       const retainedDigestOk =
-        ec.raw_manifest_bytes !== null && sha256Hex(ec.raw_manifest_bytes) === ec.manifest_sha256;
+        ec.raw_manifest_bytes !== null &&
+        sha256Hex(ec.raw_manifest_bytes) === ec.manifest_sha256 &&
+        retainedOriginUrlValid;
       let retainedStillCumulative = true;
       if (retainedDigestOk) {
         for (const prevRev of priorAppliedRevs.rows) {
@@ -3744,6 +3781,13 @@ export async function applyCommunityConfigAndRevocationsInTx(
           ],
         );
       }
+    } else if (resolvedOriginUrl !== null && ec.origin_url === null) {
+      await ctx.client.query(
+        `UPDATE config_revisions
+            SET origin_url = $4
+          WHERE deployment_id = $1 AND community_id = $2 AND config_revision = $3`,
+        [ctx.deploymentId, input.communityId, input.configRevision.toString(), resolvedOriginUrl],
+      );
     }
   } else {
     await ctx.client.query(
@@ -3764,7 +3808,7 @@ export async function applyCommunityConfigAndRevocationsInTx(
         input.logIndex,
         normPublisher,
         normController,
-        input.originUrl,
+        resolvedOriginUrl,
         input.originSha256,
         input.originRevision.toString(),
         input.controllerRevision.toString(),
@@ -3796,15 +3840,21 @@ export async function applyCommunityConfigAndRevocationsInTx(
     }
   }
 
-  // Require contiguous verified config_revisions from 1..input.configRevision at <= safe head!
+  // Require contiguous verified config_revisions from 1..input.configRevision at <= safe head
+  // AND a resolved origin_url whenever on-chain originSha256 is nonzero!
   const contiguousRes = await ctx.client.query<{ ok_cnt: string }>(
     `SELECT COUNT(*) FILTER (WHERE config_revision BETWEEN 1 AND $3 AND validation_state = 'ok' AND block_number <= $4)::text AS ok_cnt
        FROM config_revisions
       WHERE deployment_id = $1 AND community_id = $2`,
     [ctx.deploymentId, input.communityId, input.configRevision.toString(), ctx.safeBlockNumber.toString()],
   );
+  const originResolved = input.originSha256 === null || resolvedOriginUrl !== null;
   const nextPolicyState: "ok" | "pending" =
-    input.configRevision >= 1n && BigInt(contiguousRes.rows[0]!.ok_cnt) === input.configRevision ? "ok" : "pending";
+    originResolved &&
+    input.configRevision >= 1n &&
+    BigInt(contiguousRes.rows[0]!.ok_cnt) === input.configRevision
+      ? "ok"
+      : "pending";
 
   const originOrControllerBumped = input.originRevision > curOriginRev || input.controllerRevision > curControllerRev;
   const controllerBumped = input.controllerRevision > curControllerRev;
@@ -3835,7 +3885,7 @@ export async function applyCommunityConfigAndRevocationsInTx(
       input.manifestSha256,
       normPublisher,
       normController,
-      input.originUrl,
+      resolvedOriginUrl,
       input.originSha256,
       input.originRevision.toString(),
       input.controllerRevision.toString(),
@@ -3911,6 +3961,7 @@ export async function commitFencedConfigHydration(
     readonly expectedLogIndex: number;
     readonly communityId: Hex;
     readonly configRevision: bigint;
+    readonly originUrl?: string | null;
     readonly rawManifestBytes: Uint8Array;
     readonly parsedManifestJson?: Record<string, unknown> | null;
     readonly validationState: "ok" | "invalid";
@@ -3992,24 +4043,36 @@ export async function commitFencedConfigHydration(
       return { applied: false, policyState: null };
     }
 
-    const commLock = await client.query<{ config_revision: string; policy_state: "ok" | "pending" | "invalid" }>(
-      `SELECT config_revision, policy_state FROM communities
+    const commLock = await client.query<{
+      config_revision: string;
+      policy_state: "ok" | "pending" | "invalid";
+      origin_url: string | null;
+      origin_sha256: string | null;
+      origin_revision: string;
+    }>(
+      `SELECT config_revision, policy_state, origin_url, origin_sha256, origin_revision FROM communities
         WHERE deployment_id = $1 AND community_id = $2
         FOR UPDATE`,
       [input.deploymentId, input.communityId],
     );
     if (commLock.rowCount !== 1) return { applied: false, policyState: null };
-    const currentCfgRev = BigInt(commLock.rows[0]!.config_revision);
+    const commRow = commLock.rows[0]!;
+    const currentCfgRev = BigInt(commRow.config_revision);
     if (input.configRevision > currentCfgRev) {
       return { applied: false, policyState: null };
     }
 
     const cfgRow = await client.query<{
       manifest_sha256: Hex;
+      origin_url: string | null;
+      origin_sha256: string | null;
+      origin_revision: string;
       validation_state: "ok" | "missing" | "invalid";
       verified_revocations_json: unknown;
     }>(
-      `SELECT manifest_sha256, validation_state, verified_revocations_json FROM config_revisions
+      `SELECT manifest_sha256, origin_url, origin_sha256, origin_revision,
+              validation_state, verified_revocations_json
+         FROM config_revisions
         WHERE deployment_id = $1 AND community_id = $2 AND config_revision = $3
           AND block_number = $4 AND block_hash = $5 AND tx_hash = $6 AND log_index = $7
         FOR UPDATE`,
@@ -4024,7 +4087,8 @@ export async function commitFencedConfigHydration(
       ],
     );
     if (cfgRow.rowCount !== 1) return { applied: false, policyState: null };
-    if (decodedRepairLog.manifestSha256 !== cfgRow.rows[0]!.manifest_sha256.toLowerCase()) {
+    const cfg = cfgRow.rows[0]!;
+    if (decodedRepairLog.manifestSha256 !== cfg.manifest_sha256.toLowerCase()) {
       return { applied: false, policyState: null };
     }
 
@@ -4037,18 +4101,37 @@ export async function commitFencedConfigHydration(
     const storedSameRev = storedSameRevRes.rows.map((r) => ({ publisher: r.publisher, fromBlock: r.from_block }));
     const storedSameRevKeys = revocationSetKeys(storedSameRev);
     const verifiedKeys =
-      parseVerifiedRevocationKeys(cfgRow.rows[0]!.verified_revocations_json) ??
-      (cfgRow.rows[0]!.validation_state === "ok" || storedSameRev.length > 0 ? storedSameRevKeys : null);
+      parseVerifiedRevocationKeys(cfg.verified_revocations_json) ??
+      (cfg.validation_state === "ok" || storedSameRev.length > 0 ? storedSameRevKeys : null);
     const incomingKeys = revocationSetKeys(normRevocations);
 
     let effectiveValidation: "ok" | "invalid" = input.validationState;
+    let verifiedOriginUrl: string | null = cfg.origin_url;
     if (effectiveValidation === "ok") {
       insist(
-        sha256Hex(input.rawManifestBytes) === cfgRow.rows[0]!.manifest_sha256,
+        sha256Hex(input.rawManifestBytes) === cfg.manifest_sha256,
         "config_manifest_sha256_mismatch",
         "Repaired configuration bytes do not match on-chain manifestSha256",
         409,
       );
+      if (cfg.origin_sha256 === null) {
+        insist(
+          input.originUrl === undefined || input.originUrl === null,
+          "origin_sha256_mismatch",
+          "Repaired configuration originUrl must be null when on-chain originSha256 is null",
+          409,
+        );
+        verifiedOriginUrl = null;
+      } else {
+        const candidateOriginUrl = input.originUrl !== undefined ? input.originUrl : cfg.origin_url;
+        insist(
+          candidateOriginUrl !== null && sha256Hex(candidateOriginUrl) === cfg.origin_sha256.toLowerCase(),
+          "origin_sha256_mismatch",
+          "Repaired configuration originUrl does not match on-chain originSha256",
+          409,
+        );
+        verifiedOriginUrl = candidateOriginUrl;
+      }
       if (verifiedKeys !== null) {
         insist(
           sameStringList(verifiedKeys, incomingKeys),
@@ -4089,11 +4172,12 @@ export async function commitFencedConfigHydration(
     }
 
     if (effectiveValidation === "ok") {
-      // Always persist the freshly authenticated bytes, clear or replace parsed JSON from the
-      // authenticated repair, and persist the verified revocation set (including []).
+      // Always persist freshly authenticated bytes, verified origin_url, parsed JSON from the
+      // authenticated repair, and the verified revocation set (including []).
       await client.query(
         `UPDATE config_revisions
-            SET raw_manifest_bytes = $4,
+            SET origin_url = $7,
+                raw_manifest_bytes = $4,
                 parsed_manifest_json = $5::jsonb,
                 verified_revocations_json = COALESCE(verified_revocations_json, $6::jsonb),
                 validation_state = 'ok'
@@ -4105,6 +4189,7 @@ export async function commitFencedConfigHydration(
           Buffer.from(input.rawManifestBytes),
           input.parsedManifestJson ? JSON.stringify(input.parsedManifestJson) : null,
           JSON.stringify(incomingKeys),
+          verifiedOriginUrl,
         ],
       );
       for (const rev of normRevocations) {
@@ -4185,19 +4270,33 @@ export async function commitFencedConfigHydration(
       );
     }
 
+    const stillApplicableOrigin =
+      effectiveValidation === "ok" &&
+      commRow.origin_sha256 === cfg.origin_sha256 &&
+      commRow.origin_revision === cfg.origin_revision &&
+      (input.configRevision === currentCfgRev || commRow.origin_url === null);
+    const nextCommunityOriginUrl = stillApplicableOrigin ? verifiedOriginUrl : commRow.origin_url;
+
     const contiguous = await client.query<{ ok_cnt: string }>(
       `SELECT COUNT(*) FILTER (WHERE config_revision BETWEEN 1 AND $3 AND validation_state = 'ok' AND block_number <= $4)::text AS ok_cnt
          FROM config_revisions
         WHERE deployment_id = $1 AND community_id = $2`,
       [input.deploymentId, input.communityId, currentCfgRev.toString(), depRow.served_block],
     );
+    const originResolvedForCurrent = commRow.origin_sha256 === null || nextCommunityOriginUrl !== null;
     const nextPolicyState: "ok" | "pending" =
-      currentCfgRev >= 1n && BigInt(contiguous.rows[0]!.ok_cnt) === currentCfgRev ? "ok" : "pending";
+      originResolvedForCurrent &&
+      currentCfgRev >= 1n &&
+      BigInt(contiguous.rows[0]!.ok_cnt) === currentCfgRev
+        ? "ok"
+        : "pending";
 
     await client.query(
-      `UPDATE communities SET policy_state = $3
+      `UPDATE communities
+          SET policy_state = $3,
+              origin_url = $4
         WHERE deployment_id = $1 AND community_id = $2`,
-      [input.deploymentId, input.communityId, nextPolicyState],
+      [input.deploymentId, input.communityId, nextPolicyState, nextCommunityOriginUrl],
     );
 
     const commPosts = await client.query<{ post_id: Hex }>(
@@ -4428,38 +4527,14 @@ export interface HoldResolutionInput {
   readonly logIndex?: number;
 }
 
-async function freezeDeploymentDurably(
-  pool: PgPool,
-  deploymentId: string,
-  freezeReason: string,
-): Promise<void> {
-  await withTransaction(pool, async (client) => {
-    await client.query(
-      `UPDATE deployments
-          SET freeze_reason = $2,
-              reconciliation_version = reconciliation_version + 1
-        WHERE deployment_id = $1`,
-      [deploymentId, freezeReason],
-    );
-    await client.query(
-      `UPDATE tip_watcher_state
-          SET observed_tip_block = NULL,
-              observed_tip_hash = NULL,
-              covered_from_block = NULL,
-              last_ok_at = NULL,
-              last_error = $2
-        WHERE deployment_id = $1`,
-      [deploymentId, freezeReason],
-    );
-  });
-}
-
 /**
  * Atomically reduces and publishes a new safe reconciled/served block (deriving its
  * timestamp from canonical block_headers), checking expectedReconciliationVersion,
  * refusing backward publication outside rollback, verifying canonical header coverage
- * and complete Directory configuration reduction independently of the callback, and
- * resolving each named adverse hold individually.
+ * (including initial publication, stored anchors, and decimal-safe numeric ordering)
+ * BEFORE any reduction writes, recording any proven coverage-break freeze under the
+ * already-held deployments FOR UPDATE lock, verifying complete Directory configuration
+ * reduction independently of the callback, and resolving each named adverse hold individually.
  */
 export async function publishSafeStateAndResolveHolds(
   pool: PgPool,
@@ -4472,11 +4547,19 @@ export async function publishSafeStateAndResolveHolds(
     readonly resolutions: readonly HoldResolutionInput[];
   },
 ): Promise<{ readonly resolvedCount: number }> {
-  try {
-    return await withTransaction(pool, async (client) => {
+  const outcome = await withTransaction(
+    pool,
+    async (
+      client,
+    ): Promise<
+      | { readonly ok: true; readonly resolvedCount: number }
+      | { readonly ok: false; readonly error: AggregateError }
+    > => {
       const depRes = await client.query<{
         directory_address: string;
         posts_address: string;
+        directory_start_block: string;
+        posts_start_block: string;
         reconciliation_version: string;
         scanned_block: string | null;
         reconciled_block: string | null;
@@ -4485,7 +4568,8 @@ export async function publishSafeStateAndResolveHolds(
         served_block_hash: string | null;
         freeze_reason: string | null;
       }>(
-        `SELECT directory_address, posts_address, reconciliation_version, scanned_block,
+        `SELECT directory_address, posts_address, directory_start_block, posts_start_block,
+                reconciliation_version, scanned_block,
                 reconciled_block, reconciled_block_hash, served_block, served_block_hash,
                 freeze_reason
            FROM deployments
@@ -4529,19 +4613,34 @@ export async function publishSafeStateAndResolveHolds(
         );
       }
 
-      const headerRes = await client.query<{ block_timestamp: string }>(
-        `SELECT block_timestamp FROM block_headers
-          WHERE deployment_id = $1 AND block_number = $2 AND block_hash = $3 AND canonical = TRUE`,
-        [input.deploymentId, input.safeBlockNumber.toString(), input.safeBlockHash],
-      );
-      insist(headerRes.rowCount === 1, "safe_header_not_canonical", "Safe block header must be canonical", 409);
-      const safeBlockTs = Number(headerRes.rows[0]!.block_timestamp);
+      // Helper committing a durable freeze + watcher reset + worker fence bump UNDER the
+      // already-held deployments FOR UPDATE lock before any reducer mutation has occurred.
+      const freezeUnderLock = async (
+        reason: string,
+        message: string,
+      ): Promise<{ readonly ok: false; readonly error: AggregateError }> => {
+        await client.query(
+          `UPDATE deployments
+              SET freeze_reason = $2,
+                  reconciliation_version = reconciliation_version + 1
+            WHERE deployment_id = $1`,
+          [input.deploymentId, reason],
+        );
+        await client.query(
+          `UPDATE tip_watcher_state
+              SET observed_tip_block = NULL,
+                  observed_tip_hash = NULL,
+                  covered_from_block = NULL,
+                  last_ok_at = NULL,
+                  last_error = $2
+            WHERE deployment_id = $1`,
+          [input.deploymentId, reason],
+        );
+        return { ok: false, error: new AggregateError(reason, message, 409) };
+      };
 
-      // Verify the served_block anchor header (when set), contiguous linked canonical
-      // block_headers across (served_block, safeBlockNumber], AND every canonical raw_log and
-      // config_revisions row at <= safeBlockNumber against block_headers (LEFT JOIN so
-      // missing/mismatched headers can NEVER hide an unreduced configuration; any break
-      // triggers durable deployment freeze).
+      // 1. Verify stored database anchor headers BEFORE validating candidate safeBlockHash,
+      //    so a disappeared served/reconciled header always freezes even on same-height retry.
       if (dep.served_block !== null) {
         const servedHeaderCheck = await client.query(
           `SELECT 1 FROM block_headers
@@ -4549,28 +4648,68 @@ export async function publishSafeStateAndResolveHolds(
           [input.deploymentId, dep.served_block, dep.served_block_hash],
         );
         if (servedHeaderCheck.rowCount !== 1) {
-          throw new AggregateError(
+          return await freezeUnderLock(
             "canonical_header_coverage_break",
             `Current served_block ${dep.served_block} lacks its canonical block header`,
-            409,
           );
         }
       }
+      if (
+        dep.reconciled_block !== null &&
+        (dep.served_block === null ||
+          dep.reconciled_block !== dep.served_block ||
+          dep.reconciled_block_hash !== dep.served_block_hash)
+      ) {
+        const reconciledHeaderCheck = await client.query(
+          `SELECT 1 FROM block_headers
+            WHERE deployment_id = $1 AND block_number = $2 AND block_hash = $3 AND canonical = TRUE`,
+          [input.deploymentId, dep.reconciled_block, dep.reconciled_block_hash],
+        );
+        if (reconciledHeaderCheck.rowCount !== 1) {
+          return await freezeUnderLock(
+            "canonical_header_coverage_break",
+            `Current reconciled_block ${dep.reconciled_block} lacks its canonical block header`,
+          );
+        }
+      }
+
+      // 2. Verify canonical header at safeBlockNumber: a missing canonical header at <= scanned_block
+      //    is a proven database coverage break (freeze under lock), whereas a stale caller hash
+      //    against an intact canonical header remains a normal rejection without freezing.
+      const canonAtSafeRes = await client.query<{ block_hash: string; block_timestamp: string }>(
+        `SELECT block_hash, block_timestamp FROM block_headers
+          WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE`,
+        [input.deploymentId, input.safeBlockNumber.toString()],
+      );
+      if (canonAtSafeRes.rowCount !== 1) {
+        return await freezeUnderLock(
+          "canonical_header_coverage_break",
+          `No canonical block header exists at scanned target height ${input.safeBlockNumber}`,
+        );
+      }
+      if (canonAtSafeRes.rows[0]!.block_hash !== input.safeBlockHash) {
+        throw new AggregateError("safe_header_not_canonical", "Safe block header must be canonical", 409);
+      }
+      const safeBlockTs = Number(canonAtSafeRes.rows[0]!.block_timestamp);
+
+      // 3. Verify contiguous parent-linked canonical block_headers using qualified numeric ordering
+      //    (bh.block_number ASC) across BOTH initial publication (served_block IS NULL) and
+      //    subsequent advances (served_block, safeBlockNumber].
       if (dep.served_block !== null && input.safeBlockNumber > BigInt(dep.served_block)) {
         const prevServed = BigInt(dep.served_block);
         const expectedCount = input.safeBlockNumber - prevServed;
         const chainHeaders = await client.query<{
-          block_number: string;
+          block_number_text: string;
           block_hash: string;
           parent_hash: string;
         }>(
-          `SELECT block_number::text AS block_number, block_hash, parent_hash
-             FROM block_headers
-            WHERE deployment_id = $1
-              AND canonical = TRUE
-              AND block_number > $2
-              AND block_number <= $3
-            ORDER BY block_number ASC`,
+          `SELECT bh.block_number::text AS block_number_text, bh.block_hash, bh.parent_hash
+             FROM block_headers bh
+            WHERE bh.deployment_id = $1
+              AND bh.canonical = TRUE
+              AND bh.block_number > $2
+              AND bh.block_number <= $3
+            ORDER BY bh.block_number ASC`,
           [input.deploymentId, dep.served_block, input.safeBlockNumber.toString()],
         );
         let prevHash = dep.served_block_hash;
@@ -4578,7 +4717,7 @@ export async function publishSafeStateAndResolveHolds(
         let chainIntact = BigInt(chainHeaders.rows.length) === expectedCount && prevHash !== null;
         if (chainIntact) {
           for (const hdr of chainHeaders.rows) {
-            if (BigInt(hdr.block_number) !== expectedHeight || hdr.parent_hash !== prevHash) {
+            if (BigInt(hdr.block_number_text) !== expectedHeight || hdr.parent_hash !== prevHash) {
               chainIntact = false;
               break;
             }
@@ -4590,21 +4729,98 @@ export async function publishSafeStateAndResolveHolds(
           }
         }
         if (!chainIntact) {
-          throw new AggregateError(
+          return await freezeUnderLock(
             "canonical_header_coverage_break",
             `Canonical block_headers gap or parent mismatch between served_block ${dep.served_block} and safeBlockNumber ${input.safeBlockNumber}`,
-            409,
+          );
+        }
+      } else if (dep.served_block === null) {
+        const dirStart = BigInt(dep.directory_start_block);
+        const postsStart = BigInt(dep.posts_start_block);
+        const admittedStart = dirStart < postsStart ? dirStart : postsStart;
+        const minKnownRes = await client.query<{ min_h: string | null }>(
+          `SELECT MIN(h)::text AS min_h FROM (
+             SELECT MIN(bh.block_number) AS h
+               FROM block_headers bh
+              WHERE bh.deployment_id = $1 AND bh.canonical = TRUE AND bh.block_number <= $2
+             UNION ALL
+             SELECT MIN(rl.block_number) AS h
+               FROM raw_logs rl
+              WHERE rl.deployment_id = $1 AND rl.contract_address IN ($3, $4)
+                AND rl.canonical = TRUE AND rl.block_number <= $2
+             UNION ALL
+             SELECT MIN(cr.block_number) AS h
+               FROM config_revisions cr
+              WHERE cr.deployment_id = $1 AND cr.block_number <= $2
+             UNION ALL
+             SELECT MIN(sr.from_block) AS h
+               FROM scan_ranges sr
+              WHERE sr.deployment_id = $1 AND sr.contract_address IN ($3, $4)
+                AND sr.canonical = TRUE AND sr.from_block <= $2
+           ) t`,
+          [input.deploymentId, input.safeBlockNumber.toString(), dep.directory_address, dep.posts_address],
+        );
+        const minKnown = minKnownRes.rows[0]?.min_h !== null && minKnownRes.rows[0]?.min_h !== undefined
+          ? BigInt(minKnownRes.rows[0]!.min_h)
+          : null;
+        const walkStart =
+          input.safeBlockNumber >= admittedStart
+            ? minKnown !== null && minKnown < admittedStart
+              ? minKnown
+              : admittedStart
+            : minKnown ?? input.safeBlockNumber;
+        const expectedCount = input.safeBlockNumber - walkStart + 1n;
+        const initHeaders = await client.query<{
+          block_number_text: string;
+          block_hash: string;
+          parent_hash: string;
+        }>(
+          `SELECT bh.block_number::text AS block_number_text, bh.block_hash, bh.parent_hash
+             FROM block_headers bh
+            WHERE bh.deployment_id = $1
+              AND bh.canonical = TRUE
+              AND bh.block_number >= $2
+              AND bh.block_number <= $3
+            ORDER BY bh.block_number ASC`,
+          [input.deploymentId, walkStart.toString(), input.safeBlockNumber.toString()],
+        );
+        let chainIntact = BigInt(initHeaders.rows.length) === expectedCount;
+        if (chainIntact) {
+          let prevHash: string | null = null;
+          let expectedHeight = walkStart;
+          for (const hdr of initHeaders.rows) {
+            if (
+              BigInt(hdr.block_number_text) !== expectedHeight ||
+              (prevHash !== null && hdr.parent_hash !== prevHash)
+            ) {
+              chainIntact = false;
+              break;
+            }
+            prevHash = hdr.block_hash;
+            expectedHeight += 1n;
+          }
+          if (prevHash !== input.safeBlockHash) {
+            chainIntact = false;
+          }
+        }
+        if (!chainIntact) {
+          return await freezeUnderLock(
+            "canonical_header_coverage_break",
+            `Initial canonical block_headers gap or parent mismatch across [${walkStart}, ${input.safeBlockNumber}]`,
           );
         }
       }
 
+      // 4. Verify every canonical raw_log and config_revisions row at <= safeBlockNumber
+      //    has a consistent canonical block header (LEFT JOIN so missing/mismatched headers
+      //    can never hide an unreduced configuration).
       const brokenLogHeader = await client.query<{
-        block_number: string;
+        block_number_text: string;
         block_hash: string;
         tx_hash: string;
         log_index: number;
       }>(
-        `SELECT rl.block_number::text AS block_number, rl.block_hash, rl.tx_hash, rl.log_index
+        `SELECT rl.block_number::text AS block_number_text, rl.block_hash, rl.tx_hash, rl.log_index
            FROM raw_logs rl
            LEFT JOIN block_headers bh
              ON bh.deployment_id = rl.deployment_id
@@ -4625,19 +4841,18 @@ export async function publishSafeStateAndResolveHolds(
       );
       if (brokenLogHeader.rowCount !== 0) {
         const b = brokenLogHeader.rows[0]!;
-        throw new AggregateError(
+        return await freezeUnderLock(
           "canonical_header_coverage_break",
-          `Canonical log ${b.tx_hash}:${b.log_index} at block ${b.block_number} (${b.block_hash}) lacks a consistent canonical block header`,
-          409,
+          `Canonical log ${b.tx_hash}:${b.log_index} at block ${b.block_number_text} (${b.block_hash}) lacks a consistent canonical block header`,
         );
       }
 
       const brokenCfgHeader = await client.query<{
         community_id: string;
         config_revision: string;
-        block_number: string;
+        block_number_text: string;
       }>(
-        `SELECT cr.community_id, cr.config_revision::text AS config_revision, cr.block_number::text AS block_number
+        `SELECT cr.community_id, cr.config_revision::text AS config_revision, cr.block_number::text AS block_number_text
            FROM config_revisions cr
            LEFT JOIN block_headers bh
              ON bh.deployment_id = cr.deployment_id
@@ -4651,10 +4866,9 @@ export async function publishSafeStateAndResolveHolds(
       );
       if (brokenCfgHeader.rowCount !== 0) {
         const b = brokenCfgHeader.rows[0]!;
-        throw new AggregateError(
+        return await freezeUnderLock(
           "canonical_header_coverage_break",
-          `Config revision ${b.config_revision} at block ${b.block_number} lacks a consistent canonical block header`,
-          409,
+          `Config revision ${b.config_revision} at block ${b.block_number_text} lacks a consistent canonical block header`,
         );
       }
 
@@ -5147,14 +5361,11 @@ export async function publishSafeStateAndResolveHolds(
       resolvedCount++;
     }
 
-    return { resolvedCount };
-    });
-  } catch (error) {
-    if (error instanceof AggregateError && error.code === "canonical_header_coverage_break") {
-      await freezeDeploymentDurably(pool, input.deploymentId, "canonical_header_coverage_break");
-    }
-    throw error;
-  }
+    return { ok: true, resolvedCount };
+    },
+  );
+  if (!outcome.ok) throw outcome.error;
+  return { resolvedCount: outcome.resolvedCount };
 }
 
 export async function recordModerationOverride(
