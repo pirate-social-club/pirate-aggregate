@@ -111,6 +111,20 @@ CREATE INDEX scan_ranges_canonical_coverage
   ON scan_ranges (deployment_id, contract_address, from_block, to_block)
   WHERE canonical = TRUE;
 
+CREATE TABLE projection_applied_events (
+  deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+  contract_address TEXT NOT NULL,
+  block_hash TEXT NOT NULL,
+  tx_hash TEXT NOT NULL,
+  log_index INTEGER NOT NULL,
+  block_number NUMERIC(20,0) NOT NULL,
+  reconciliation_version NUMERIC(20,0) NOT NULL,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (deployment_id, contract_address, block_hash, tx_hash, log_index),
+  FOREIGN KEY (deployment_id, contract_address, block_hash, tx_hash, log_index)
+    REFERENCES raw_logs(deployment_id, contract_address, block_hash, tx_hash, log_index)
+);
+
 CREATE TABLE adverse_holds (
   hold_id UUID PRIMARY KEY,
   deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
@@ -335,11 +349,26 @@ CREATE TABLE community_discovery_state (
   response_version NUMERIC(20,0) NOT NULL,
   issued_at_ms BIGINT NOT NULL,
   grant_expires_at_ms BIGINT NOT NULL,
+  resync_required BOOLEAN NOT NULL DEFAULT FALSE,
+  resync_epoch NUMERIC(20,0) NOT NULL DEFAULT 0,
   features_json JSONB NOT NULL,
   display_json JSONB NOT NULL,
   last_ok_at TIMESTAMPTZ NOT NULL,
   last_error TEXT,
   PRIMARY KEY (deployment_id, community_id),
+  FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)
+);
+
+CREATE TABLE community_generation_watermarks (
+  deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+  community_id TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  max_response_version NUMERIC(20,0) NOT NULL,
+  max_issued_at_ms BIGINT NOT NULL,
+  max_head_seq NUMERIC(20,0) NOT NULL,
+  max_compaction_floor_seq NUMERIC(20,0) NOT NULL,
+  retired BOOLEAN NOT NULL DEFAULT FALSE,
+  PRIMARY KEY (deployment_id, community_id, generation),
   FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)
 );
 
@@ -351,6 +380,7 @@ CREATE TABLE discovery_snapshot_attempts (
   snapshot_id TEXT NOT NULL,
   binding_digest TEXT NOT NULL,
   reconciliation_version NUMERIC(20,0) NOT NULL,
+  resync_epoch NUMERIC(20,0) NOT NULL DEFAULT 0,
   base_seq NUMERIC(20,0) NOT NULL,
   highest_head_seq NUMERIC(20,0) NOT NULL,
   compaction_floor_seq NUMERIC(20,0) NOT NULL,
@@ -416,6 +446,7 @@ CREATE TABLE discovery_delta_chains (
   generation TEXT NOT NULL,
   binding_digest TEXT NOT NULL,
   reconciliation_version NUMERIC(20,0) NOT NULL,
+  resync_epoch NUMERIC(20,0) NOT NULL DEFAULT 0,
   start_since NUMERIC(20,0) NOT NULL,
   next_since NUMERIC(20,0) NOT NULL,
   highest_head_seq NUMERIC(20,0) NOT NULL,

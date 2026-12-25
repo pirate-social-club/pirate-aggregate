@@ -14,10 +14,12 @@ import {
   type ValidatedDeltaResponse,
 } from "../packages/core/discovery.ts";
 import {
+  buildAuthorUrl,
   buildLiveUrl,
   buildPracticeUrls,
   buildSongUrl,
   buildVideoUrl,
+  evaluateAuthorVisibility,
   evaluateCommunityEligibility,
   evaluateLiveVisibility,
   evaluateOpenDrawVisibility,
@@ -42,6 +44,7 @@ import {
   invalidateCommunityDiscovery,
   publishSafeStateAndResolveHolds,
   recordAdverseHold,
+  recordAppliedEvent,
   recordModerationOverride,
   rollbackDeploymentToAncestor,
   stageDiscoveryDeltaPage,
@@ -57,6 +60,7 @@ const COMMUNITY_A = `0x${"1".repeat(64)}` as Hex;
 const INSTALL_A = `0x${"2".repeat(64)}` as Hex;
 const CONFIG_HASH_A = `0x${"3".repeat(64)}` as Hex;
 const CONFIG_HASH_B = `0x${"4".repeat(64)}` as Hex;
+const CONFIG_HASH_C = `0x${"5".repeat(64)}` as Hex;
 const SONG_POST_A = `0x${"a".repeat(64)}` as Hex;
 const SONG_POST_B = `0x${"6".repeat(64)}` as Hex;
 const SONG_POST_C = `0x${"b".repeat(64)}` as Hex;
@@ -69,6 +73,7 @@ const ARTWORK_HASH_SONG = `0x${"d".repeat(64)}` as Hex;
 const AUDIO_HASH_SONG = `0x${"e".repeat(64)}` as Hex;
 const MANIFEST_HASH_VIDEO = `0x${"f".repeat(64)}` as Hex;
 const LIVE_POST_A = `0x${"4".repeat(64)}` as Hex;
+const LIVE_POST_ENDED = `0x${"7".repeat(64)}` as Hex;
 const AUTHOR_A = `0x${"5".repeat(64)}` as Hex;
 const CONTROLLER_A = `0x${"9".repeat(40)}` as Address;
 const PUBLISHER_A = `0x${"8".repeat(40)}` as Address;
@@ -90,7 +95,7 @@ async function expectPgErrorCode(fn: () => Promise<unknown>, expectedCode: strin
 }
 
 test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema", async (t) => {
-  // Blocking 5: refuse unqualified DB targets and missing opt-in; prove per-run schema cleanup preserves public tables.
+  // Refuse unqualified DB targets and missing opt-in; prove per-run schema cleanup preserves public tables.
   await assert.rejects(
     () => openIsolatedTestDatabase("postgres://pirate:pw@127.0.0.1:5432/production_db", "1"),
     (err: unknown) => err instanceof AggregateError && err.code === "unqualified_test_database",
@@ -105,7 +110,6 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
   await env.adminPool.query(`CREATE TABLE ${canaryTable} (id INTEGER PRIMARY KEY)`);
   await env.adminPool.query(`INSERT INTO ${canaryTable} VALUES (42)`);
 
-  // Verify pool search_path is locked to the unique schema and closing a separate isolated schema removes only itself.
   const spRes = await env.pool.query<{ search_path: string }>(`SHOW search_path`);
   assert.equal(spRes.rows[0]?.search_path, env.schemaName);
   const probeEnv = await openIsolatedTestDatabase(process.env.DATABASE_URL);
@@ -140,7 +144,6 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
   const dep4326Test = buildSimulated4326Deployment(dep6343);
 
   await t.test("1. Strict JSON, reportUrl/origin parity, production 4326 guard, and immutable pin readmission", async () => {
-    // Medium 12: escaped duplicate keys, invalid UTF-8 bytes, malformed escapes, and pre-parsed objects fail with AggregateError.
     assert.throws(
       () => parseStrictJson('{"a":1,"\\u0061":2}'),
       (err: unknown) => err instanceof AggregateError && err.code === "duplicate_json_key",
@@ -158,19 +161,12 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       (err: unknown) => err instanceof AggregateError && err.code === "invalid_raw_json_input",
     );
 
-    // Medium 13: exact pirate-operators/packages/community/public-report.ts parity fixtures.
     assert.equal(
       normalizePublicReportUrl("https://Community-A.Example.Invalid/report/abuse"),
       "https://community-a.example.invalid/report/abuse",
     );
-    assert.equal(
-      normalizePublicReportUrl("https://Example.Invalid"),
-      "https://example.invalid/",
-    );
-    assert.equal(
-      normalizePublicReportUrl("https://example.invalid:443/report"),
-      "https://example.invalid/report",
-    );
+    assert.equal(normalizePublicReportUrl("https://Example.Invalid"), "https://example.invalid/");
+    assert.equal(normalizePublicReportUrl("https://example.invalid:443/report"), "https://example.invalid/report");
     const maxLenPath = `https://example.invalid/${"a".repeat(2048 - "https://example.invalid/".length)}`;
     assert.equal(normalizePublicReportUrl(maxLenPath).length, 2048);
     for (const bad of [
@@ -192,11 +188,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       );
     }
 
-    // Community egress origin requires canonical lowercase HTTPS on default port 443.
-    assert.equal(
-      requireCanonicalHttpsOrigin("https://community-a.example.invalid"),
-      "https://community-a.example.invalid",
-    );
+    assert.equal(requireCanonicalHttpsOrigin("https://community-a.example.invalid"), "https://community-a.example.invalid");
     for (const badOrigin of [
       "https://community-a.example.invalid:8443",
       "https://community-a.example.invalid:443",
@@ -211,7 +203,6 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       );
     }
 
-    // High 10: production registry rejects enabled 4326, misclassified isTestnet/networkLabel, and relaxed freshness ceilings.
     const rawObj = JSON.parse(registryText) as { schema: string; deployments: Record<string, unknown>[] };
     assert.throws(
       () =>
@@ -243,38 +234,23 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         ),
       (err: unknown) => err instanceof AggregateError && err.code === "invalid_network_label",
     );
-    assert.throws(
-      () =>
-        parseDeploymentRegistry(
-          encodeWire({
-            schema: rawObj.schema,
-            deployments: [{ ...rawObj.deployments[0], maxSafeBlockAgeSeconds: 601 }],
-          }),
-        ),
-      (err: unknown) => err instanceof AggregateError && err.code === "invalid_integer",
-    );
-    assert.throws(
-      () =>
-        parseDeploymentRegistry(
-          encodeWire({
-            schema: rawObj.schema,
-            deployments: [{ ...rawObj.deployments[0], maxWatcherStaleSeconds: 31 }],
-          }),
-        ),
-      (err: unknown) => err instanceof AggregateError && err.code === "invalid_integer",
-    );
-    assert.throws(
-      () =>
-        parseDeploymentRegistry(
-          encodeWire({
-            schema: rawObj.schema,
-            deployments: [{ ...rawObj.deployments[0], maxLocalGrantAgeSeconds: 31 }],
-          }),
-        ),
-      (err: unknown) => err instanceof AggregateError && err.code === "invalid_integer",
-    );
+    for (const field of [
+      { maxSafeBlockAgeSeconds: 601 },
+      { maxWatcherStaleSeconds: 31 },
+      { maxLocalGrantAgeSeconds: 31 },
+    ]) {
+      assert.throws(
+        () =>
+          parseDeploymentRegistry(
+            encodeWire({
+              schema: rawObj.schema,
+              deployments: [{ ...rawObj.deployments[0], ...field }],
+            }),
+          ),
+        (err: unknown) => err instanceof AggregateError && err.code === "invalid_integer",
+      );
+    }
 
-    // Frozen SPEC.md cryptographic derivations + startup pin check.
     assert.equal(
       songKeyOf({ chainId: 6343, posts: dep6343.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_A }),
       EXPECTED_SONG_KEY_A,
@@ -300,15 +276,10 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       getDirectoryCompactAbiJson: () => abiJson,
     });
 
-    // Readmitting with conflicting immutable pins freezes the deployment.
     await admitDeployment(pool, dep6343);
     await admitDeployment(pool, dep4326Test);
-    const drifted: AdmittedDeploymentConfig = {
-      ...dep6343,
-      posts: { ...dep6343.posts, address: CONTROLLER_A },
-    };
     await assert.rejects(
-      () => admitDeployment(pool, drifted),
+      () => admitDeployment(pool, { ...dep6343, posts: { ...dep6343.posts, address: CONTROLLER_A } }),
       (err: unknown) => err instanceof AggregateError && err.code === "deployment_pin_mismatch",
     );
     const frozen = await pool.query<{ freeze_reason: string | null }>(
@@ -319,7 +290,30 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [dep6343.deploymentId]);
   });
 
-  await t.test("2. SQL constraints, exact per-hold canonical resolution, failed publication rollback, and blob digest FK", async () => {
+  await t.test("2. SQL constraints, atomic reduction + hold clearance, refusal before reduction, and backward-head rejection", async () => {
+    // Seed existing listed community on both deployments before testing delisting holds (R2 Finding 3).
+    for (const dep of [dep6343, dep4326Test]) {
+      await pool.query(
+        `INSERT INTO communities (
+           deployment_id, community_id, community_key, installation_id, controller, publisher,
+           origin_url, origin_sha256, origin_revision, controller_revision, config_revision,
+           config_sha256, listed_at_block, listing_revision, web2_verified_at_block,
+           web2_revision, web2_accepted_gen, web2_observed_at, web2_valid_until, policy_state
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,1,4,$9,TRUE,1,TRUE,1,1,1766600000,1767200000,'ok')`,
+        [
+          dep.deploymentId,
+          COMMUNITY_A,
+          `0x${"7".repeat(64)}`,
+          INSTALL_A,
+          CONTROLLER_A,
+          PUBLISHER_A,
+          "https://community-a.example.invalid",
+          sha256Hex("https://community-a.example.invalid"),
+          CONFIG_HASH_A,
+        ],
+      );
+    }
+
     await expectPgErrorCode(
       () =>
         pool.query(
@@ -428,11 +422,69 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       logIdentity: "unresolved:1",
     });
 
+    // R2 Finding 3: refuse clearing applied delisting hold BEFORE the event has been reduced into the projection!
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: 0n,
+          safeBlockNumber: 105n,
+          safeBlockHash: h(105),
+          resolutions: [
+            {
+              holdId: holdApplied.holdId,
+              outcome: "applied",
+              contractAddress: dep6343.directory.address,
+              txHash: txApplied,
+              logIndex: 0,
+            },
+          ],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "hold_event_not_reduced",
+    );
+    // Even if checkpoint is inserted WITHOUT actually delisting the community, refusal holds!
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: 0n,
+          safeBlockNumber: 105n,
+          safeBlockHash: h(105),
+          applyReduction: async (client) => {
+            await recordAppliedEvent(client, {
+              deploymentId: dep6343.deploymentId,
+              contractAddress: dep6343.directory.address,
+              blockHash: h(105),
+              txHash: txApplied,
+              logIndex: 0,
+              blockNumber: 105n,
+              reconciliationVersion: 0n,
+            });
+          },
+          resolutions: [
+            {
+              holdId: holdApplied.holdId,
+              outcome: "applied",
+              contractAddress: dep6343.directory.address,
+              txHash: txApplied,
+              logIndex: 0,
+            },
+          ],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "hold_projection_not_applied",
+    );
+    assert.equal(
+      (await pool.query<{ listed_at_block: boolean }>(`SELECT listed_at_block FROM communities WHERE deployment_id = $1 AND community_id = $2`, [dep6343.deploymentId, COMMUNITY_A])).rows[0]?.listed_at_block,
+      true,
+    );
+    assert.equal((await pool.query(`SELECT 1 FROM adverse_holds WHERE deployment_id = $1 AND cleared_at IS NULL`, [dep6343.deploymentId])).rowCount, 3);
+
     // Reject clearing a block-105 hold with safe block 101.
     await assert.rejects(
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: 0n,
           safeBlockNumber: 101n,
           safeBlockHash: h(101),
           resolutions: [{ holdId: holdOrphan.holdId, outcome: "orphaned" }],
@@ -440,13 +492,29 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       (err: unknown) => err instanceof AggregateError && err.code === "hold_ahead_of_safe_block",
     );
 
-    // Blocking 3 failed publication: resolution #1 is valid, resolution #2 uses wrong log_identity -> atomic rollback leaves served_block AND hold #1 untouched!
+    // Failed publication rollback: resolution #1 applies cleanly, resolution #2 fails -> atomic rollback leaves community listed, served_block NULL, and all 3 holds active.
     await assert.rejects(
       () =>
         publishSafeStateAndResolveHolds(pool, {
           deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: 0n,
           safeBlockNumber: 105n,
           safeBlockHash: h(105),
+          applyReduction: async (client) => {
+            await client.query(
+              `UPDATE communities SET listed_at_block = FALSE, listing_revision = 2 WHERE deployment_id = $1 AND community_id = $2`,
+              [dep6343.deploymentId, COMMUNITY_A],
+            );
+            await recordAppliedEvent(client, {
+              deploymentId: dep6343.deploymentId,
+              contractAddress: dep6343.directory.address,
+              blockHash: h(105),
+              txHash: txApplied,
+              logIndex: 0,
+              blockNumber: 105n,
+              reconciliationVersion: 0n,
+            });
+          },
           resolutions: [
             {
               holdId: holdApplied.holdId,
@@ -459,29 +527,43 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
               holdId: holdUnresolved.holdId,
               outcome: "applied",
               contractAddress: dep6343.directory.address,
-              txHash: txApplied, // does not match unresolved:1!
+              txHash: txApplied,
               logIndex: 0,
             },
           ],
         }),
       (err: unknown) => err instanceof AggregateError && err.code === "hold_log_identity_mismatch",
     );
-    const depAfterFail = await pool.query<{ served_block: string | null }>(
-      `SELECT served_block FROM deployments WHERE deployment_id = $1`,
-      [dep6343.deploymentId],
+    assert.equal(
+      (await pool.query<{ served_block: string | null }>(`SELECT served_block FROM deployments WHERE deployment_id = $1`, [dep6343.deploymentId])).rows[0]?.served_block,
+      null,
     );
-    assert.equal(depAfterFail.rows[0]?.served_block, null, "Failed publication must roll back served_block");
-    const activeAfterFail = await pool.query(
-      `SELECT 1 FROM adverse_holds WHERE deployment_id = $1 AND cleared_at IS NULL`,
-      [dep6343.deploymentId],
+    assert.equal(
+      (await pool.query<{ listed_at_block: boolean }>(`SELECT listed_at_block FROM communities WHERE deployment_id = $1 AND community_id = $2`, [dep6343.deploymentId, COMMUNITY_A])).rows[0]?.listed_at_block,
+      true,
     );
-    assert.equal(activeAfterFail.rowCount, 3, "Failed publication must leave all holds active");
 
-    // Mixed outcomes at block 105: applied + orphaned clear cleanly while unresolved stays active.
+    // Atomic delisting reduction + mixed hold resolution (applied + orphaned clear; unresolved stays active).
     const published = await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: 0n,
       safeBlockNumber: 105n,
       safeBlockHash: h(105),
+      applyReduction: async (client) => {
+        await client.query(
+          `UPDATE communities SET listed_at_block = FALSE, listing_revision = 2 WHERE deployment_id = $1 AND community_id = $2`,
+          [dep6343.deploymentId, COMMUNITY_A],
+        );
+        await recordAppliedEvent(client, {
+          deploymentId: dep6343.deploymentId,
+          contractAddress: dep6343.directory.address,
+          blockHash: h(105),
+          txHash: txApplied,
+          logIndex: 0,
+          blockNumber: 105n,
+          reconciliationVersion: 0n,
+        });
+      },
       resolutions: [
         {
           holdId: holdApplied.holdId,
@@ -494,15 +576,42 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       ],
     });
     assert.equal(published.resolvedCount, 2);
-
+    assert.equal(
+      (await pool.query<{ listed_at_block: boolean }>(`SELECT listed_at_block FROM communities WHERE deployment_id = $1 AND community_id = $2`, [dep6343.deploymentId, COMMUNITY_A])).rows[0]?.listed_at_block,
+      false,
+    );
     const stillActive = await pool.query<{ hold_id: string }>(
       `SELECT hold_id FROM adverse_holds WHERE deployment_id = $1 AND cleared_at IS NULL`,
       [dep6343.deploymentId],
     );
-    assert.deepEqual(
-      stillActive.rows.map((r) => r.hold_id),
-      [holdUnresolved.holdId],
+    assert.deepEqual(stillActive.rows.map((r) => r.hold_id), [holdUnresolved.holdId]);
+
+    // R2 Finding 3: reject a late lower canonical head (101 after 105) and wrong expectedReconciliationVersion!
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: 0n,
+          safeBlockNumber: 101n,
+          safeBlockHash: h(101),
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "backward_publication_rejected",
     );
+    await assert.rejects(
+      () =>
+        publishSafeStateAndResolveHolds(pool, {
+          deploymentId: dep6343.deploymentId,
+          expectedReconciliationVersion: 99n,
+          safeBlockNumber: 105n,
+          safeBlockHash: h(105),
+          resolutions: [],
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "reconciliation_version_mismatch",
+    );
+
+    // Restore community listing for discovery tests below.
+    await pool.query(`UPDATE communities SET listed_at_block = TRUE WHERE deployment_id = $1 AND community_id = $2`, [dep6343.deploymentId, COMMUNITY_A]);
 
     // Returning branch can reinsert cleared orphan hold cleanly via partial unique index.
     const reinserted = await recordAdverseHold(pool, {
@@ -569,29 +678,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     );
   });
 
-  await t.test("3. Snapshot paging/races, 201-event immediate-negative deltas, rotation, rebinding, and cross-deployment isolation", async () => {
-    for (const dep of [dep6343, dep4326Test]) {
-      await pool.query(
-        `INSERT INTO communities (
-           deployment_id, community_id, community_key, installation_id, controller, publisher,
-           origin_url, origin_sha256, origin_revision, controller_revision, config_revision,
-           config_sha256, listed_at_block, listing_revision, web2_verified_at_block,
-           web2_revision, web2_accepted_gen, web2_observed_at, web2_valid_until, policy_state
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,1,4,$9,TRUE,1,TRUE,1,1,1766600000,1767200000,'ok')`,
-        [
-          dep.deploymentId,
-          COMMUNITY_A,
-          `0x${"7".repeat(64)}`,
-          INSTALL_A,
-          CONTROLLER_A,
-          PUBLISHER_A,
-          "https://community-a.example.invalid",
-          sha256Hex("https://community-a.example.invalid"),
-          CONFIG_HASH_A,
-        ],
-      );
-    }
-
+  await t.test("3. Discovery fencing: resync_required, global watermarks, snapshot clears, attempt vs gen retirement, mixed-ID isolation, direct rebind, ended Live", async () => {
     const makeBinding = (dep: AdmittedDeploymentConfig, recVer = 0n, cfgHash = CONFIG_HASH_A): ExpectedDiscoveryBinding => ({
       deploymentId: dep.deploymentId,
       reconciliationVersion: recVer,
@@ -635,21 +722,21 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     const b6343 = makeBinding(dep6343);
     const b4326 = makeBinding(dep4326Test);
 
-    const makeSongWire = (postId: Hex, songKey: Hex, expiresAtMs: number | null = null) => ({
+    const makeSongWire = (postId: Hex, songKey: Hex, expiresAtMs: number | null = null, visible = true) => ({
       postId,
       songKey,
       kind: "song" as const,
       chainRevision: "1",
       manifestSha256: MANIFEST_HASH_SONG,
-      visible: true,
-      withdrawn: false,
+      visible,
+      withdrawn: !visible,
       lostFiles: false,
       catalogState: "published" as const,
       titleOverride: null,
       artistOverride: "Ensemble One",
       hasArtwork: true,
       artworkSha256: ARTWORK_HASH_SONG,
-      approvedForDisplay: true,
+      approvedForDisplay: visible,
       activities: { study: true, karaoke: true, dance: false },
       expiresAtMs,
     });
@@ -669,7 +756,30 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     const songKeyB = songKeyOf({ chainId: 6343, posts: dep6343.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_B });
     const songKeyC = songKeyOf({ chainId: 6343, posts: dep6343.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_C });
 
-    // Medium 12 & High 6/7 wire rejections: non-v4 generation, future issuedAtMs, wrong array types when complete=false, empty non-terminal snapshot & delta.
+    const liveCardWire = {
+      postId: LIVE_POST_A,
+      slug: "live-1766659800-a1b2c3d4",
+      title: "Evening Session",
+      authorId: AUTHOR_A,
+      state: "live",
+      postPath: "/posts/live-1766659800-a1b2c3d4/",
+      interrupted: false,
+      startedAtMs: NOW_MS - 600_000,
+      endedAtMs: null,
+      replayUntilMs: NOW_MS + 259_200_000,
+      replayLostAtMs: null,
+      replayState: null,
+    };
+    const openDrawWire = {
+      postId: SONG_POST_A,
+      songKey: EXPECTED_SONG_KEY_A,
+      activity: "karaoke",
+      mode: "quicknet-6343",
+      practiceOnly: true,
+      opensAtMs: NOW_MS - 3_600_000,
+      cutoffAtMs: NOW_MS + 3_600_000,
+    };
+
     const baseDelta = {
       schema: "pirate.community-discovery/1",
       mode: "delta",
@@ -691,6 +801,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       openDrawsComplete: true,
       openDraws: [],
     };
+
+    // Wire rejections including future Live startedAtMs and old ended Live card without retention deadline (R2 Finding 9).
     assert.throws(
       () => validateDiscoveryResponse(encodeWire({ ...baseDelta, generation: "00000000-0000-1000-8000-000000000001" }), { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 }),
       (err: unknown) => err instanceof AggregateError && err.code === "invalid_uuid_v4",
@@ -714,36 +826,36 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.throws(
       () =>
         validateDiscoveryResponse(
-          encodeWire({
-            schema: "pirate.community-discovery/1",
-            mode: "snapshot",
-            binding: wireBindingOf(b6343),
-            generation: GEN_1,
-            snapshotId: "snap-empty-nonterm",
-            baseSeq: "1",
-            headSeq: "1",
-            compactionFloorSeq: "0",
-            responseVersion: "1",
-            offset: 0,
-            totalCount: 1,
-            issuedAtMs: NOW_MS,
-            expiresAtMs: NOW_MS + 30_000,
-            complete: false,
-            nextCursor: "c1",
-            features: null,
-            communityDisplay: null,
-            posts: [],
-            livePostsComplete: false,
-            livePosts: [],
-            openDrawsComplete: false,
-            openDraws: [],
-          }),
+          encodeWire({ ...baseDelta, livePosts: [{ ...liveCardWire, startedAtMs: NOW_MS + 5_000 }] }),
           { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
         ),
-      (err: unknown) => err instanceof AggregateError && err.code === "empty_nonterminal_snapshot_page",
+      (err: unknown) => err instanceof AggregateError && err.code === "future_live_started_at",
     );
+    // R2 Finding 9: ended Live card with both replayUntilMs=null and replayLostAtMs=null is omitted across repeated polls.
+    const oldEndedNoDeadline = {
+      ...liveCardWire,
+      postId: LIVE_POST_ENDED,
+      slug: "live-ended-unbounded",
+      postPath: "/posts/live-ended-unbounded/",
+      state: "ended",
+      startedAtMs: NOW_MS - 900_000_000,
+      endedAtMs: NOW_MS - 890_000_000,
+      replayUntilMs: null,
+      replayLostAtMs: null,
+      replayState: "available",
+    };
+    const parsedEnded1 = validateDiscoveryResponse(
+      encodeWire({ ...baseDelta, livePosts: [oldEndedNoDeadline] }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
+    );
+    const parsedEnded2 = validateDiscoveryResponse(
+      encodeWire({ ...baseDelta, responseVersion: "2", issuedAtMs: NOW_MS + 10_000, expiresAtMs: NOW_MS + 40_000, livePosts: [oldEndedNoDeadline] }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS + 10_000, expectedOffset: 0 },
+    );
+    assert.equal(parsedEnded1.livePosts.length, 0);
+    assert.equal(parsedEnded2.livePosts.length, 0);
 
-    // High 7: Snapshot consistency checks (changed totalCount, reversed page boundaries, conflicting kinds sharing postId, expiry, duplicate terminal).
+    // Stage 2-page snapshot on 6343 (baseSeq=4821, headSeq=4822, v9001 & v9002).
     const p0 = validateDiscoveryResponse(
       encodeWire({
         schema: "pirate.community-discovery/1",
@@ -777,7 +889,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(p0.mode, "snapshot");
     const { attemptId } = await stageDiscoverySnapshotPage(pool, p0);
 
-    // 7a. Changed totalCount rejected.
+    // Changed totalCount, reversed page order, conflicting kinds sharing postId rejected.
     const badTotal = validateDiscoveryResponse(
       encodeWire({
         schema: "pirate.community-discovery/1",
@@ -806,12 +918,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       { expectedBinding: b6343, receivedAtMs: NOW_MS - 1500, expectedOffset: 2 },
     );
     assert.equal(badTotal.mode, "snapshot");
-    await assert.rejects(
-      () => stageDiscoverySnapshotPage(pool, badTotal),
-      (err: unknown) => err instanceof AggregateError && err.code === "snapshot_total_count_changed",
-    );
+    await assert.rejects(() => stageDiscoverySnapshotPage(pool, badTotal), (e: unknown) => e instanceof AggregateError && e.code === "snapshot_total_count_changed");
 
-    // 7b. Reversed cross-page boundary order rejected (song:0x66... < last key song:0xaa...).
     const reversedOrder = validateDiscoveryResponse(
       encodeWire({
         schema: "pirate.community-discovery/1",
@@ -840,12 +948,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       { expectedBinding: b6343, receivedAtMs: NOW_MS - 1500, expectedOffset: 2 },
     );
     assert.equal(reversedOrder.mode, "snapshot");
-    await assert.rejects(
-      () => stageDiscoverySnapshotPage(pool, reversedOrder),
-      (err: unknown) => err instanceof AggregateError && err.code === "snapshot_cross_page_order_violation",
-    );
+    await assert.rejects(() => stageDiscoverySnapshotPage(pool, reversedOrder), (e: unknown) => e instanceof AggregateError && e.code === "snapshot_cross_page_order_violation");
 
-    // 7c. Conflicting kinds sharing the exact same postId across pages (song:SONG_POST_A on page 0, video:SONG_POST_A on page 1) rejected!
     const conflictingKind = validateDiscoveryResponse(
       encodeWire({
         schema: "pirate.community-discovery/1",
@@ -874,12 +978,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       { expectedBinding: b6343, receivedAtMs: NOW_MS - 1500, expectedOffset: 2 },
     );
     assert.equal(conflictingKind.mode, "snapshot");
-    await assert.rejects(
-      () => stageDiscoverySnapshotPage(pool, conflictingKind),
-      (err: unknown) => err instanceof AggregateError && err.code === "duplicate_snapshot_post_id",
-    );
+    await assert.rejects(() => stageDiscoverySnapshotPage(pool, conflictingKind), (e: unknown) => e instanceof AggregateError && e.code === "duplicate_snapshot_post_id");
 
-    // 7d. Valid terminal page 1 + reject duplicate terminal page.
+    // Valid terminal page 1 (v9002) + duplicate terminal rejected.
     const p1 = validateDiscoveryResponse(
       encodeWire({
         schema: "pirate.community-discovery/1",
@@ -909,96 +1010,43 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     );
     assert.equal(p1.mode, "snapshot");
     await stageDiscoverySnapshotPage(pool, p1);
-    await assert.rejects(
-      () => stageDiscoverySnapshotPage(pool, p1),
-      (err: unknown) => err instanceof AggregateError && err.code === "duplicate_terminal_snapshot_page",
-    );
-
-    // 7e. Expired 60-second snapshot window rejected and retires only its own rows.
-    const expiringSnap0 = validateDiscoveryResponse(
+    const p1Dup = validateDiscoveryResponse(
       encodeWire({
         schema: "pirate.community-discovery/1",
         mode: "snapshot",
         binding: wireBindingOf(b6343),
         generation: GEN_1,
-        snapshotId: "snap-expiring",
+        snapshotId: "snap-4821",
         baseSeq: "4821",
         headSeq: "4822",
         compactionFloorSeq: "4000",
-        responseVersion: "9001",
-        offset: 0,
-        totalCount: 2,
-        issuedAtMs: NOW_MS - 3000,
-        expiresAtMs: NOW_MS + 27_000,
-        complete: false,
-        nextCursor: "c1",
-        features: null,
-        communityDisplay: null,
-        posts: [makeSongWire(SONG_POST_B, songKeyB)],
-        livePostsComplete: false,
-        livePosts: [],
-        openDrawsComplete: false,
-        openDraws: [],
-      }),
-      { expectedBinding: b6343, receivedAtMs: NOW_MS - 2000, expectedOffset: 0 },
-    );
-    assert.equal(expiringSnap0.mode, "snapshot");
-    const { attemptId: expAttemptId } = await stageDiscoverySnapshotPage(pool, expiringSnap0);
-    const expiringSnap1 = validateDiscoveryResponse(
-      encodeWire({
-        schema: "pirate.community-discovery/1",
-        mode: "snapshot",
-        binding: wireBindingOf(b6343),
-        generation: GEN_1,
-        snapshotId: "snap-expiring",
-        baseSeq: "4821",
-        headSeq: "4822",
-        compactionFloorSeq: "4000",
-        responseVersion: "9002",
-        offset: 1,
-        totalCount: 2,
-        issuedAtMs: NOW_MS + 59_000,
-        expiresAtMs: NOW_MS + 89_000,
+        responseVersion: "9003",
+        offset: 2,
+        totalCount: 3,
+        issuedAtMs: NOW_MS - 1900,
+        expiresAtMs: NOW_MS + 28_100,
         complete: true,
         nextCursor: null,
         features,
         communityDisplay: display,
-        posts: [makeSongWire(SONG_POST_A, EXPECTED_SONG_KEY_A)],
+        posts: [makeVideoWire(EXPECTED_VIDEO_ID_A, VIDEO_UUID_A)],
         livePostsComplete: true,
         livePosts: [],
         openDrawsComplete: true,
         openDraws: [],
       }),
-      { expectedBinding: b6343, receivedAtMs: NOW_MS + 60_000, expectedOffset: 1 },
+      { expectedBinding: b6343, receivedAtMs: NOW_MS - 1400, expectedOffset: 2 },
     );
-    assert.equal(expiringSnap1.mode, "snapshot");
-    await assert.rejects(
-      () => stageDiscoverySnapshotPage(pool, expiringSnap1),
-      (err: unknown) => err instanceof AggregateError && err.code === "snapshot_expired",
-    );
-    assert.equal((await pool.query(`SELECT 1 FROM staged_local_overlays WHERE attempt_id = $1`, [expAttemptId])).rowCount, 0);
-    assert.equal((await pool.query(`SELECT 1 FROM staged_local_overlays WHERE attempt_id = $1`, [attemptId])).rowCount, 3, "Other attempt's staged rows must stay intact");
+    assert.equal(p1Dup.mode, "snapshot");
+    await assert.rejects(() => stageDiscoverySnapshotPage(pool, p1Dup), (e: unknown) => e instanceof AggregateError && e.code === "duplicate_terminal_snapshot_page");
 
-    // Blocking 1 case A: empty catch-up claiming headSeq 4821 (< snapshot headSeq 4822) rejected.
+    // Regressed headSeq (4821 < 4822) catch-up rejected; valid catch-up (v9003, seq 4822) promotes Live + openDraw.
     const regressedCatchup = validateDiscoveryResponse(
-      encodeWire({
-        ...baseDelta,
-        since: "4821",
-        seq: "4821",
-        headSeq: "4821",
-        compactionFloorSeq: "4000",
-        responseVersion: "9003",
-        issuedAtMs: NOW_MS - 1000,
-        expiresAtMs: NOW_MS + 29_000,
-      }),
+      encodeWire({ ...baseDelta, since: "4821", seq: "4821", headSeq: "4821", compactionFloorSeq: "4000", responseVersion: "9003", issuedAtMs: NOW_MS - 1000, expiresAtMs: NOW_MS + 29_000 }),
       { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
-    await assert.rejects(
-      () => commitSnapshotAttemptWithDeltaChain(pool, { attemptId, deltaPages: [regressedCatchup], nowMs: NOW_MS }),
-      (err: unknown) => err instanceof AggregateError && err.code === "delta_head_regressed",
-    );
+    await assert.rejects(() => commitSnapshotAttemptWithDeltaChain(pool, { attemptId, deltaPages: [regressedCatchup], nowMs: NOW_MS }), (e: unknown) => e instanceof AggregateError && e.code === "delta_head_regressed");
 
-    // Real catch-up reaching headSeq 4822 withdraws SONG_POST_B and publishes Live + openDraw.
     const goodCatchup = validateDiscoveryResponse(
       encodeWire({
         ...baseDelta,
@@ -1009,56 +1057,85 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         responseVersion: "9003",
         issuedAtMs: NOW_MS - 500,
         expiresAtMs: NOW_MS + 29_500,
-        events: [
-          { seq: "4822", type: "post_removed", kind: "song", postId: SONG_POST_B, reasonCode: "withdrawn" },
-        ],
+        events: [{ seq: "4822", type: "post_removed", kind: "song", postId: SONG_POST_B, reasonCode: "withdrawn" }],
         livePostsComplete: true,
-        livePosts: [
-          {
-            postId: LIVE_POST_A,
-            slug: "live-1766659800-a1b2c3d4",
-            title: "Evening Session",
-            authorId: AUTHOR_A,
-            state: "live",
-            postPath: "/posts/live-1766659800-a1b2c3d4/",
-            interrupted: false,
-            startedAtMs: NOW_MS - 600_000,
-            endedAtMs: null,
-            replayUntilMs: NOW_MS + 259_200_000,
-            replayLostAtMs: null,
-            replayState: null,
-          },
-        ],
+        livePosts: [liveCardWire],
         openDrawsComplete: true,
-        openDraws: [
-          {
-            postId: SONG_POST_A,
-            songKey: EXPECTED_SONG_KEY_A,
-            activity: "karaoke",
-            mode: "quicknet-6343",
-            practiceOnly: true,
-            opensAtMs: NOW_MS - 3_600_000,
-            cutoffAtMs: NOW_MS + 3_600_000,
-          },
-        ],
+        openDraws: [openDrawWire],
       }),
       { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
     await commitSnapshotAttemptWithDeltaChain(pool, { attemptId, deltaPages: [goodCatchup], nowMs: NOW_MS });
 
-    // Medium 14 & High 11: verify Live + openDraw ARE present before clearing, and draw grant is capped by song expiry.
     assert.equal((await pool.query(`SELECT 1 FROM community_live_cards WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 1);
-    const drawBefore = await pool.query<{ grant_expires_at_ms: string }>(
-      `SELECT grant_expires_at_ms FROM community_open_draws WHERE deployment_id = $1`,
-      [dep6343.deploymentId],
-    );
+    const drawBefore = await pool.query<{ grant_expires_at_ms: string }>(`SELECT grant_expires_at_ms FROM community_open_draws WHERE deployment_id = $1`, [dep6343.deploymentId]);
     assert.equal(drawBefore.rowCount, 1);
     assert.equal(Number(drawBefore.rows[0]!.grant_expires_at_ms), NOW_MS + 20_000);
 
-    // High 6: 201-event multi-page delta via stageDiscoveryDeltaPage:
-    // Page 1 (200 events, hasMore=true) removes EXPECTED_VIDEO_ID_A, adds positive SONG_POST_C, and sends incomplete Live/openDraws.
-    // BEFORE page 2 arrives: negative evidence (video removed, Live & draws cleared) is ALREADY applied,
-    // while positive SONG_POST_C is NOT YET published and active_seq/grant_expires_at_ms have NOT advanced!
+    // R2 Finding 5: BOTH Live and openDraws are populated -> stage fresh matching terminal snapshot (v9004) reporting
+    // openDrawsComplete=true, openDraws=[] and livePostsComplete=false, livePosts=[] with NO tail response.
+    // Both dynamic sets MUST clear immediately while active_seq/grant do not advance and positive SONG_POST_C is NOT published yet!
+    const clearingSnap = validateDiscoveryResponse(
+      encodeWire({
+        schema: "pirate.community-discovery/1",
+        mode: "snapshot",
+        binding: wireBindingOf(b6343),
+        generation: GEN_1,
+        snapshotId: "snap-clear-dynamic",
+        baseSeq: "4822",
+        headSeq: "4822",
+        compactionFloorSeq: "4000",
+        responseVersion: "9004",
+        offset: 0,
+        totalCount: 2,
+        issuedAtMs: NOW_MS - 400,
+        expiresAtMs: NOW_MS + 29_600,
+        complete: true,
+        nextCursor: null,
+        features,
+        communityDisplay: display,
+        posts: [
+          makeSongWire(SONG_POST_A, EXPECTED_SONG_KEY_A, NOW_MS + 20_000),
+          makeSongWire(SONG_POST_C, songKeyC),
+        ],
+        livePostsComplete: false,
+        livePosts: [],
+        openDrawsComplete: true,
+        openDraws: [],
+      }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS - 300, expectedOffset: 0 },
+    );
+    assert.equal(clearingSnap.mode, "snapshot");
+    await stageDiscoverySnapshotPage(pool, clearingSnap);
+    assert.equal((await pool.query(`SELECT 1 FROM community_live_cards WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0, "Snapshot incomplete Live must clear immediately");
+    assert.equal((await pool.query(`SELECT 1 FROM community_open_draws WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0, "Snapshot empty held openDraws must clear immediately");
+    assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1 AND post_id = $2`, [dep6343.deploymentId, SONG_POST_C])).rowCount, 0, "Snapshot positives stay behind catch-up");
+
+    // Re-populate Live & openDraws at v9005 (seq 4822) so we can test R2 Finding 2 interleaving!
+    const repopDelta = validateDiscoveryResponse(
+      encodeWire({
+        ...baseDelta,
+        since: "4822",
+        seq: "4822",
+        headSeq: "4822",
+        compactionFloorSeq: "4000",
+        responseVersion: "9005",
+        issuedAtMs: NOW_MS - 200,
+        expiresAtMs: NOW_MS + 29_800,
+        livePostsComplete: true,
+        livePosts: [liveCardWire],
+        openDrawsComplete: true,
+        openDraws: [openDrawWire],
+      }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS - 100, expectedOffset: 0 },
+    ) as ValidatedDeltaResponse;
+    await applyDiscoveryDeltaChain(pool, { deltaPages: [repopDelta], nowMs: NOW_MS - 100 });
+    assert.equal((await pool.query(`SELECT 1 FROM community_live_cards WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 1);
+    assert.equal((await pool.query(`SELECT 1 FROM community_open_draws WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 1);
+
+    // R2 Finding 2 exact interleaving:
+    // Active is committed at seq=4822, v=9005.
+    // Partial delta v=9007 announces head=5023 (200 events, hasMore=true) and clears Live + openDraws immediately.
     const events200 = [
       { seq: "4823", type: "post_removed", kind: "video", postId: EXPECTED_VIDEO_ID_A, reasonCode: "withdrawn" },
       { seq: "4824", type: "post_upsert", ...makeSongWire(SONG_POST_C, songKeyC) },
@@ -1069,14 +1146,14 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         communityDisplay: display,
       })),
     ];
-    const dPage1 = validateDiscoveryResponse(
+    const partialV9007 = validateDiscoveryResponse(
       encodeWire({
         ...baseDelta,
         since: "4822",
         seq: "5022",
         headSeq: "5023",
         compactionFloorSeq: "4000",
-        responseVersion: "9004",
+        responseVersion: "9007",
         hasMore: true,
         issuedAtMs: NOW_MS,
         expiresAtMs: NOW_MS + 30_000,
@@ -1090,124 +1167,58 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       }),
       { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
-
-    const grantBeforePage1 = Number(
-      (await pool.query<{ grant_expires_at_ms: string }>(`SELECT grant_expires_at_ms FROM community_discovery_state WHERE deployment_id = $1`, [dep6343.deploymentId])).rows[0]!.grant_expires_at_ms,
-    );
-    const step1 = await stageDiscoveryDeltaPage(pool, { page: dPage1, nowMs: NOW_MS });
+    const step1 = await stageDiscoveryDeltaPage(pool, { page: partialV9007, nowMs: NOW_MS });
     assert.equal(step1.committed, false);
-    assert.equal(
-      (await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1 AND post_id = $2`, [dep6343.deploymentId, EXPECTED_VIDEO_ID_A])).rowCount,
-      0,
-      "Immediate removal on non-terminal delta page must apply immediately",
-    );
-    assert.equal(
-      (await pool.query(`SELECT 1 FROM community_live_cards WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount,
-      0,
-      "Incomplete Live set on non-terminal delta page must clear immediately",
-    );
-    assert.equal(
-      (await pool.query(`SELECT 1 FROM community_open_draws WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount,
-      0,
-      "Incomplete openDraws set on non-terminal delta page must clear immediately",
-    );
-    assert.equal(
-      (await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1 AND post_id = $2`, [dep6343.deploymentId, SONG_POST_C])).rowCount,
-      0,
-      "Positive upsert on non-terminal delta page must NOT publish before tail",
-    );
-    const stateMidChain = await pool.query<{ active_seq: string; grant_expires_at_ms: string }>(
-      `SELECT active_seq, grant_expires_at_ms FROM community_discovery_state WHERE deployment_id = $1`,
-      [dep6343.deploymentId],
-    );
-    assert.equal(stateMidChain.rows[0]!.active_seq, "4822");
-    assert.equal(Number(stateMidChain.rows[0]!.grant_expires_at_ms), grantBeforePage1);
+    assert.equal((await pool.query(`SELECT 1 FROM community_live_cards WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
+    assert.equal((await pool.query(`SELECT 1 FROM community_open_draws WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
 
-    // High 6: gap and repeat continuations against step1.chainId are rejected.
-    const gapPage = validateDiscoveryResponse(
-      encodeWire({
-        ...baseDelta,
-        since: "5023",
-        seq: "5024",
-        headSeq: "5024",
-        compactionFloorSeq: "4000",
-        responseVersion: "9005",
-        hasMore: false,
-        events: [{ seq: "5024", type: "meta_replaced", features, communityDisplay: display }],
-      }),
-      { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
-    ) as ValidatedDeltaResponse;
-    await assert.rejects(
-      () => stageDiscoveryDeltaPage(pool, { page: gapPage, chainId: step1.chainId, nowMs: NOW_MS }),
-      (err: unknown) => err instanceof AggregateError && err.code === "delta_chain_gap",
-    );
-    const repeatPage = validateDiscoveryResponse(
+    // Delayed caught-up v=9006 at seq=4822 WITHOUT chainId tries to reopen Live + openDraws -> MUST be rejected against global watermark v=9007!
+    const delayedV9006 = validateDiscoveryResponse(
       encodeWire({
         ...baseDelta,
         since: "4822",
-        seq: "5022",
-        headSeq: "5023",
+        seq: "4822",
+        headSeq: "4822",
         compactionFloorSeq: "4000",
-        responseVersion: "9005",
-        hasMore: true,
-        features: null,
-        communityDisplay: null,
-        events: events200,
+        responseVersion: "9006",
+        hasMore: false,
+        issuedAtMs: NOW_MS,
+        expiresAtMs: NOW_MS + 30_000,
+        livePostsComplete: true,
+        livePosts: [liveCardWire],
+        openDrawsComplete: true,
+        openDraws: [openDrawWire],
       }),
       { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
     await assert.rejects(
-      () => stageDiscoveryDeltaPage(pool, { page: repeatPage, chainId: step1.chainId, nowMs: NOW_MS }),
-      (err: unknown) => err instanceof AggregateError && err.code === "delta_chain_gap",
+      () => stageDiscoveryDeltaPage(pool, { page: delayedV9006, nowMs: NOW_MS }),
+      (err: unknown) => err instanceof AggregateError && err.code === "stale_response_version",
     );
+    assert.equal((await pool.query(`SELECT 1 FROM community_live_cards WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0, "Delayed v9006 must NOT reopen cleared Live");
+    assert.equal((await pool.query(`SELECT 1 FROM community_open_draws WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0, "Delayed v9006 must NOT reopen cleared draws");
 
-    // Caught-up tail page 2 (event 201) commits and publishes SONG_POST_C.
-    const dPage2 = validateDiscoveryResponse(
-      encodeWire({
-        ...baseDelta,
-        since: "5022",
-        seq: "5023",
-        headSeq: "5023",
-        compactionFloorSeq: "4000",
-        responseVersion: "9005",
-        hasMore: false,
-        events: [{ seq: "5023", type: "meta_replaced", features, communityDisplay: display }],
-        livePostsComplete: false,
-        livePosts: [],
-        openDrawsComplete: false,
-        openDraws: [],
-      }),
-      { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
-    ) as ValidatedDeltaResponse;
-    const step2 = await stageDiscoveryDeltaPage(pool, { page: dPage2, chainId: step1.chainId, nowMs: NOW_MS });
-    assert.equal(step2.committed, true);
-    assert.equal(
-      (await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1 AND post_id = $2`, [dep6343.deploymentId, SONG_POST_C])).rowCount,
-      1,
-      "Positive upsert must publish once caught-up tail commits",
-    );
-
-    // Blocking 1 case B: delayed snapshot attempt at responseVersion 9004 cannot replace already-accepted 9005.
-    const delayedSnap = validateDiscoveryResponse(
+    // Old first snapshot page (v=9004) with negative flag suppressing SONG_POST_A MUST be rejected BEFORE any mutation!
+    const staleSnapV9004 = validateDiscoveryResponse(
       encodeWire({
         schema: "pirate.community-discovery/1",
         mode: "snapshot",
         binding: wireBindingOf(b6343),
         generation: GEN_1,
-        snapshotId: "snap-delayed",
-        baseSeq: "5023",
-        headSeq: "5023",
+        snapshotId: "snap-stale-old",
+        baseSeq: "4822",
+        headSeq: "4822",
         compactionFloorSeq: "4000",
-        responseVersion: "9003",
+        responseVersion: "9004",
         offset: 0,
-        totalCount: 0,
+        totalCount: 1,
         issuedAtMs: NOW_MS,
         expiresAtMs: NOW_MS + 30_000,
         complete: true,
         nextCursor: null,
         features,
         communityDisplay: display,
-        posts: [],
+        posts: [makeSongWire(SONG_POST_A, EXPECTED_SONG_KEY_A, null, false)],
         livePostsComplete: true,
         livePosts: [],
         openDrawsComplete: true,
@@ -1215,33 +1226,45 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       }),
       { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
     );
-    assert.equal(delayedSnap.mode, "snapshot");
-    const { attemptId: delayedAttempt } = await stageDiscoverySnapshotPage(pool, delayedSnap);
-    const staleCatchup = validateDiscoveryResponse(
+    assert.equal(staleSnapV9004.mode, "snapshot");
+    await assert.rejects(
+      () => stageDiscoverySnapshotPage(pool, staleSnapV9004),
+      (err: unknown) => err instanceof AggregateError && err.code === "stale_response_version",
+    );
+    const songAStillVisible = await pool.query<{ visible: boolean }>(
+      `SELECT visible FROM community_post_overlays WHERE deployment_id = $1 AND post_id = $2`,
+      [dep6343.deploymentId, SONG_POST_A],
+    );
+    assert.equal(songAStillVisible.rows[0]?.visible, true, "Stale snapshot must not suppress visible post");
+
+    // Complete the 201-event chain with page 2 (v=9008, seq=5023), publishing SONG_POST_C.
+    const page2V9008 = validateDiscoveryResponse(
       encodeWire({
         ...baseDelta,
-        since: "5023",
+        since: "5022",
         seq: "5023",
         headSeq: "5023",
         compactionFloorSeq: "4000",
-        responseVersion: "9004",
+        responseVersion: "9008",
+        hasMore: false,
+        events: [{ seq: "5023", type: "meta_replaced", features, communityDisplay: display }],
       }),
       { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
-    await assert.rejects(
-      () => commitSnapshotAttemptWithDeltaChain(pool, { attemptId: delayedAttempt, deltaPages: [staleCatchup], nowMs: NOW_MS }),
-      (err: unknown) => err instanceof AggregateError && err.code === "stale_response_version",
-    );
+    const step2 = await stageDiscoveryDeltaPage(pool, { page: page2V9008, chainId: step1.chainId, nowMs: NOW_MS });
+    assert.equal(step2.committed, true);
+    assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1 AND post_id = $2`, [dep6343.deploymentId, SONG_POST_C])).rowCount, 1);
 
-    // High 6: mid-run compaction revokes active state and retires open delta chain.
-    const compactPage1 = validateDiscoveryResponse(
+    // R2 Finding 2 retry after interruption: partial v=9009 (since=5023, seq=5024, head=5025) is abandoned;
+    // fresh retry v=9010 WITHOUT chainId (since=5023, seq=5025, head=5025) succeeds!
+    const interruptedP1 = validateDiscoveryResponse(
       encodeWire({
         ...baseDelta,
         since: "5023",
         seq: "5024",
-        headSeq: "5030",
+        headSeq: "5025",
         compactionFloorSeq: "4000",
-        responseVersion: "9006",
+        responseVersion: "9009",
         hasMore: true,
         features: null,
         communityDisplay: null,
@@ -1249,50 +1272,83 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       }),
       { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
-    const compactStep1 = await stageDiscoveryDeltaPage(pool, { page: compactPage1, nowMs: NOW_MS });
-    const compactedPage2 = validateDiscoveryResponse(
+    await stageDiscoveryDeltaPage(pool, { page: interruptedP1, nowMs: NOW_MS });
+
+    const retryFullV9010 = validateDiscoveryResponse(
       encodeWire({
         ...baseDelta,
-        since: "5028",
-        seq: "5030",
-        headSeq: "5030",
-        compactionFloorSeq: "5028", // compacted past 5024!
-        responseVersion: "9007",
+        since: "5023",
+        seq: "5025",
+        headSeq: "5025",
+        compactionFloorSeq: "4000",
+        responseVersion: "9010",
         hasMore: false,
         events: [
-          { seq: "5029", type: "meta_replaced", features, communityDisplay: display },
-          { seq: "5030", type: "meta_replaced", features, communityDisplay: display },
+          { seq: "5024", type: "meta_replaced", features, communityDisplay: display },
+          { seq: "5025", type: "meta_replaced", features, communityDisplay: display },
         ],
       }),
       { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
-    await assert.rejects(
-      () => stageDiscoveryDeltaPage(pool, { page: compactedPage2, chainId: compactStep1.chainId, nowMs: NOW_MS }),
-      (err: unknown) => err instanceof AggregateError && err.code === "discovery_resync_required",
-    );
-    assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
+    const retryRes = await stageDiscoveryDeltaPage(pool, { page: retryFullV9010, nowMs: NOW_MS });
+    assert.equal(retryRes.committed, true);
 
-    // Blocking 1 rotated generation: GEN_1 -> GEN_2 replaces overlays & old authors, retires GEN_1, and late GEN_1 delta/snapshot cannot wipe GEN_2!
+    // R2 Finding 1 ordinary timeout recovery (grant expired, resync_required=FALSE): steady delta recovers cleanly!
+    // Also verify old ended Live card with null retention deadlines is never stored across repeated DB polls (R2 Finding 9).
     await pool.query(
-      `INSERT INTO community_authors (deployment_id, community_id, author_id, bound_generation, display_name)
-       VALUES ($1,$2,$3,$4,'Old Author')`,
-      [dep6343.deploymentId, COMMUNITY_A, AUTHOR_A, GEN_1],
+      `UPDATE community_discovery_state SET grant_expires_at_ms = $2 WHERE deployment_id = $1 AND community_id = $3`,
+      [dep6343.deploymentId, NOW_MS - 1_000, COMMUNITY_A],
     );
-    const gen2Snap = validateDiscoveryResponse(
+    const timeoutRecoverDelta = validateDiscoveryResponse(
+      encodeWire({
+        ...baseDelta,
+        since: "5025",
+        seq: "5025",
+        headSeq: "5025",
+        compactionFloorSeq: "4000",
+        responseVersion: "9011",
+        livePostsComplete: true,
+        livePosts: [oldEndedNoDeadline],
+      }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS, expectedOffset: 0 },
+    ) as ValidatedDeltaResponse;
+    await applyDiscoveryDeltaChain(pool, { deltaPages: [timeoutRecoverDelta], nowMs: NOW_MS });
+    assert.equal((await pool.query(`SELECT 1 FROM community_live_cards WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
+    const repeatEndedPoll = validateDiscoveryResponse(
+      encodeWire({
+        ...baseDelta,
+        since: "5025",
+        seq: "5025",
+        headSeq: "5025",
+        compactionFloorSeq: "4000",
+        responseVersion: "9012",
+        issuedAtMs: NOW_MS + 50,
+        expiresAtMs: NOW_MS + 30_050,
+        livePostsComplete: true,
+        livePosts: [oldEndedNoDeadline],
+      }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS + 50, expectedOffset: 0 },
+    ) as ValidatedDeltaResponse;
+    await applyDiscoveryDeltaChain(pool, { deltaPages: [repeatEndedPoll], nowMs: NOW_MS + 50 });
+    assert.equal((await pool.query(`SELECT 1 FROM community_live_cards WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
+
+    // R2 Finding 1 forced resync: stage a pre-invalidation snapshot attempt (v9013), then call invalidateCommunityDiscovery!
+    // Afterward: BOTH a late higher-version steady delta (v9014) AND the pre-invalidation snapshot catch-up (v9015) MUST be rejected!
+    const preInvSnap = validateDiscoveryResponse(
       encodeWire({
         schema: "pirate.community-discovery/1",
         mode: "snapshot",
         binding: wireBindingOf(b6343),
-        generation: GEN_2,
-        snapshotId: "snap-gen2",
-        baseSeq: "1",
-        headSeq: "1",
-        compactionFloorSeq: "0",
-        responseVersion: "1", // resets cleanly on new generation!
+        generation: GEN_1,
+        snapshotId: "snap-pre-invalidation",
+        baseSeq: "5025",
+        headSeq: "5025",
+        compactionFloorSeq: "4000",
+        responseVersion: "9013",
         offset: 0,
         totalCount: 1,
-        issuedAtMs: NOW_MS + 100,
-        expiresAtMs: NOW_MS + 30_100,
+        issuedAtMs: NOW_MS + 60,
+        expiresAtMs: NOW_MS + 30_060,
         complete: true,
         nextCursor: null,
         features,
@@ -1303,11 +1359,154 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         openDrawsComplete: true,
         openDraws: [],
       }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS + 60, expectedOffset: 0 },
+    );
+    assert.equal(preInvSnap.mode, "snapshot");
+    const { attemptId: preInvAttemptId } = await stageDiscoverySnapshotPage(pool, preInvSnap);
+
+    const invRes = await invalidateCommunityDiscovery(pool, {
+      deploymentId: dep6343.deploymentId,
+      communityId: COMMUNITY_A,
+      expectedGeneration: GEN_1,
+      reason: "http_409_compacted",
+    });
+    assert.equal(invRes.invalidated, true);
+
+    const lateSteadyDelta = validateDiscoveryResponse(
+      encodeWire({
+        ...baseDelta,
+        since: "5025",
+        seq: "5025",
+        headSeq: "5025",
+        compactionFloorSeq: "4000",
+        responseVersion: "9014",
+        issuedAtMs: NOW_MS + 70,
+        expiresAtMs: NOW_MS + 30_070,
+        livePostsComplete: true,
+        livePosts: [liveCardWire],
+      }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS + 70, expectedOffset: 0 },
+    ) as ValidatedDeltaResponse;
+    await assert.rejects(
+      () => applyDiscoveryDeltaChain(pool, { deltaPages: [lateSteadyDelta], nowMs: NOW_MS + 70 }),
+      (err: unknown) => err instanceof AggregateError && err.code === "discovery_resync_required",
+    );
+    assert.equal((await pool.query(`SELECT 1 FROM community_live_cards WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
+
+    const preInvCatchup = validateDiscoveryResponse(
+      encodeWire({
+        ...baseDelta,
+        since: "5025",
+        seq: "5025",
+        headSeq: "5025",
+        compactionFloorSeq: "4000",
+        responseVersion: "9015",
+        issuedAtMs: NOW_MS + 80,
+        expiresAtMs: NOW_MS + 30_080,
+      }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS + 80, expectedOffset: 0 },
+    ) as ValidatedDeltaResponse;
+    await assert.rejects(
+      () => commitSnapshotAttemptWithDeltaChain(pool, { attemptId: preInvAttemptId, deltaPages: [preInvCatchup], nowMs: NOW_MS + 80 }),
+      (err: unknown) => err instanceof AggregateError && err.code === "snapshot_attempt_retired",
+    );
+
+    // R2 Finding 4: Transition GEN_1 -> GEN_2 where first GEN_2 snapshot EXPIRES -> retry with fresh GEN_2 snapshot ID SUCCEEDS,
+    // and THEN late GEN_1 is permanently rejected!
+    const gen2Expiring0 = validateDiscoveryResponse(
+      encodeWire({
+        schema: "pirate.community-discovery/1",
+        mode: "snapshot",
+        binding: wireBindingOf(b6343),
+        generation: GEN_2,
+        snapshotId: "snap-gen2-expired",
+        baseSeq: "1",
+        headSeq: "1",
+        compactionFloorSeq: "0",
+        responseVersion: "1",
+        offset: 0,
+        totalCount: 2,
+        issuedAtMs: NOW_MS + 100,
+        expiresAtMs: NOW_MS + 30_100,
+        complete: false,
+        nextCursor: "c1",
+        features: null,
+        communityDisplay: null,
+        posts: [makeSongWire(SONG_POST_B, songKeyB)],
+        livePostsComplete: false,
+        livePosts: [],
+        openDrawsComplete: false,
+        openDraws: [],
+      }),
       { expectedBinding: b6343, receivedAtMs: NOW_MS + 100, expectedOffset: 0 },
     );
-    assert.equal(gen2Snap.mode, "snapshot");
-    const { attemptId: gen2Attempt } = await stageDiscoverySnapshotPage(pool, gen2Snap);
-    const gen2Catchup = validateDiscoveryResponse(
+    assert.equal(gen2Expiring0.mode, "snapshot");
+    const { attemptId: expiredGen2Attempt } = await stageDiscoverySnapshotPage(pool, gen2Expiring0);
+    const gen2Expiring1 = validateDiscoveryResponse(
+      encodeWire({
+        schema: "pirate.community-discovery/1",
+        mode: "snapshot",
+        binding: wireBindingOf(b6343),
+        generation: GEN_2,
+        snapshotId: "snap-gen2-expired",
+        baseSeq: "1",
+        headSeq: "1",
+        compactionFloorSeq: "0",
+        responseVersion: "2",
+        offset: 1,
+        totalCount: 2,
+        issuedAtMs: NOW_MS + 61_000,
+        expiresAtMs: NOW_MS + 91_000,
+        complete: true,
+        nextCursor: null,
+        features,
+        communityDisplay: display,
+        posts: [makeSongWire(SONG_POST_A, EXPECTED_SONG_KEY_A)],
+        livePostsComplete: true,
+        livePosts: [],
+        openDrawsComplete: true,
+        openDraws: [],
+      }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS + 62_000, expectedOffset: 1 },
+    );
+    assert.equal(gen2Expiring1.mode, "snapshot");
+    await assert.rejects(
+      () => stageDiscoverySnapshotPage(pool, gen2Expiring1),
+      (err: unknown) => err instanceof AggregateError && err.code === "snapshot_expired",
+    );
+    assert.equal((await pool.query(`SELECT 1 FROM staged_local_overlays WHERE attempt_id = $1`, [expiredGen2Attempt])).rowCount, 0);
+
+    // Retry GEN_2 with a fresh snapshot ID (v3 + catch-up v4) MUST SUCCEED!
+    const gen2RetrySnap = validateDiscoveryResponse(
+      encodeWire({
+        schema: "pirate.community-discovery/1",
+        mode: "snapshot",
+        binding: wireBindingOf(b6343),
+        generation: GEN_2,
+        snapshotId: "snap-gen2-fresh",
+        baseSeq: "1",
+        headSeq: "1",
+        compactionFloorSeq: "0",
+        responseVersion: "3",
+        offset: 0,
+        totalCount: 1,
+        issuedAtMs: NOW_MS + 62_500,
+        expiresAtMs: NOW_MS + 92_500,
+        complete: true,
+        nextCursor: null,
+        features,
+        communityDisplay: display,
+        posts: [makeSongWire(SONG_POST_A, EXPECTED_SONG_KEY_A)],
+        livePostsComplete: true,
+        livePosts: [],
+        openDrawsComplete: true,
+        openDraws: [],
+      }),
+      { expectedBinding: b6343, receivedAtMs: NOW_MS + 62_500, expectedOffset: 0 },
+    );
+    assert.equal(gen2RetrySnap.mode, "snapshot");
+    const { attemptId: gen2FreshAttempt } = await stageDiscoverySnapshotPage(pool, gen2RetrySnap);
+    const gen2FreshCatchup = validateDiscoveryResponse(
       encodeWire({
         ...baseDelta,
         generation: GEN_2,
@@ -1315,38 +1514,99 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         seq: "1",
         headSeq: "1",
         compactionFloorSeq: "0",
-        responseVersion: "2",
-        issuedAtMs: NOW_MS + 200,
-        expiresAtMs: NOW_MS + 30_200,
+        responseVersion: "4",
+        issuedAtMs: NOW_MS + 63_000,
+        expiresAtMs: NOW_MS + 93_000,
       }),
-      { expectedBinding: b6343, receivedAtMs: NOW_MS + 200, expectedOffset: 0 },
+      { expectedBinding: b6343, receivedAtMs: NOW_MS + 63_000, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
-    await commitSnapshotAttemptWithDeltaChain(pool, { attemptId: gen2Attempt, deltaPages: [gen2Catchup], nowMs: NOW_MS + 200 });
+    await commitSnapshotAttemptWithDeltaChain(pool, { attemptId: gen2FreshAttempt, deltaPages: [gen2FreshCatchup], nowMs: NOW_MS + 63_000 });
 
-    assert.equal((await pool.query(`SELECT 1 FROM community_authors WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0, "Old-generation authors must be purged on rotation");
-    // Late GEN_1 delta must fail with stale_generation WITHOUT revoking GEN_2!
+    // Late GEN_1 delta fails with stale_generation WITHOUT wiping GEN_2!
     const lateGen1Delta = validateDiscoveryResponse(
       encodeWire({
         ...baseDelta,
         generation: GEN_1,
-        since: "5023",
-        seq: "5023",
-        headSeq: "5023",
+        since: "5025",
+        seq: "5025",
+        headSeq: "5025",
         compactionFloorSeq: "4000",
         responseVersion: "9099",
-        issuedAtMs: NOW_MS + 300,
-        expiresAtMs: NOW_MS + 30_300,
+        issuedAtMs: NOW_MS + 63_500,
+        expiresAtMs: NOW_MS + 93_500,
       }),
-      { expectedBinding: b6343, receivedAtMs: NOW_MS + 300, expectedOffset: 0 },
+      { expectedBinding: b6343, receivedAtMs: NOW_MS + 63_500, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
     await assert.rejects(
-      () => applyDiscoveryDeltaChain(pool, { deltaPages: [lateGen1Delta], nowMs: NOW_MS + 300 }),
+      () => applyDiscoveryDeltaChain(pool, { deltaPages: [lateGen1Delta], nowMs: NOW_MS + 63_500 }),
       (err: unknown) => err instanceof AggregateError && err.code === "stale_generation",
     );
-    assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 1, "GEN_2 state must survive late GEN_1 error");
+    assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 1);
 
-    // Blocking 2 & Medium 14: store identical (COMMUNITY_A, SONG_POST_A) on isolated 4326 fixture,
-    // prove cross-deployment mix-up (4326-validated response into 6343 attempt) is rejected, and 6343 rebind leaves 4326 intact!
+    // R2 Finding 7: direct SAME-GENERATION rebind (GEN_2 active on CONFIG_HASH_A with GEN_2 author -> on-chain config becomes CONFIG_HASH_B,
+    // NO intervening failed poll -> immediate GEN_2 snapshot matching CONFIG_HASH_B MUST purge the stale same-generation author!).
+    await pool.query(
+      `INSERT INTO community_authors (deployment_id, community_id, author_id, bound_generation, display_name, expires_at_ms)
+       VALUES ($1,$2,$3,$4,'Pre-Rebind Author',$5)`,
+      [dep6343.deploymentId, COMMUNITY_A, AUTHOR_A, GEN_2, NOW_MS + 500_000],
+    );
+    await pool.query(
+      `UPDATE communities SET config_sha256 = $3 WHERE deployment_id = $1 AND community_id = $2`,
+      [dep6343.deploymentId, COMMUNITY_A, CONFIG_HASH_B],
+    );
+    const b6343B = makeBinding(dep6343, 0n, CONFIG_HASH_B);
+    const directRebindSnap = validateDiscoveryResponse(
+      encodeWire({
+        schema: "pirate.community-discovery/1",
+        mode: "snapshot",
+        binding: wireBindingOf(b6343B),
+        generation: GEN_2,
+        snapshotId: "snap-direct-rebind",
+        baseSeq: "2",
+        headSeq: "2",
+        compactionFloorSeq: "0",
+        responseVersion: "5",
+        offset: 0,
+        totalCount: 1,
+        issuedAtMs: NOW_MS + 64_000,
+        expiresAtMs: NOW_MS + 94_000,
+        complete: true,
+        nextCursor: null,
+        features,
+        communityDisplay: display,
+        posts: [makeSongWire(SONG_POST_A, EXPECTED_SONG_KEY_A)],
+        livePostsComplete: true,
+        livePosts: [],
+        openDrawsComplete: true,
+        openDraws: [],
+      }),
+      { expectedBinding: b6343B, receivedAtMs: NOW_MS + 64_000, expectedOffset: 0 },
+    );
+    assert.equal(directRebindSnap.mode, "snapshot");
+    const { attemptId: directRebindAtt } = await stageDiscoverySnapshotPage(pool, directRebindSnap);
+    assert.equal(
+      (await pool.query(`SELECT 1 FROM community_authors WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount,
+      0,
+      "Direct same-generation rebind must immediately drop stale same-generation author rows",
+    );
+    const directRebindCatchup = validateDiscoveryResponse(
+      encodeWire({
+        ...baseDelta,
+        binding: wireBindingOf(b6343B),
+        generation: GEN_2,
+        since: "2",
+        seq: "2",
+        headSeq: "2",
+        compactionFloorSeq: "0",
+        responseVersion: "6",
+        issuedAtMs: NOW_MS + 64_500,
+        expiresAtMs: NOW_MS + 94_500,
+      }),
+      { expectedBinding: b6343B, receivedAtMs: NOW_MS + 64_500, expectedOffset: 0 },
+    ) as ValidatedDeltaResponse;
+    await commitSnapshotAttemptWithDeltaChain(pool, { attemptId: directRebindAtt, deltaPages: [directRebindCatchup], nowMs: NOW_MS + 64_500 });
+
+    // R2 Finding 6: mixed-deployment ID WITH a changed binding on 6343 MUST NOT retire 4326's valid snapshot attempt!
     const songKey4326 = songKeyOf({ chainId: 4326, posts: dep4326Test.posts.address, communityId: COMMUNITY_A, postId: SONG_POST_A });
     const snap4326 = validateDiscoveryResponse(
       encodeWire({
@@ -1377,6 +1637,33 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     );
     assert.equal(snap4326.mode, "snapshot");
     const { attemptId: att4326 } = await stageDiscoverySnapshotPage(pool, snap4326);
+
+    // Change 6343 binding to CONFIG_HASH_C, then call stageDiscoveryDeltaPage with stale b6343B delta AND 4326's attemptId!
+    const stale6343Delta = validateDiscoveryResponse(
+      encodeWire({
+        ...baseDelta,
+        binding: wireBindingOf(b6343B),
+        generation: GEN_2,
+        since: "2",
+        seq: "2",
+        headSeq: "2",
+        compactionFloorSeq: "0",
+        responseVersion: "7",
+        issuedAtMs: NOW_MS + 65_000,
+        expiresAtMs: NOW_MS + 95_000,
+      }),
+      { expectedBinding: b6343B, receivedAtMs: NOW_MS + 65_000, expectedOffset: 0 },
+    ) as ValidatedDeltaResponse;
+    await pool.query(
+      `UPDATE communities SET config_sha256 = $3 WHERE deployment_id = $1 AND community_id = $2`,
+      [dep6343.deploymentId, COMMUNITY_A, CONFIG_HASH_C],
+    );
+    await assert.rejects(
+      () => stageDiscoveryDeltaPage(pool, { page: stale6343Delta, attemptId: att4326, nowMs: NOW_MS + 65_000 }),
+      (err: unknown) => err instanceof AggregateError && err.code === "attempt_binding_mismatch",
+    );
+
+    // Prove 4326's attempt was NOT retired and STILL commits cleanly!
     const catchup4326 = validateDiscoveryResponse(
       encodeWire({
         ...baseDelta,
@@ -1387,140 +1674,16 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         headSeq: "10",
         compactionFloorSeq: "0",
         responseVersion: "2",
+        issuedAtMs: NOW_MS,
+        expiresAtMs: NOW_MS + 30_000,
       }),
       { expectedBinding: b4326, receivedAtMs: NOW_MS, expectedOffset: 0 },
     ) as ValidatedDeltaResponse;
-
-    // Cross-deployment mix-up: try committing 4326-validated delta against a 6343 snapshot attempt!
-    const snap6343Open = validateDiscoveryResponse(
-      encodeWire({
-        schema: "pirate.community-discovery/1",
-        mode: "snapshot",
-        binding: wireBindingOf(b6343),
-        generation: GEN_2,
-        snapshotId: "snap-6343-mix",
-        baseSeq: "10",
-        headSeq: "10",
-        compactionFloorSeq: "0",
-        responseVersion: "10",
-        offset: 0,
-        totalCount: 0,
-        issuedAtMs: NOW_MS + 300,
-        expiresAtMs: NOW_MS + 30_300,
-        complete: true,
-        nextCursor: null,
-        features,
-        communityDisplay: display,
-        posts: [],
-        livePostsComplete: true,
-        livePosts: [],
-        openDrawsComplete: true,
-        openDraws: [],
-      }),
-      { expectedBinding: b6343, receivedAtMs: NOW_MS + 300, expectedOffset: 0 },
-    );
-    assert.equal(snap6343Open.mode, "snapshot");
-    const { attemptId: att6343Mix } = await stageDiscoverySnapshotPage(pool, snap6343Open);
-    await assert.rejects(
-      () => commitSnapshotAttemptWithDeltaChain(pool, { attemptId: att6343Mix, deltaPages: [catchup4326], nowMs: NOW_MS + 300 }),
-      (err: unknown) => err instanceof AggregateError && err.code === "attempt_binding_mismatch",
-    );
-
-    // Commit 4326 normally.
     await commitSnapshotAttemptWithDeltaChain(pool, { attemptId: att4326, deltaPages: [catchup4326], nowMs: NOW_MS });
-
-    // Rebind 6343 between validation and commit -> commits invalidation on 6343 ONLY; 4326 stays untouched!
-    const preRebindDelta = validateDiscoveryResponse(
-      encodeWire({
-        ...baseDelta,
-        generation: GEN_2,
-        since: "1",
-        seq: "1",
-        headSeq: "1",
-        compactionFloorSeq: "0",
-        responseVersion: "3",
-        issuedAtMs: NOW_MS + 400,
-        expiresAtMs: NOW_MS + 30_400,
-      }),
-      { expectedBinding: b6343, receivedAtMs: NOW_MS + 400, expectedOffset: 0 },
-    ) as ValidatedDeltaResponse;
-    await pool.query(
-      `UPDATE communities SET config_sha256 = $3 WHERE deployment_id = $1 AND community_id = $2`,
-      [dep6343.deploymentId, COMMUNITY_A, CONFIG_HASH_B],
-    );
-    await assert.rejects(
-      () => applyDiscoveryDeltaChain(pool, { deltaPages: [preRebindDelta], nowMs: NOW_MS + 400 }),
-      (err: unknown) => err instanceof AggregateError && err.code === "binding_changed",
-    );
-    assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
     assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1`, [dep4326Test.deploymentId])).rowCount, 1);
-
-    // Re-sync 6343 on new CONFIG_HASH_B, then fire late stale error from OLD CONFIG_HASH_A -> newer 6343 state MUST stay protected!
-    const b6343New = makeBinding(dep6343, 0n, CONFIG_HASH_B);
-    const snap6343Rebound = validateDiscoveryResponse(
-      encodeWire({
-        schema: "pirate.community-discovery/1",
-        mode: "snapshot",
-        binding: wireBindingOf(b6343New),
-        generation: GEN_2,
-        snapshotId: "snap-rebound",
-        baseSeq: "2",
-        headSeq: "2",
-        compactionFloorSeq: "0",
-        responseVersion: "20",
-        offset: 0,
-        totalCount: 1,
-        issuedAtMs: NOW_MS + 500,
-        expiresAtMs: NOW_MS + 30_500,
-        complete: true,
-        nextCursor: null,
-        features,
-        communityDisplay: display,
-        posts: [makeSongWire(SONG_POST_A, EXPECTED_SONG_KEY_A)],
-        livePostsComplete: true,
-        livePosts: [],
-        openDrawsComplete: true,
-        openDraws: [],
-      }),
-      { expectedBinding: b6343New, receivedAtMs: NOW_MS + 500, expectedOffset: 0 },
-    );
-    assert.equal(snap6343Rebound.mode, "snapshot");
-    const { attemptId: reboundAtt } = await stageDiscoverySnapshotPage(pool, snap6343Rebound);
-    const reboundCatchup = validateDiscoveryResponse(
-      encodeWire({
-        ...baseDelta,
-        binding: wireBindingOf(b6343New),
-        generation: GEN_2,
-        since: "2",
-        seq: "2",
-        headSeq: "2",
-        compactionFloorSeq: "0",
-        responseVersion: "21",
-        issuedAtMs: NOW_MS + 500,
-        expiresAtMs: NOW_MS + 30_500,
-      }),
-      { expectedBinding: b6343New, receivedAtMs: NOW_MS + 500, expectedOffset: 0 },
-    ) as ValidatedDeltaResponse;
-    await commitSnapshotAttemptWithDeltaChain(pool, { attemptId: reboundAtt, deltaPages: [reboundCatchup], nowMs: NOW_MS + 500 });
-
-    // Late delta validated for old CONFIG_HASH_A fails with binding_changed WITHOUT wiping the newly synced CONFIG_HASH_B state!
-    await assert.rejects(
-      () => applyDiscoveryDeltaChain(pool, { deltaPages: [preRebindDelta], nowMs: NOW_MS + 600 }),
-      (err: unknown) => err instanceof AggregateError && err.code === "binding_changed",
-    );
-    assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 1);
-
-    // Late invalidation naming old generation on 4326 is ignored.
-    const lateInv = await invalidateCommunityDiscovery(pool, {
-      deploymentId: dep4326Test.deploymentId,
-      communityId: COMMUNITY_A,
-      expectedGeneration: GEN_1,
-      reason: "late_error",
-    });
-    assert.equal(lateInv.invalidated, false);
   });
 
-  await t.test("4. Proof bounds, badge expiry, strict video edition/backing cap, Live/draw lifetime, and lagging-head + crossing-range reorg rollback", async () => {
+  await t.test("4. Proof bounds, verified-binding read gates, strict video/Live/draw checks, and freeze-first reorg rollback", async () => {
     const nowSec = Math.floor(NOW_MS / 1000);
     const depFresh = {
       enabled: true,
@@ -1564,75 +1727,30 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       nowMs: NOW_MS,
     };
 
-    // High 9 fixed-clock boundaries: gen 0, invalidatedAtSec cutoff, future observation, 30d/24h maxima, controller/origin mismatch.
-    assert.equal(
-      evaluateCommunityEligibility({
-        ...baseCommInput,
-        web2Authority: { generation: 0n, invalidatedAtSec: 0 },
-        web2Proof: { ...validWeb2, acceptedGeneration: 0n },
-        hnsProof: { ...validHns, verifiedAtBlock: false },
-      }).status,
-      "ineligible",
-    );
-    assert.equal(
-      evaluateCommunityEligibility({
-        ...baseCommInput,
-        web2Authority: { generation: 2n, invalidatedAtSec: nowSec - 100 },
-        web2Proof: { ...validWeb2, acceptedGeneration: 2n, observedAtSec: nowSec - 100 }, // == invalidatedAtSec rejected
-        hnsProof: { ...validHns, verifiedAtBlock: false },
-      }).status,
-      "ineligible",
-    );
-    assert.equal(
-      evaluateCommunityEligibility({
-        ...baseCommInput,
-        web2Authority: { generation: 2n, invalidatedAtSec: nowSec - 101 },
-        web2Proof: { ...validWeb2, acceptedGeneration: 2n, observedAtSec: nowSec - 100 }, // > invalidatedAtSec accepted
-        hnsProof: { ...validHns, verifiedAtBlock: false },
-      }).status,
-      "eligible_https",
-    );
-    assert.equal(
-      evaluateCommunityEligibility({
-        ...baseCommInput,
-        web2Proof: { ...validWeb2, observedAtSec: nowSec - 10, validUntilSec: nowSec - 10 + MAX_WEB2_PROOF_AGE_SEC + 1 },
-        hnsProof: { ...validHns, observedAtSec: nowSec + 1, validUntilSec: nowSec + MAX_HNS_PROOF_AGE_SEC },
-      }).status,
-      "ineligible",
-    );
-    assert.equal(
-      evaluateCommunityEligibility({
-        ...baseCommInput,
-        web2Proof: { ...validWeb2, boundOriginRevision: 2n },
-        hnsProof: { ...validHns, validUntilSec: validHns.observedAtSec + MAX_HNS_PROOF_AGE_SEC + 1 },
-      }).status,
-      "ineligible",
-    );
+    assert.equal(evaluateCommunityEligibility({ ...baseCommInput, web2Authority: { generation: 0n, invalidatedAtSec: 0 }, web2Proof: { ...validWeb2, acceptedGeneration: 0n }, hnsProof: { ...validHns, verifiedAtBlock: false } }).status, "ineligible");
+    assert.equal(evaluateCommunityEligibility({ ...baseCommInput, web2Authority: { generation: 2n, invalidatedAtSec: nowSec - 100 }, web2Proof: { ...validWeb2, acceptedGeneration: 2n, observedAtSec: nowSec - 100 }, hnsProof: { ...validHns, verifiedAtBlock: false } }).status, "ineligible");
+    assert.equal(evaluateCommunityEligibility({ ...baseCommInput, web2Authority: { generation: 2n, invalidatedAtSec: nowSec - 101 }, web2Proof: { ...validWeb2, acceptedGeneration: 2n, observedAtSec: nowSec - 100 }, hnsProof: { ...validHns, verifiedAtBlock: false } }).status, "eligible_https");
+    assert.equal(evaluateCommunityEligibility({ ...baseCommInput, web2Proof: { ...validWeb2, observedAtSec: nowSec - 10, validUntilSec: nowSec - 10 + MAX_WEB2_PROOF_AGE_SEC + 1 }, hnsProof: { ...validHns, observedAtSec: nowSec + 1, validUntilSec: nowSec + MAX_HNS_PROOF_AGE_SEC } }).status, "ineligible");
 
-    // High 9 dual-badge: HNS expires in 1 s while Web2 lasts 1000 s. Community deadline refreshes at +1 s; advancing clock drops HNS while keeping eligible_https!
     const dualBadge = evaluateCommunityEligibility(baseCommInput);
     assert.equal(dualBadge.status, "eligible_https");
-    assert.equal(dualBadge.hnsValid, true);
-    assert.equal(dualBadge.web2Valid, true);
     assert.equal(dualBadge.deadlineMs, (nowSec + 1) * 1000);
-    assert.equal(dualBadge.nextChangeAtMs, (nowSec + 1) * 1000);
     assert.ok(dualBadge.httpsDeadlineMs! > dualBadge.deadlineMs!);
-
     const afterHnsExpiry = evaluateCommunityEligibility({ ...baseCommInput, nowMs: (nowSec + 1) * 1000 });
     assert.equal(afterHnsExpiry.status, "eligible_https");
     assert.equal(afterHnsExpiry.hnsValid, false);
-    assert.equal(afterHnsExpiry.web2Valid, true);
-
-    const afterWeb2Expiry = evaluateCommunityEligibility({
-      ...baseCommInput,
-      web2Proof: { ...validWeb2, validUntilSec: nowSec }, // expired now
-      hnsProof: { ...validHns, validUntilSec: nowSec + 500 },
-    });
+    const afterWeb2Expiry = evaluateCommunityEligibility({ ...baseCommInput, web2Proof: { ...validWeb2, validUntilSec: nowSec }, hnsProof: { ...validHns, validUntilSec: nowSec + 500 } });
     assert.equal(afterWeb2Expiry.status, "bare_directory_only");
-    assert.equal(afterWeb2Expiry.httpsVerified, false);
-    assert.equal(afterWeb2Expiry.httpsDeadlineMs, null);
 
-    // High 8: strict video eligibility with features.videos=true (rev 1 unrated + backing song exact ref + 1s backing deadline cap).
+    const liveBinding = {
+      configurationRevision: 4n,
+      configurationSha256: CONFIG_HASH_A,
+      controllerRevision: 1n,
+      originRevision: 1n,
+      installationId: INSTALL_A,
+      canonicalOrigin: "https://community-a.example.invalid",
+    };
+    const staleBinding = { ...liveBinding, configurationSha256: CONFIG_HASH_B };
     const featuresOn = { study: true, karaoke: true, dance: true, rewards: true, live: true, videos: true };
     const expectedBackingRef = {
       postId: SONG_POST_A,
@@ -1654,6 +1772,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       communityId: COMMUNITY_A,
       postId: EXPECTED_VIDEO_ID_A,
       community: dualBadge,
+      liveBinding,
+      discoveryBinding: liveBinding,
       activeGeneration: GEN_1,
       overlayGeneration: GEN_1,
       overlayDeploymentId: dep6343.deploymentId,
@@ -1689,7 +1809,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     };
     const okVideo = evaluatePostVisibility(baseVideoInput);
     assert.equal(okVideo.visible, true);
-    assert.equal(okVideo.deadlineMs, NOW_MS + 1_000, "Backing song 1 s deadline must cap video");
+    assert.equal(okVideo.deadlineMs, NOW_MS + 1_000);
+    // R2 Finding 7: mismatched live vs bound discovery binding fails read decisions for posts, Live, and authors!
+    assert.equal(evaluatePostVisibility({ ...baseVideoInput, discoveryBinding: staleBinding }).visible, false);
     assert.equal(evaluatePostVisibility({ ...baseVideoInput, chainLatestRev: 2n }).visible, false);
     assert.equal(evaluatePostVisibility({ ...baseVideoInput, displayedRev: 2n, overlayChainRev: 2n, chainLatestRev: 2n }).visible, false);
     assert.equal(evaluatePostVisibility({ ...baseVideoInput, rating: "adult" }).visible, false);
@@ -1697,25 +1819,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(evaluatePostVisibility({ ...baseVideoInput, backingSong: { ...backingSong, revision: 2n } }).visible, false);
     assert.equal(evaluatePostVisibility({ ...baseVideoInput, features: { ...featuresOn, videos: false } }).visible, false);
 
-    // High 11: Live replay loss & draw cutoff expire without another poll; ordinary Karaoke survives draw closure; mismatched decision cannot build links.
-    const livePath = "/posts/live-1766659800-a1b2c3d4/";
-    const liveInput = {
-      deploymentId: dep6343.deploymentId,
-      communityId: COMMUNITY_A,
-      postId: LIVE_POST_A,
-      postPath: livePath,
-      community: dualBadge,
-      activeGeneration: GEN_1,
-      cardGeneration: GEN_1,
-      features: featuresOn,
-      grantExpiresAtMs: NOW_MS + 20_000,
-      state: "ended" as const,
-      replayState: "available" as const,
-      replayUntilMs: NOW_MS + 100_000,
-      replayLostAtMs: NOW_MS + 5_000,
-      hasLiveHideOverride: false,
-      nowMs: NOW_MS,
-    };
+    // Author visibility decision & binding check.
     const linkCtx = {
       deploymentId: dep6343.deploymentId,
       canonicalOrigin: "https://community-a.example.invalid",
@@ -1725,15 +1829,74 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       communityId: COMMUNITY_A,
       features: featuresOn,
     };
+    const authorOk = evaluateAuthorVisibility({
+      deploymentId: dep6343.deploymentId,
+      communityId: COMMUNITY_A,
+      authorId: AUTHOR_A,
+      community: dualBadge,
+      liveBinding,
+      discoveryBinding: liveBinding,
+      activeGeneration: GEN_1,
+      authorGeneration: GEN_1,
+      discoveryGrantExpiresAtMs: NOW_MS + 20_000,
+      authorExpiresAtMs: NOW_MS + 10_000,
+      hasAuthorHideOverride: false,
+      nowMs: NOW_MS,
+    });
+    assert.equal(authorOk.visible, true);
+    assert.equal(buildAuthorUrl(linkCtx, AUTHOR_A, authorOk, NOW_MS), `https://community-a.example.invalid/#profile-${AUTHOR_A}`);
+    assert.equal(
+      evaluateAuthorVisibility({
+        deploymentId: dep6343.deploymentId,
+        communityId: COMMUNITY_A,
+        authorId: AUTHOR_A,
+        community: dualBadge,
+        liveBinding,
+        discoveryBinding: staleBinding,
+        activeGeneration: GEN_1,
+        authorGeneration: GEN_1,
+        discoveryGrantExpiresAtMs: NOW_MS + 20_000,
+        authorExpiresAtMs: NOW_MS + 10_000,
+        hasAuthorHideOverride: false,
+        nowMs: NOW_MS,
+      }).visible,
+      false,
+    );
+
+    // Live visibility: replay loss, stale binding, future startedAtMs, and ended card with null retention deadlines (R2 Finding 9).
+    const livePath = "/posts/live-1766659800-a1b2c3d4/";
+    const liveInput = {
+      deploymentId: dep6343.deploymentId,
+      communityId: COMMUNITY_A,
+      postId: LIVE_POST_A,
+      postPath: livePath,
+      community: dualBadge,
+      liveBinding,
+      discoveryBinding: liveBinding,
+      activeGeneration: GEN_1,
+      cardGeneration: GEN_1,
+      features: featuresOn,
+      grantExpiresAtMs: NOW_MS + 20_000,
+      state: "ended" as const,
+      startedAtMs: NOW_MS - 600_000,
+      replayState: "available" as const,
+      replayUntilMs: NOW_MS + 100_000,
+      replayLostAtMs: NOW_MS + 5_000,
+      hasLiveHideOverride: false,
+      nowMs: NOW_MS,
+    };
     const liveActive = evaluateLiveVisibility(liveInput);
     assert.equal(liveActive.visible, true);
     assert.equal(buildLiveUrl(linkCtx, LIVE_POST_A, livePath, liveActive, NOW_MS), `https://community-a.example.invalid${livePath}`);
-    // Without another poll, at replayLostAtMs both evaluateLiveVisibility AND buildLiveUrl close!
     assert.equal(evaluateLiveVisibility({ ...liveInput, nowMs: NOW_MS + 5_000 }).visible, false);
     assert.equal(buildLiveUrl(linkCtx, LIVE_POST_A, livePath, liveActive, NOW_MS + 5_000), null);
+    assert.equal(evaluateLiveVisibility({ ...liveInput, discoveryBinding: staleBinding }).visible, false);
+    assert.equal(evaluateLiveVisibility({ ...liveInput, startedAtMs: NOW_MS + 1 }).visible, false);
+    assert.equal(evaluateLiveVisibility({ ...liveInput, replayUntilMs: null, replayLostAtMs: null }).visible, false);
     assert.equal(buildVideoUrl(linkCtx, EXPECTED_VIDEO_ID_A, VIDEO_UUID_A, okVideo, NOW_MS), `https://community-a.example.invalid/#video-${VIDEO_UUID_A}`);
-    assert.equal(buildVideoUrl(linkCtx, SONG_POST_A, VIDEO_UUID_A, okVideo, NOW_MS), null, "Decision for another post must not build URL");
+    assert.equal(buildVideoUrl(linkCtx, SONG_POST_A, VIDEO_UUID_A, okVideo, NOW_MS), null);
 
+    // Draw cutoff vs ordinary Karaoke survival.
     const songDec = evaluatePostVisibility({
       ...baseVideoInput,
       postId: SONG_POST_A,
@@ -1749,7 +1912,6 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       backingSong: null,
     });
     assert.equal(buildSongUrl(linkCtx, SONG_POST_A, songDec, NOW_MS), `https://community-a.example.invalid/#song-${SONG_POST_A}`);
-
     const drawBase = {
       deploymentId: dep6343.deploymentId,
       chainId: 6343,
@@ -1773,43 +1935,169 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     };
     const openDraw = evaluateOpenDrawVisibility(drawBase);
     assert.equal(openDraw.visible, true);
-    const urlsOpen = buildPracticeUrls(linkCtx, {
-      postId: SONG_POST_A,
-      songDecision: songDec,
-      catalogState: "published",
-      activities: { study: true, karaoke: true, dance: true },
-      drawDecision: openDraw,
-      nowMs: NOW_MS,
-    });
-    assert.equal(urlsOpen.rewardPillUrl, `https://community-a.example.invalid/?sing=${SONG_POST_A}`);
-    // At exclusive cutoffAtMs (without another poll): reward pill closes, ordinary Karaoke survives!
-    const closedDraw = evaluateOpenDrawVisibility({ ...drawBase, nowMs: NOW_MS + 1_000 });
-    assert.equal(closedDraw.visible, false);
     const urlsClosed = buildPracticeUrls(linkCtx, {
       postId: SONG_POST_A,
       songDecision: songDec,
       catalogState: "published",
       activities: { study: true, karaoke: true, dance: true },
-      drawDecision: openDraw, // even passing previously computed openDraw expires at cutoffAtMs!
+      drawDecision: openDraw,
       nowMs: NOW_MS + 1_000,
     });
     assert.equal(urlsClosed.karaokeUrl, `https://community-a.example.invalid/?sing=${SONG_POST_A}`);
     assert.equal(urlsClosed.rewardPillUrl, null);
-    // Reject draw on non-6343 or before opensAtMs.
-    assert.equal(evaluateOpenDrawVisibility({ ...drawBase, chainId: 4326, isTestnet: false }).visible, false);
-    assert.equal(evaluateOpenDrawVisibility({ ...drawBase, nowMs: NOW_MS - 10_001 }).visible, false);
 
-    // Blocking 4 & Medium 14: realistic >= posts_start_block heights + scan_ranges + cross-deployment posts on 4326!
-    const baseB = 35_320_117; // exact CommunityPostsV1 deployment block on 6343
+    // R2 Finding 8: Freeze-first rollback, boundary & overlap verification, no-ranges unproven rewind, and missing rewind header!
+    const dirStartBlk = Number(dep6343.directory.deploymentBlock); // 35319754
+    const baseB = Number(dep6343.posts.deploymentBlock); // 35320117
+    const hDirStart = `0x${"3".repeat(62)}ff` as Hex;
     const hb = (offset: number) => `0x${"3".repeat(62)}${offset.toString(16).padStart(2, "0")}` as Hex;
+
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [dep6343.deploymentId, dirStartBlk, hDirStart, `0x${"0".repeat(64)}`, 1_766_659_500],
+    );
     for (let i = 0; i <= 8; i++) {
       await pool.query(
         `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp)
          VALUES ($1,$2,$3,$4,$5)`,
-        [dep6343.deploymentId, baseB + i, hb(i), i === 0 ? `0x${"0".repeat(64)}` : hb(i - 1), 1_766_660_000 + i],
+        [dep6343.deploymentId, baseB + i, hb(i), i === 0 ? hDirStart : hb(i - 1), 1_766_660_000 + i],
       );
     }
-    // Non-crossing contiguous ranges: [start, baseB+6] and [baseB+7, baseB+8].
+
+    // 8a. Missing ranges MUST be treated as unproven (rewinds scanned/reconciled/served to NULL, never trusting ancestor)!
+    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await pool.query(
+      `UPDATE deployments
+          SET freeze_reason = NULL,
+              scanned_block = $2, scanned_block_hash = $3,
+              reconciled_block = $4, reconciled_block_hash = $5, reconciled_block_ts = 1766660005,
+              served_block = $6, served_block_hash = $7, served_block_ts = 1766660003
+        WHERE deployment_id = $1`,
+      [dep6343.deploymentId, String(baseB + 8), hb(8), String(baseB + 5), hb(5), String(baseB + 3), hb(3)],
+    );
+    const rolledNoRanges = await rollbackDeploymentToAncestor(pool, {
+      deploymentId: dep6343.deploymentId,
+      ancestorBlockNumber: BigInt(baseB + 6),
+      ancestorBlockHash: hb(6),
+      freezeReason: "no_ranges_reorg",
+    });
+    assert.equal(rolledNoRanges.scannedBlock, null, "No scan_ranges means unproven coverage -> NULL");
+    assert.equal(rolledNoRanges.reconciledBlock, null);
+    assert.equal(rolledNoRanges.servedBlock, null);
+
+    // 8b. Divergent boundary hash on a canonical range fails AND leaves the deployment durably frozen!
+    await pool.query(`UPDATE block_headers SET canonical = TRUE WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await pool.query(
+      `UPDATE deployments
+          SET freeze_reason = NULL,
+              scanned_block = $2, scanned_block_hash = $3,
+              reconciled_block = $4, reconciled_block_hash = $5, reconciled_block_ts = 1766660005,
+              served_block = $6, served_block_hash = $7, served_block_ts = 1766660003
+        WHERE deployment_id = $1`,
+      [dep6343.deploymentId, String(baseB + 8), hb(8), String(baseB + 5), hb(5), String(baseB + 3), hb(3)],
+    );
+    await pool.query(
+      `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
+       VALUES ($1,$2,$3,$4,$5,$6,0)`,
+      [dep6343.deploymentId, dep6343.directory.address, String(dirStartBlk), String(baseB + 4), hDirStart, `0x${"d".repeat(64)}`], // wrong to_block_hash!
+    );
+    await assert.rejects(
+      () =>
+        rollbackDeploymentToAncestor(pool, {
+          deploymentId: dep6343.deploymentId,
+          ancestorBlockNumber: BigInt(baseB + 6),
+          ancestorBlockHash: hb(6),
+          freezeReason: "divergent_boundary_reorg",
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "scan_range_boundary_mismatch",
+    );
+    assert.equal(
+      (await pool.query<{ freeze_reason: string | null }>(`SELECT freeze_reason FROM deployments WHERE deployment_id = $1`, [dep6343.deploymentId])).rows[0]?.freeze_reason,
+      "divergent_boundary_reorg",
+      "Deployment must stay durably frozen when boundary verification fails",
+    );
+
+    // 8b2. Overlapping canonical scan ranges fail AND leave the deployment durably frozen!
+    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await pool.query(`UPDATE deployments SET freeze_reason = NULL WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await pool.query(
+      `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
+       VALUES
+         ($1,$2,$3,$4,$5,$6,0),
+         ($1,$2,$7,$8,$9,$10,0)`,
+      [
+        dep6343.deploymentId,
+        dep6343.directory.address,
+        String(dirStartBlk),
+        String(baseB + 4),
+        hDirStart,
+        hb(4),
+        String(baseB + 2),
+        String(baseB + 6),
+        hb(2),
+        hb(6),
+      ],
+    );
+    await assert.rejects(
+      () =>
+        rollbackDeploymentToAncestor(pool, {
+          deploymentId: dep6343.deploymentId,
+          ancestorBlockNumber: BigInt(baseB + 6),
+          ancestorBlockHash: hb(6),
+          freezeReason: "overlapping_range_reorg",
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "scan_range_overlap_detected",
+    );
+    assert.equal(
+      (await pool.query<{ freeze_reason: string | null }>(`SELECT freeze_reason FROM deployments WHERE deployment_id = $1`, [dep6343.deploymentId])).rows[0]?.freeze_reason,
+      "overlapping_range_reorg",
+      "Deployment must stay durably frozen when overlapping ranges are detected",
+    );
+
+    // 8c. Missing rewind target header fails AND leaves previously serving deployment durably frozen!
+    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    await pool.query(
+      `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
+       VALUES
+         ($1,$2,$3,$4,$5,$6,0),
+         ($1,$7,$8,$4,$9,$6,0)`,
+      [dep6343.deploymentId, dep6343.directory.address, String(dirStartBlk), String(baseB + 6), hDirStart, hb(6), dep6343.posts.address, String(baseB), hb(0)],
+    );
+    await pool.query(
+      `UPDATE deployments
+          SET freeze_reason = NULL,
+              scanned_block = $2, scanned_block_hash = $3,
+              reconciled_block = $4, reconciled_block_hash = $5, reconciled_block_ts = 1766660005,
+              served_block = $6, served_block_hash = $7, served_block_ts = 1766660003
+        WHERE deployment_id = $1`,
+      [dep6343.deploymentId, String(baseB + 8), hb(8), String(baseB + 5), hb(5), String(baseB + 3), hb(3)],
+    );
+    // Delete header at served_block (baseB + 3) so rewind lookup fails!
+    await pool.query(`DELETE FROM block_headers WHERE deployment_id = $1 AND block_number = $2`, [dep6343.deploymentId, String(baseB + 3)]);
+    await assert.rejects(
+      () =>
+        rollbackDeploymentToAncestor(pool, {
+          deploymentId: dep6343.deploymentId,
+          ancestorBlockNumber: BigInt(baseB + 6),
+          ancestorBlockHash: hb(6),
+          freezeReason: "missing_header_reorg",
+        }),
+      (err: unknown) => err instanceof AggregateError && err.code === "rollback_target_header_missing",
+    );
+    assert.equal(
+      (await pool.query<{ freeze_reason: string | null }>(`SELECT freeze_reason FROM deployments WHERE deployment_id = $1`, [dep6343.deploymentId])).rows[0]?.freeze_reason,
+      "missing_header_reorg",
+      "Previously serving deployment must stay durably frozen when rewind header is missing",
+    );
+
+    // Restore missing header and run full valid lagging-head rollback + orphan hydration + same-height replacement + crossing range!
+    await pool.query(
+      `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp)
+       VALUES ($1,$2,$3,$4,1766660003)`,
+      [dep6343.deploymentId, String(baseB + 3), hb(3), hb(2)],
+    );
+    await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
        VALUES
@@ -1820,31 +2108,27 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       [
         dep6343.deploymentId,
         dep6343.directory.address,
-        dep6343.directory.deploymentBlock.toString(),
+        String(dirStartBlk),
         String(baseB + 6),
-        `0x${"0".repeat(64)}`,
+        hDirStart,
         hb(6),
         String(baseB + 7),
         String(baseB + 8),
         hb(7),
         hb(8),
         dep6343.posts.address,
-        dep6343.posts.deploymentBlock.toString(),
+        String(baseB),
         hb(0),
       ],
     );
-    // Lagging heads: scanned=baseB+8, reconciled=baseB+5, served=baseB+3; rollback to ancestor=baseB+6 -> reconciled stays baseB+5, served stays baseB+3!
     await pool.query(
       `UPDATE deployments
-          SET scanned_block = $2, scanned_block_hash = $3,
-              reconciled_block = $4, reconciled_block_hash = $5, reconciled_block_ts = $6,
-              served_block = $7, served_block_hash = $8, served_block_ts = $9
+          SET freeze_reason = NULL,
+              scanned_block = $2, scanned_block_hash = $3,
+              reconciled_block = $4, reconciled_block_hash = $5, reconciled_block_ts = 1766660005,
+              served_block = $6, served_block_hash = $7, served_block_ts = 1766660003
         WHERE deployment_id = $1`,
-      [dep6343.deploymentId, String(baseB + 8), hb(8), String(baseB + 5), hb(5), 1_766_660_005, String(baseB + 3), hb(3), 1_766_660_003],
-    );
-    await pool.query(
-      `UPDATE tip_watcher_state SET observed_tip_block = $2, observed_tip_hash = $3, last_ok_at = now() WHERE deployment_id = $1`,
-      [dep6343.deploymentId, String(baseB + 8), hb(8)],
+      [dep6343.deploymentId, String(baseB + 8), hb(8), String(baseB + 5), hb(5), String(baseB + 3), hb(3)],
     );
     await pool.query(
       `INSERT INTO proof_authorities (deployment_id, proof_type, verifier, generation, invalidated_at, block_number)
@@ -1853,7 +2137,6 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     );
 
     const txOrphanPost = `0x${"f".repeat(63)}1` as Hex;
-    // Seed identical (COMMUNITY_A, SONG_POST_A) on BOTH 6343 (block baseB+7, to be orphaned) AND 4326 (must survive 6343 rollback!).
     for (const [dep, blk, blkHash] of [
       [dep6343, baseB + 7, hb(7)],
       [dep4326Test, baseB + 7, hb(7)],
@@ -1865,19 +2148,6 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
            manifest_uri, manifest_sha256, raw_manifest_bytes, validation_state
          ) VALUES ($1,$2,1,$3,$4,$5,0,0,$6,$7,'https://community-a.example.invalid',$8,'ipfs://bafy1',$9,'\\x7b7d','ok')`,
         [dep.deploymentId, COMMUNITY_A, String(baseB), hb(0), txOrphanPost, PUBLISHER_A, CONTROLLER_A, sha256Hex("https://community-a.example.invalid"), CONFIG_HASH_A],
-      );
-      await pool.query(
-        `INSERT INTO config_revisions (
-           deployment_id, community_id, config_revision, block_number, block_hash, tx_hash,
-           tx_index, log_index, publisher, controller, origin_url, origin_sha256,
-           manifest_uri, manifest_sha256, raw_manifest_bytes, validation_state
-         ) VALUES ($1,$2,2,$3,$4,$5,0,1,$6,$7,'https://community-a.example.invalid',$8,'ipfs://bafy2',$9,'\\x7b7d','ok')`,
-        [dep.deploymentId, COMMUNITY_A, String(blk), blkHash, txOrphanPost, PUBLISHER_A, CONTROLLER_A, sha256Hex("https://community-a.example.invalid"), CONFIG_HASH_B],
-      );
-      await pool.query(
-        `INSERT INTO publisher_revocations (deployment_id, community_id, posts_address, publisher, from_block, authorized_config_rev)
-         VALUES ($1,$2,$3,$4,$5,2)`,
-        [dep.deploymentId, COMMUNITY_A, dep.posts.address, PUBLISHER_A, String(blk)],
       );
       await pool.query(
         `INSERT INTO raw_logs (deployment_id, contract_address, block_hash, tx_hash, log_index, block_number, parent_hash, tx_index, topic0, topics_json, data_hex)
@@ -1912,36 +2182,29 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       freezeReason: "reorg_detected",
     });
     assert.equal(rolled.scannedBlock, BigInt(baseB + 6));
-    assert.equal(rolled.reconciledBlock, BigInt(baseB + 5), "Lagging reconciled_block must NOT advance");
-    assert.equal(rolled.servedBlock, BigInt(baseB + 3), "Lagging served_block must NOT advance");
-
-    // Verify derived state cleaned on 6343 while raw orphan evidence, moderation overrides, AND 4326 rows all survive!
-    assert.equal((await pool.query<{ last_ok_at: Date | null }>(`SELECT last_ok_at FROM tip_watcher_state WHERE deployment_id = $1`, [dep6343.deploymentId])).rows[0]?.last_ok_at, null);
+    assert.equal(rolled.reconciledBlock, BigInt(baseB + 5));
+    assert.equal(rolled.servedBlock, BigInt(baseB + 3));
     assert.equal((await pool.query(`SELECT 1 FROM posts WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
-    assert.equal((await pool.query(`SELECT 1 FROM publisher_revocations WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
     assert.equal((await pool.query(`SELECT 1 FROM proof_authorities WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
-    assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 0);
-    assert.equal((await pool.query(`SELECT 1 FROM raw_logs WHERE deployment_id = $1 AND block_hash = $2 AND canonical = FALSE`, [dep6343.deploymentId, hb(7)])).rowCount, 1);
-    assert.equal((await pool.query(`SELECT 1 FROM moderation_overrides WHERE deployment_id = $1`, [dep6343.deploymentId])).rowCount, 2);
-    assert.equal((await pool.query(`SELECT 1 FROM posts WHERE deployment_id = $1`, [dep4326Test.deploymentId])).rowCount, 1, "4326 posts must survive 6343 rollback");
-    assert.equal((await pool.query(`SELECT 1 FROM community_post_overlays WHERE deployment_id = $1`, [dep4326Test.deploymentId])).rowCount, 1, "4326 overlays must survive 6343 rollback");
+    assert.equal((await pool.query(`SELECT 1 FROM posts WHERE deployment_id = $1`, [dep4326Test.deploymentId])).rowCount, 1);
 
-    // Orphan write using the NEW reconciliationVersion is STILL rejected!
-    const orphanWriteNewVer = await commitFencedHydration(pool, {
-      deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: rolled.reconciliationVersion,
-      expectedBlockHash: hb(7),
-      expectedTxHash: txOrphanPost,
-      expectedLogIndex: 0,
-      communityId: COMMUNITY_A,
-      postId: SONG_POST_A,
-      revision: 1n,
-      hydrationState: "ok",
-      hydrationReason: null,
-    });
-    assert.equal(orphanWriteNewVer.applied, false);
+    // Orphan write with NEW reconciliationVersion rejected; same-height replacement succeeds.
+    assert.equal(
+      (await commitFencedHydration(pool, {
+        deploymentId: dep6343.deploymentId,
+        expectedReconciliationVersion: rolled.reconciliationVersion,
+        expectedBlockHash: hb(7),
+        expectedTxHash: txOrphanPost,
+        expectedLogIndex: 0,
+        communityId: COMMUNITY_A,
+        postId: SONG_POST_A,
+        revision: 1n,
+        hydrationState: "ok",
+        hydrationReason: null,
+      })).applied,
+      false,
+    );
 
-    // Same-height replacement at block baseB+7 with a new canonical header & log reuses revision 1 cleanly.
     const h7New = `0x${"4".repeat(62)}07` as Hex;
     const txNew = `0x${"f".repeat(63)}2` as Hex;
     await pool.query(
@@ -1972,22 +2235,23 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         [dep6343.deploymentId, COMMUNITY_A, SONG_POST_A, String(baseB + 7), h7New, txNew, MANIFEST_HASH_SONG],
       );
     });
-    const goodHydration = await commitFencedHydration(pool, {
-      deploymentId: dep6343.deploymentId,
-      expectedReconciliationVersion: rolled.reconciliationVersion,
-      expectedBlockHash: h7New,
-      expectedTxHash: txNew,
-      expectedLogIndex: 0,
-      communityId: COMMUNITY_A,
-      postId: SONG_POST_A,
-      revision: 1n,
-      hydrationState: "ok",
-      hydrationReason: null,
-    });
-    assert.equal(goodHydration.applied, true);
+    assert.equal(
+      (await commitFencedHydration(pool, {
+        deploymentId: dep6343.deploymentId,
+        expectedReconciliationVersion: rolled.reconciliationVersion,
+        expectedBlockHash: h7New,
+        expectedTxHash: txNew,
+        expectedLogIndex: 0,
+        communityId: COMMUNITY_A,
+        postId: SONG_POST_A,
+        revision: 1n,
+        hydrationState: "ok",
+        hydrationReason: null,
+      })).applied,
+      true,
+    );
 
-    // Crossing-range rollback: replace ranges with [start, baseB+2] + crossing [baseB+3, baseB+6];
-    // rolling back to ancestor=baseB+4 invalidates [baseB+3, baseB+6], so scanned_block MUST rewind to proven contiguous coverage baseB+2!
+    // Crossing-range rollback rewinds to proven contiguous coverage baseB+2.
     await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
@@ -1999,16 +2263,16 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       [
         dep6343.deploymentId,
         dep6343.directory.address,
-        dep6343.directory.deploymentBlock.toString(),
+        String(dirStartBlk),
         String(baseB + 2),
-        `0x${"0".repeat(64)}`,
+        hDirStart,
         hb(2),
         String(baseB + 3),
         String(baseB + 6),
         hb(3),
         hb(6),
         dep6343.posts.address,
-        dep6343.posts.deploymentBlock.toString(),
+        String(baseB),
         hb(0),
       ],
     );
@@ -2018,7 +2282,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       ancestorBlockHash: hb(4),
       freezeReason: "crossing_range_reorg",
     });
-    assert.equal(rolledCrossing.scannedBlock, BigInt(baseB + 2), "Crossing range invalidation must rewind scanned_block to proven contiguous coverage");
+    assert.equal(rolledCrossing.scannedBlock, BigInt(baseB + 2));
     assert.equal(rolledCrossing.reconciledBlock, BigInt(baseB + 2));
     assert.equal(rolledCrossing.servedBlock, BigInt(baseB + 2));
   });

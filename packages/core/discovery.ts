@@ -462,7 +462,11 @@ function validateLivePosts(
     insist(o.state === "live" || o.state === "ended", "invalid_live_state");
     insist(typeof o.interrupted === "boolean", "invalid_live_interrupted");
     const startedAtMs = requireFiniteInt(o.startedAtMs, 1, Number.MAX_SAFE_INTEGER, "live.startedAtMs");
+    insist(startedAtMs <= nowMs, "future_live_started_at", "Live startedAtMs cannot be in the future");
     const endedAtMs = o.endedAtMs === null ? null : requireFiniteInt(o.endedAtMs, startedAtMs, Number.MAX_SAFE_INTEGER, "live.endedAtMs");
+    if (endedAtMs !== null) {
+      insist(endedAtMs <= nowMs, "future_live_ended_at", "Live endedAtMs cannot be in the future");
+    }
     const replayUntilMs =
       o.replayUntilMs === null ? null : requireFiniteInt(o.replayUntilMs, startedAtMs, Number.MAX_SAFE_INTEGER, "live.replayUntilMs");
     const replayLostAtMs =
@@ -478,7 +482,8 @@ function validateLivePosts(
 
     if (!complete) continue;
 
-    // Drop ended or lost/expired Live cards whose retention window has already passed.
+    // Ended Live cards require a bounded retention deadline; omit cards with expired/lost replays
+    // or ended cards lacking any retention deadline so they can never renew indefinitely.
     const deadlines: number[] = [];
     if (replayUntilMs !== null) deadlines.push(replayUntilMs);
     if (replayLostAtMs !== null) deadlines.push(replayLostAtMs);
@@ -486,6 +491,7 @@ function validateLivePosts(
     if (
       o.replayState === "expired" ||
       o.replayState === "lost" ||
+      (o.state === "ended" && effectiveExpiresAtMs === null) ||
       (effectiveExpiresAtMs !== null && effectiveExpiresAtMs <= nowMs)
     ) {
       continue;

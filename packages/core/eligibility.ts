@@ -263,6 +263,29 @@ export function computeAbsoluteDeadlineMs(inputs: DeadlineInputs): number {
   return Math.min(...candidates);
 }
 
+export interface DiscoveryBindingSnapshot {
+  readonly configurationRevision: bigint;
+  readonly configurationSha256: Hex;
+  readonly controllerRevision: bigint;
+  readonly originRevision: bigint;
+  readonly installationId: Hex;
+  readonly canonicalOrigin: string;
+}
+
+export function isDiscoveryBindingCurrent(
+  live: DiscoveryBindingSnapshot,
+  bound: DiscoveryBindingSnapshot,
+): boolean {
+  return (
+    live.configurationRevision === bound.configurationRevision &&
+    live.configurationSha256 === bound.configurationSha256 &&
+    live.controllerRevision === bound.controllerRevision &&
+    live.originRevision === bound.originRevision &&
+    live.installationId === bound.installationId &&
+    live.canonicalOrigin === bound.canonicalOrigin
+  );
+}
+
 export interface ExpectedBackingSongRef {
   readonly postId: Hex;
   readonly revision: bigint;
@@ -288,6 +311,8 @@ export interface PostVisibilityInput {
   readonly communityId: Hex;
   readonly postId: Hex;
   readonly community: CommunityEligibilityResult;
+  readonly liveBinding: DiscoveryBindingSnapshot;
+  readonly discoveryBinding: DiscoveryBindingSnapshot;
   readonly activeGeneration: string;
   readonly overlayGeneration: string;
   readonly overlayDeploymentId: string;
@@ -354,6 +379,7 @@ export function evaluatePostVisibility(input: PostVisibilityInput): PostVisibili
   if (
     input.community.status !== "eligible_https" ||
     input.community.httpsDeadlineMs === null ||
+    !isDiscoveryBindingCurrent(input.liveBinding, input.discoveryBinding) ||
     input.activeGeneration !== input.overlayGeneration ||
     input.discoveryGrantExpiresAtMs <= input.nowMs ||
     input.overlayDeploymentId !== input.deploymentId ||
@@ -461,11 +487,14 @@ export interface LiveCardVisibilityInput {
   readonly postId: Hex;
   readonly postPath: string;
   readonly community: CommunityEligibilityResult;
+  readonly liveBinding: DiscoveryBindingSnapshot;
+  readonly discoveryBinding: DiscoveryBindingSnapshot;
   readonly activeGeneration: string;
   readonly cardGeneration: string;
   readonly features: DiscoveryFeatures;
   readonly grantExpiresAtMs: number;
   readonly state: "live" | "ended";
+  readonly startedAtMs: number;
   readonly replayState: "preparing" | "available" | "expired" | "lost" | null;
   readonly replayUntilMs: number | null;
   readonly replayLostAtMs: number | null;
@@ -494,11 +523,14 @@ export function evaluateLiveVisibility(input: LiveCardVisibilityInput): LiveCard
   if (
     input.community.status !== "eligible_https" ||
     input.community.httpsDeadlineMs === null ||
+    !isDiscoveryBindingCurrent(input.liveBinding, input.discoveryBinding) ||
     !input.features.live ||
     input.activeGeneration !== input.cardGeneration ||
     input.hasLiveHideOverride ||
+    input.startedAtMs > input.nowMs ||
     input.replayState === "expired" ||
     input.replayState === "lost" ||
+    (input.state === "ended" && input.replayUntilMs === null && input.replayLostAtMs === null) ||
     input.grantExpiresAtMs <= input.nowMs
   ) {
     return hidden;
@@ -648,8 +680,80 @@ export function buildSongUrl(
   return `${origin}/#song-${postId}`;
 }
 
-export function buildAuthorUrl(ctx: OutboundLinkContext, authorId: Hex, visible: boolean): string | null {
-  if (!ctx.httpsVerified || !visible) return null;
+export interface AuthorVisibilityInput {
+  readonly deploymentId: string;
+  readonly communityId: Hex;
+  readonly authorId: Hex;
+  readonly community: CommunityEligibilityResult;
+  readonly liveBinding: DiscoveryBindingSnapshot;
+  readonly discoveryBinding: DiscoveryBindingSnapshot;
+  readonly activeGeneration: string;
+  readonly authorGeneration: string;
+  readonly discoveryGrantExpiresAtMs: number;
+  readonly authorExpiresAtMs: number | null;
+  readonly hasAuthorHideOverride: boolean;
+  readonly nowMs: number;
+}
+
+export interface AuthorVisibilityDecision {
+  readonly deploymentId: string;
+  readonly communityId: Hex;
+  readonly authorId: Hex;
+  readonly visible: boolean;
+  readonly deadlineMs: number | null;
+}
+
+export function evaluateAuthorVisibility(input: AuthorVisibilityInput): AuthorVisibilityDecision {
+  const hidden: AuthorVisibilityDecision = {
+    deploymentId: input.deploymentId,
+    communityId: input.communityId,
+    authorId: input.authorId,
+    visible: false,
+    deadlineMs: null,
+  };
+  if (
+    input.community.status !== "eligible_https" ||
+    input.community.httpsDeadlineMs === null ||
+    !isDiscoveryBindingCurrent(input.liveBinding, input.discoveryBinding) ||
+    input.activeGeneration !== input.authorGeneration ||
+    input.hasAuthorHideOverride ||
+    input.discoveryGrantExpiresAtMs <= input.nowMs
+  ) {
+    return hidden;
+  }
+  const deadlineMs = computeAbsoluteDeadlineMs({
+    deploymentDeadlineMs: input.community.httpsDeadlineMs,
+    proofDeadlineMs: input.community.httpsDeadlineMs,
+    localGrantExpiresAtMs: input.discoveryGrantExpiresAtMs,
+    authorExpiresAtMs: input.authorExpiresAtMs,
+  });
+  if (deadlineMs <= input.nowMs) return hidden;
+  return {
+    deploymentId: input.deploymentId,
+    communityId: input.communityId,
+    authorId: input.authorId,
+    visible: true,
+    deadlineMs,
+  };
+}
+
+export function buildAuthorUrl(
+  ctx: OutboundLinkContext,
+  authorId: Hex,
+  decision: AuthorVisibilityDecision,
+  nowMs: number,
+): string | null {
+  if (
+    !ctx.httpsVerified ||
+    !decision.visible ||
+    decision.deploymentId !== ctx.deploymentId ||
+    decision.communityId !== ctx.communityId ||
+    decision.authorId !== authorId ||
+    decision.deadlineMs === null ||
+    decision.deadlineMs <= nowMs
+  ) {
+    return null;
+  }
   const origin = requireCanonicalHttpsOrigin(ctx.canonicalOrigin);
   return `${origin}/#profile-${authorId}`;
 }
