@@ -41,6 +41,42 @@ export interface ProofAuthorityRead {
   readonly invalidatedAtSec: number;
 }
 
+export interface DirectoryCommunityStateRead {
+  readonly communityKey: Hex;
+  readonly installationId: Hex;
+  readonly configurationRevision: bigint;
+  readonly controller: Address;
+  readonly publisher: Address;
+  readonly configSha256: Hex;
+  readonly configUri: string;
+  readonly listingRevision: bigint;
+  readonly listed: boolean;
+  readonly originSha256: Hex | null;
+  readonly originRevision: bigint;
+  readonly controllerRevision: bigint;
+  readonly web2Revision: bigint;
+  readonly web2OriginRevision: bigint;
+  readonly web2ControllerRevision: bigint;
+  readonly web2ObservedAtSec: number;
+  readonly web2ValidUntilSec: number;
+  readonly web2AcceptedGen: bigint;
+  readonly hnsRevision: bigint;
+  readonly hnsRegistry: Address | null;
+  readonly hnsControllerRevision: bigint;
+  readonly hnsObservedAtSec: number;
+  readonly hnsValidUntilSec: number;
+  readonly hnsAcceptedGen: bigint;
+}
+
+export interface PostsRevisionStateRead {
+  readonly authorId: Hex;
+  readonly kind: "song" | "video";
+  readonly revision: bigint;
+  readonly configurationRevision: bigint;
+  readonly manifestSha256: Hex;
+  readonly manifestUri: string;
+}
+
 export interface ChainSource {
   readonly name: string;
   /** Independent provider frontend identifier; primary and secondary must differ. */
@@ -62,6 +98,17 @@ export interface ChainSource {
     proofType: "web2" | "hns",
     blockNumber: bigint,
   ): Promise<ProofAuthorityRead>;
+  getDirectoryCommunityState(
+    directoryAddress: Address,
+    communityId: Hex,
+    blockNumber: bigint,
+  ): Promise<DirectoryCommunityStateRead | null>;
+  getPostsRevisionState(
+    postsAddress: Address,
+    communityId: Hex,
+    postId: Hex,
+    blockNumber: bigint,
+  ): Promise<PostsRevisionStateRead | null>;
 }
 
 export type RpcErrorKind =
@@ -95,7 +142,8 @@ const TRANSIENT_CODES = new Set([
   "UND_ERR_SOCKET",
 ]);
 
-const PRUNED_4444_RE = /\b4444\b|pruned historical|missing trie node|state has been pruned/i;
+const PRUNED_4444_RE =
+  /(?:rpc\s+error|error\s+code|code)\s*[:=#]?\s*4444\b|historical\s+state.*4444|4444.*pruned|pruned historical|missing trie node|state has been pruned/i;
 const NON_RETRYABLE_RE = /quota|unauthori[sz]ed|forbidden/i;
 const RATE_LIMIT_RE = /too many requests|rate[ -]?limit/i;
 const TIMEOUT_RE = /timed?\s*out|took too long to respond|\btimeout\b|etimedout/i;
@@ -189,6 +237,7 @@ export interface AdaptiveScanOptions {
   readonly maxTimeoutHalvings?: number;
   readonly retryDelaysMs?: readonly number[];
   readonly sleep?: (ms: number) => Promise<void>;
+  readonly expectedAddress?: Address;
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -226,8 +275,17 @@ export async function scanLogsAdaptive(
       for (;;) {
         try {
           const logs = await fetchWindow(cursor, currentEnd);
+          const expectedAddrLower = options.expectedAddress?.toLowerCase();
           for (const log of logs) {
             insist(log.removed !== true, "removed_log_in_scan", "RPC returned removed=true log", 503);
+            if (expectedAddrLower !== undefined) {
+              insist(
+                log.address.toLowerCase() === expectedAddrLower,
+                "log_emitter_mismatch",
+                `Log emitter ${log.address} does not match requested contract ${expectedAddrLower}`,
+                503,
+              );
+            }
             insist(
               log.blockNumber >= cursor && log.blockNumber <= currentEnd,
               "log_outside_scanned_window",
@@ -421,6 +479,120 @@ export function createViemChainSource(input: {
         generation,
         invalidatedAtSec: Number(invalidatedAt),
       };
+    },
+    async getDirectoryCommunityState(directoryAddress, communityId, blockNumber) {
+      const zeroBytes32 = "0x0000000000000000000000000000000000000000000000000000000000000000";
+      const zeroAddr = "0x0000000000000000000000000000000000000000";
+      let community;
+      try {
+        community = await client.readContract({
+          address: directoryAddress,
+          abi: COMMUNITY_DIRECTORY_V3_ABI,
+          functionName: "getCommunity",
+          args: [communityId],
+          blockNumber,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+        if (/UnknownCommunity/i.test(msg)) return null;
+        throw error;
+      }
+      const [binding, origin, web2Pair, web2AcceptedGen, hnsPair, hnsAcceptedGen] = await Promise.all([
+        client.readContract({
+          address: directoryAddress,
+          abi: COMMUNITY_DIRECTORY_V3_ABI,
+          functionName: "getBinding",
+          args: [communityId],
+          blockNumber,
+        }),
+        client.readContract({
+          address: directoryAddress,
+          abi: COMMUNITY_DIRECTORY_V3_ABI,
+          functionName: "getOrigin",
+          args: [communityId],
+          blockNumber,
+        }),
+        client.readContract({
+          address: directoryAddress,
+          abi: COMMUNITY_DIRECTORY_V3_ABI,
+          functionName: "getWeb2Verification",
+          args: [communityId],
+          blockNumber,
+        }),
+        client.readContract({
+          address: directoryAddress,
+          abi: COMMUNITY_DIRECTORY_V3_ABI,
+          functionName: "getWeb2ProofGeneration",
+          args: [communityId],
+          blockNumber,
+        }),
+        client.readContract({
+          address: directoryAddress,
+          abi: COMMUNITY_DIRECTORY_V3_ABI,
+          functionName: "getHnsAttachment",
+          args: [communityId],
+          blockNumber,
+        }),
+        client.readContract({
+          address: directoryAddress,
+          abi: COMMUNITY_DIRECTORY_V3_ABI,
+          functionName: "getHnsProofGeneration",
+          args: [communityId],
+          blockNumber,
+        }),
+      ]);
+      const originShaRaw = origin.sha256Digest.toLowerCase();
+      const hnsRegRaw = hnsPair[1].registry.toLowerCase();
+      return {
+        communityKey: requireBytes32(binding.communityKey.toLowerCase()),
+        installationId: requireBytes32(binding.installationId.toLowerCase()),
+        configurationRevision: community.configurationRevision,
+        controller: requireHexAddress(community.configuration.controller.toLowerCase()),
+        publisher: requireHexAddress(community.configuration.publisher.toLowerCase()),
+        configSha256: requireBytes32(community.configuration.sha256Digest.toLowerCase()),
+        configUri: community.configuration.uri,
+        listingRevision: community.listingRevision,
+        listed: community.listed,
+        originSha256: originShaRaw === zeroBytes32 ? null : requireBytes32(originShaRaw),
+        originRevision: origin.revision,
+        controllerRevision: origin.controllerRevision,
+        web2Revision: web2Pair[0],
+        web2OriginRevision: web2Pair[1].originRevision,
+        web2ControllerRevision: web2Pair[1].controllerRevision,
+        web2ObservedAtSec: Number(web2Pair[1].observedAt),
+        web2ValidUntilSec: Number(web2Pair[1].validUntil),
+        web2AcceptedGen,
+        hnsRevision: hnsPair[0],
+        hnsRegistry: hnsRegRaw === zeroAddr ? null : requireHexAddress(hnsRegRaw),
+        hnsControllerRevision: hnsPair[1].controllerRevision,
+        hnsObservedAtSec: Number(hnsPair[1].observedAt),
+        hnsValidUntilSec: Number(hnsPair[1].validUntil),
+        hnsAcceptedGen,
+      };
+    },
+    async getPostsRevisionState(postsAddress, communityId, postId, blockNumber) {
+      try {
+        const post = await client.readContract({
+          address: postsAddress,
+          abi: COMMUNITY_POSTS_V1_ABI,
+          functionName: "getPost",
+          args: [communityId, postId],
+          blockNumber,
+        });
+        insist(post.kind === 0 || post.kind === 1, "unsupported_post_kind", `Unsupported kind ${post.kind}`, 409);
+        return {
+          authorId: requireBytes32(post.authorId.toLowerCase()),
+          kind: post.kind === 0 ? "song" : "video",
+          revision: post.revision,
+          configurationRevision: post.configurationRevision,
+          manifestSha256: requireBytes32(post.manifestSha256.toLowerCase()),
+          manifestUri: post.manifestURI,
+        };
+      } catch (error) {
+        const msg = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+        if (/UnknownPost/i.test(msg)) return null;
+        throw error;
+      }
     },
   };
 }

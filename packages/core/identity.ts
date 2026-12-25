@@ -51,6 +51,33 @@ export function requireBytes32(value: unknown, label = "bytes32"): Hex {
   return value as Hex;
 }
 
+const ZERO_BYTES32_LITERAL =
+  "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+export function requireNonZeroBytes32(value: unknown, label = "bytes32"): Hex {
+  const hex = requireBytes32(value, label);
+  insist(hex !== ZERO_BYTES32_LITERAL, "invalid_bytes32", `Zero bytes32 forbidden for ${label}`);
+  return hex;
+}
+
+/**
+ * Rejects embedded NUL bytes (including JSON-escaped \u0000) and lone UTF-16 surrogates,
+ * matching pirate-operators packages/community/common.ts:67-72 before text hits PostgreSQL.
+ */
+export function assertValidUnicodeNoNul(value: string, label = "text"): void {
+  insist(!value.includes("\0"), "invalid_text", `NUL byte forbidden in ${label}`);
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      insist(next >= 0xdc00 && next <= 0xdfff, "invalid_text", `Lone high surrogate in ${label}`);
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new AggregateError("invalid_text", `Lone low surrogate in ${label}`);
+    }
+  }
+}
+
 export function requireLowerUuid(value: unknown, label = "uuid"): string {
   insist(
     typeof value === "string" && LOWER_UUID_RE.test(value),

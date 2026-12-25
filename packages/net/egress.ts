@@ -31,6 +31,7 @@ export type PinnedHttpsTransport = (input: {
   readonly timeoutMs: number;
   readonly maxBytes: number;
   readonly headers: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
 }) => Promise<EgressResponse>;
 
 export type EgressPolicy =
@@ -84,9 +85,8 @@ function isForbiddenIpv4(ipv4: number): boolean {
 }
 
 function expandIpv6Groups(rawIp: string): number[] | null {
-  const withoutZone = rawIp.split("%")[0]!;
-  if (withoutZone.includes("%")) return null;
-  let ip = withoutZone.toLowerCase();
+  if (rawIp.includes("%")) return null;
+  let ip = rawIp.toLowerCase();
 
   // Convert trailing embedded dotted-quad IPv4 (e.g. ::ffff:127.0.0.1) to two hex groups.
   const lastColon = ip.lastIndexOf(":");
@@ -208,10 +208,13 @@ export function assertAllowedEgressUrl(rawUrl: string, policy: EgressPolicy): UR
     400,
   );
   const canonicalOrigin = requireCanonicalHttpsOrigin(url.origin, "egress origin");
+  const pathPart = rawUrl.split("?")[0]!;
   insist(
-    !rawUrl.split("?")[0]!.includes("..") && !rawUrl.includes("%2e") && !rawUrl.includes("%2E"),
+    !pathPart.includes("..") &&
+      !/%2e/i.test(pathPart) &&
+      !/%2f/i.test(pathPart),
     "egress_url_rejected",
-    "Path traversal segments forbidden in egress URL",
+    "Path traversal or encoded slash segments forbidden in egress URL",
     400,
   );
 
@@ -276,9 +279,12 @@ export function assertAllowedEgressUrl(rawUrl: string, policy: EgressPolicy): UR
     const idsRaw = url.searchParams.get("ids") ?? "";
     const ids = idsRaw.split(",");
     insist(
-      ids.length >= 1 && ids.length <= 100 && ids.every((id) => HEX_BYTES32_RE.test(id)),
+      ids.length >= 1 &&
+        ids.length <= 32 &&
+        new Set(ids).size === ids.length &&
+        ids.every((id) => HEX_BYTES32_RE.test(id)),
       "egress_query_not_allowed",
-      "Authors ids query must contain 1..100 lowercase bytes32 identifiers",
+      "Authors ids query must contain 1..32 distinct lowercase bytes32 identifiers",
       400,
     );
     return url;
@@ -302,13 +308,45 @@ const defaultPinnedHttpsTransport: PinnedHttpsTransport = async ({
   timeoutMs,
   maxBytes,
   headers,
+  signal,
 }) => {
   return new Promise<EgressResponse>((resolve, reject) => {
     let settled = false;
+    let activeRes: { destroy(): void } | null = null;
+    let wallTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (wallTimer !== null) {
+        clearTimeout(wallTimer);
+        wallTimer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(err);
+    };
+
+    const pinnedLookup: https.RequestOptions["lookup"] = (_host, options, callback) => {
+      if (typeof options === "object" && options !== null && options.all) {
+        (
+          callback as (
+            err: NodeJS.ErrnoException | null,
+            addresses: { address: string; family: number }[],
+          ) => void
+        )(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+      } else {
+        (
+          callback as (
+            err: NodeJS.ErrnoException | null,
+            address: string,
+            family: number,
+          ) => void
+        )(null, pinnedAddress, pinnedFamily);
+      }
     };
 
     const req = https.request(
@@ -322,13 +360,7 @@ const defaultPinnedHttpsTransport: PinnedHttpsTransport = async ({
         rejectUnauthorized: true,
         agent: false,
         autoSelectFamily: false,
-        lookup: (_host, options, callback) => {
-          if (typeof options === "object" && options !== null && options.all) {
-            callback(null, [{ address: pinnedAddress, family: pinnedFamily }]);
-          } else {
-            callback(null, pinnedAddress, pinnedFamily);
-          }
-        },
+        lookup: pinnedLookup,
         headers: {
           ...headers,
           host: url.hostname,
@@ -337,6 +369,7 @@ const defaultPinnedHttpsTransport: PinnedHttpsTransport = async ({
         },
       },
       (res) => {
+        activeRes = res;
         const status = res.statusCode ?? 0;
         if (status >= 300 && status < 400) {
           res.resume();
@@ -351,6 +384,19 @@ const defaultPinnedHttpsTransport: PinnedHttpsTransport = async ({
           } else if (Array.isArray(v)) {
             normalizedHeaders[k.toLowerCase()] = v.join(", ");
           }
+        }
+        const rawCl = normalizedHeaders["content-length"];
+        if (rawCl !== undefined && /^\d+$/.test(rawCl.trim()) && Number(rawCl.trim()) > maxBytes) {
+          res.destroy();
+          req.destroy();
+          fail(
+            new AggregateError(
+              "egress_response_too_large",
+              `Egress Content-Length ${rawCl} exceeded cap of ${maxBytes} bytes`,
+              502,
+            ),
+          );
+          return;
         }
         const chunks: Buffer[] = [];
         let total = 0;
@@ -373,6 +419,7 @@ const defaultPinnedHttpsTransport: PinnedHttpsTransport = async ({
         res.on("end", () => {
           if (settled) return;
           settled = true;
+          cleanup();
           resolve({
             status,
             headers: normalizedHeaders,
@@ -385,7 +432,23 @@ const defaultPinnedHttpsTransport: PinnedHttpsTransport = async ({
       },
     );
 
+    const onAbort = () => {
+      activeRes?.destroy();
+      req.destroy();
+      fail(new AggregateError("egress_timeout", `Egress request exceeded wall-clock deadline (${timeoutMs}ms)`, 504));
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    wallTimer = setTimeout(onAbort, timeoutMs);
+
     req.setTimeout(timeoutMs, () => {
+      activeRes?.destroy();
       req.destroy();
       fail(new AggregateError("egress_timeout", `Egress request timed out after ${timeoutMs}ms`, 504));
     });
@@ -431,19 +494,6 @@ export function createEgressClient(options?: {
       insist(input.maxBytes >= 1 && input.maxBytes <= 32 * 1024 * 1024, "invalid_egress_max_bytes");
       insist(input.timeoutMs >= 50 && input.timeoutMs <= 60_000, "invalid_egress_timeout");
       const url = assertAllowedEgressUrl(input.url, input.policy);
-
-      const records = await lookupAll(url.hostname);
-      insist(records.length > 0, "egress_dns_empty", `DNS lookup returned no addresses for ${url.hostname}`, 502);
-      for (const rec of records) {
-        insist(
-          !isForbiddenIpAddress(rec.address),
-          "egress_ip_forbidden",
-          `Refused non-public IP ${rec.address} for ${url.hostname}`,
-          403,
-        );
-      }
-      const chosen = records[0]!;
-
       const cur = activeByOrigin.get(url.origin) ?? 0;
       insist(
         cur < maxConcurrent,
@@ -452,15 +502,59 @@ export function createEgressClient(options?: {
         429,
       );
       activeByOrigin.set(url.origin, cur + 1);
+
+      const startedAtMs = Date.now();
+      const deadlineAtMs = startedAtMs + input.timeoutMs;
+      const ac = new AbortController();
+      let overallTimer: ReturnType<typeof setTimeout> | null = null;
+      const deadlinePromise = new Promise<never>((_, reject) => {
+        overallTimer = setTimeout(() => {
+          ac.abort();
+          reject(
+            new AggregateError(
+              "egress_timeout",
+              `Egress request exceeded total deadline of ${input.timeoutMs}ms`,
+              504,
+            ),
+          );
+        }, input.timeoutMs);
+      });
+
       try {
-        const res = await transport({
+        const lookupPromise = lookupAll(url.hostname);
+        lookupPromise.catch(() => {});
+        const records = await Promise.race([lookupPromise, deadlinePromise]);
+        insist(records.length > 0, "egress_dns_empty", `DNS lookup returned no addresses for ${url.hostname}`, 502);
+        for (const rec of records) {
+          insist(
+            !isForbiddenIpAddress(rec.address),
+            "egress_ip_forbidden",
+            `Refused non-public IP ${rec.address} for ${url.hostname}`,
+            403,
+          );
+        }
+        const chosen = records[0]!;
+        const remainingMs = deadlineAtMs - Date.now();
+        if (remainingMs <= 0) {
+          ac.abort();
+          throw new AggregateError(
+            "egress_timeout",
+            `Egress DNS resolution exhausted total deadline of ${input.timeoutMs}ms`,
+            504,
+          );
+        }
+
+        const transportPromise = transport({
           url,
           pinnedAddress: chosen.address,
           pinnedFamily: chosen.family,
-          timeoutMs: input.timeoutMs,
+          timeoutMs: remainingMs,
           maxBytes: input.maxBytes,
           headers: input.headers ?? {},
+          signal: ac.signal,
         });
+        transportPromise.catch(() => {});
+        const res = await Promise.race([transportPromise, deadlinePromise]);
         insist(
           res.status < 300 || res.status >= 400,
           "egress_redirect_forbidden",
@@ -475,6 +569,10 @@ export function createEgressClient(options?: {
         );
         return res;
       } finally {
+        if (overallTimer !== null) {
+          clearTimeout(overallTimer);
+        }
+        ac.abort();
         const next = (activeByOrigin.get(url.origin) ?? 1) - 1;
         if (next <= 0) activeByOrigin.delete(url.origin);
         else activeByOrigin.set(url.origin, next);

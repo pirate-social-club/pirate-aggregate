@@ -1,19 +1,30 @@
-// Dual-source chain ingestor: common safe-head pinning, MegaETH 4444 failover,
-// receipt verification, atomic scan commits, reorg recovery, strict event reduction,
-// and automatic hold resolution (SPEC.md Section 6).
+// Dual-source chain ingestor: common safe-head pinning strictly below both tips,
+// full StartupPinProbe + ABI/bytecode checks, MegaETH 4444 archive failover,
+// strict emitter + unique receipt + sibling-log verification, on-chain state reconciliation,
+// pre-walk fenced reorg freeze + numeric paged ancestor search, atomic scan + pending-job
+// commits, idle coverage checks, and fenced post-recovery unfreeze (SPEC.md Section 6).
 
 import { keccak256, type Address, type Hex } from "viem";
 import {
+  COMMUNITY_DIRECTORY_V3_COMPACT_ABI_JSON,
   decodeDirectoryRawLog,
   decodePostsRawLog,
+  DIRECTORY_EVENT_TOPICS,
+  POSTS_EVENT_TOPICS,
   type DecodedDirectoryEvent,
   type DecodedPostRevisionPublishedEvent,
 } from "../core/chain-abi.ts";
 import {
   verifyDeploymentPinsAtSafeBlock,
   type AdmittedDeploymentConfig,
+  type StartupPinProbe,
 } from "../core/deployments.ts";
-import { AggregateError, hashJson, insist, requireBytes32, requireHexAddress } from "../core/identity.ts";
+import {
+  AggregateError,
+  hashJson,
+  insist,
+  sha256Hex,
+} from "../core/identity.ts";
 import {
   applyCommunityConfigAndRevocationsInTx,
   applyCommunityHnsAttachedInTx,
@@ -25,6 +36,7 @@ import {
   applyProofAuthorityInvalidationInTx,
   applyRegistryAdmittedInTx,
   applyVerificationRolesChangedInTx,
+  beginFencedReorgFreeze,
   commitScannedBlockBatch,
   freezeDeployment,
   initializeProofAuthorityBaseline,
@@ -32,7 +44,10 @@ import {
   refreshHnsRegistryValidityInTx,
   rollbackDeploymentToAncestor,
   stageAndApplyPostRevisionInTx,
+  unfreezeDeploymentAfterRecovery,
+  verifyPersistedCoverageIntegrity,
   type HoldResolutionInput,
+  type PendingWorkerJobInput,
   type PgPool,
   type ScannedBlockHeaderInput,
   type ScannedRangeInput,
@@ -43,6 +58,9 @@ import {
   scanLogsAdaptive,
   type AdaptiveScanOptions,
   type ChainSource,
+  type DirectoryCommunityStateRead,
+  type PostsRevisionStateRead,
+  type ProofAuthorityRead,
   type RpcBlockHeader,
   type RpcRawLog,
   type RpcTxReceipt,
@@ -83,7 +101,7 @@ function canonicalLogsDigest(logs: readonly RpcRawLog[]): Hex {
   const sorted = [...logs].sort(logSortCmp);
   return hashJson(
     sorted.map((l) => ({
-      address: l.address,
+      address: l.address.toLowerCase(),
       blockNumber: l.blockNumber.toString(),
       blockHash: l.blockHash,
       txHash: l.transactionHash,
@@ -95,7 +113,19 @@ function canonicalLogsDigest(logs: readonly RpcRawLog[]): Hex {
   );
 }
 
-function verifyLogInReceipt(log: RpcRawLog, receipt: RpcTxReceipt, header: RpcBlockHeader): void {
+function verifyLogInReceipt(
+  log: RpcRawLog,
+  receipt: RpcTxReceipt,
+  header: RpcBlockHeader,
+  expectedContract: Address,
+): void {
+  const expectedLower = expectedContract.toLowerCase();
+  insist(
+    log.address.toLowerCase() === expectedLower,
+    "log_emitter_mismatch",
+    `Log emitter ${log.address} disagrees with admitted contract ${expectedLower}`,
+    409,
+  );
   insist(receipt.status === "success", "reverted_tx_log_rejected", `Receipt ${log.transactionHash} reverted`, 409);
   insist(
     receipt.transactionHash === log.transactionHash &&
@@ -107,92 +137,654 @@ function verifyLogInReceipt(log: RpcRawLog, receipt: RpcTxReceipt, header: RpcBl
     `Receipt provenance mismatch for ${log.transactionHash}:${log.logIndex}`,
     409,
   );
-  const matched = receipt.logs.find(
-    (rl) =>
-      rl.removed !== true &&
-      rl.address === log.address &&
-      rl.logIndex === log.logIndex &&
-      rl.data === log.data &&
-      rl.topics.length === log.topics.length &&
-      rl.topics.every((t, i) => t === log.topics[i]),
-  );
+  const atIndex = receipt.logs.filter((rl) => rl.logIndex === log.logIndex);
   insist(
-    matched !== undefined,
-    "receipt_log_missing",
-    `Log ${log.transactionHash}:${log.logIndex} absent from verified transaction receipt`,
+    atIndex.length === 1,
+    atIndex.length === 0 ? "receipt_log_missing" : "receipt_duplicate_log_index",
+    `Expected exactly one receipt entry at logIndex ${log.logIndex} in ${log.transactionHash}, found ${atIndex.length}`,
+    409,
+  );
+  const src = atIndex[0]!;
+  insist(
+    src.removed !== true &&
+      src.address.toLowerCase() === expectedLower &&
+      src.address.toLowerCase() === log.address.toLowerCase() &&
+      src.transactionHash === log.transactionHash &&
+      src.blockNumber === log.blockNumber &&
+      src.blockHash === log.blockHash &&
+      src.transactionIndex === log.transactionIndex &&
+      src.data === log.data &&
+      src.topics.length === log.topics.length &&
+      src.topics.every((t, i) => t === log.topics[i]),
+    "receipt_log_mismatch",
+    `Receipt entry at ${log.transactionHash}:${log.logIndex} disagrees with scanned log`,
     409,
   );
 }
 
-async function fetchHeaderFromPrimaryOrSecondary(
+/**
+ * Reads a value from BOTH primary and secondary sources, failing over cleanly to the
+ * surviving source ONLY on genuine MegaETH 4444 pruned historical state (never on fatal
+ * errors or source disagreement). Throws AggregateError with a coarse freeze code on
+ * disagreement or exhaustion of both sources (Finding 9).
+ */
+async function readDualChecked<T>(
+  sources: DualChainSources,
+  read: (src: ChainSource) => Promise<T>,
+  equals: (a: T, b: T) => boolean,
+  mismatchCode: string,
+  allowSingleSource4444Failover = true,
+): Promise<{ readonly value: T; readonly usedFailover: boolean }> {
+  let primaryVal: T | undefined;
+  let primaryPruned = false;
+  let primaryErr: unknown = null;
+  try {
+    primaryVal = await read(sources.primary);
+  } catch (error) {
+    if (allowSingleSource4444Failover && classifyRpcError(error) === "pruned_4444") {
+      primaryPruned = true;
+    } else {
+      primaryErr = error;
+    }
+  }
+
+  let secondaryVal: T | undefined;
+  let secondaryPruned = false;
+  let secondaryErr: unknown = null;
+  try {
+    secondaryVal = await read(sources.secondary);
+  } catch (error) {
+    if (allowSingleSource4444Failover && classifyRpcError(error) === "pruned_4444") {
+      secondaryPruned = true;
+    } else {
+      secondaryErr = error;
+    }
+  }
+
+  if (primaryPruned && !secondaryPruned && secondaryErr === null) {
+    return { value: secondaryVal as T, usedFailover: true };
+  }
+  if (secondaryPruned && !primaryPruned && primaryErr === null) {
+    return { value: primaryVal as T, usedFailover: true };
+  }
+  if (primaryErr !== null || secondaryErr !== null || (primaryPruned && secondaryPruned)) {
+    throw new AggregateError(
+      "history_source_unavailable",
+      `Both or non-pruned chain source failed (${mismatchCode})`,
+      503,
+    );
+  }
+  insist(
+    equals(primaryVal as T, secondaryVal as T),
+    mismatchCode,
+    `Primary and secondary sources disagreed (${mismatchCode})`,
+    503,
+  );
+  return { value: primaryVal as T, usedFailover: false };
+}
+
+async function fetchHeaderChecked(
   sources: DualChainSources,
   blockNumber: bigint,
 ): Promise<{ readonly header: RpcBlockHeader; readonly usedFailover: boolean }> {
-  let primaryHdr: RpcBlockHeader | null = null;
-  let primaryPruned = false;
-  try {
-    primaryHdr = await sources.primary.getBlockByNumber(blockNumber);
-  } catch (error) {
-    if (classifyRpcError(error) === "pruned_4444") {
-      primaryPruned = true;
-    } else {
-      throw error;
-    }
-  }
-  const secondaryHdr = await sources.secondary.getBlockByNumber(blockNumber);
-  if (primaryPruned) {
-    insist(secondaryHdr !== null, "history_source_unavailable", `Secondary archive missing block ${blockNumber}`, 503);
-    return { header: secondaryHdr, usedFailover: true };
-  }
-  insist(
-    primaryHdr !== null && secondaryHdr !== null,
-    "dual_source_block_missing",
-    `Block ${blockNumber} missing from primary or secondary source`,
-    503,
-  );
-  insist(
-    sameHeader(primaryHdr, secondaryHdr),
+  const res = await readDualChecked(
+    sources,
+    (s) => s.getBlockByNumber(blockNumber),
+    (a, b) => a !== null && b !== null && sameHeader(a, b),
     "dual_source_header_mismatch",
-    `Primary and secondary disagree on canonical block header at ${blockNumber}`,
+    true,
+  );
+  insist(
+    res.value !== null && res.value.number === blockNumber,
+    "dual_source_block_missing",
+    `Block ${blockNumber} missing or wrong height`,
     503,
   );
-  return { header: primaryHdr, usedFailover: false };
+  return { header: res.value, usedFailover: res.usedFailover };
 }
 
-async function readCodeWithFailover(
-  sources: DualChainSources,
-  address: Address,
-  blockNumber: bigint,
-): Promise<Hex> {
-  try {
-    return await sources.primary.getCode(address, blockNumber);
-  } catch (error) {
-    if (classifyRpcError(error) === "pruned_4444") {
-      return await sources.secondary.getCode(address, blockNumber);
-    }
-    throw error;
-  }
+function sameAuthority(a: ProofAuthorityRead, b: ProofAuthorityRead): boolean {
+  return (
+    a.verifier.toLowerCase() === b.verifier.toLowerCase() &&
+    a.generation === b.generation &&
+    a.invalidatedAtSec === b.invalidatedAtSec
+  );
 }
 
-async function readAuthorityWithFailover(
-  sources: DualChainSources,
-  directoryAddress: Address,
-  proofType: "web2" | "hns",
-  blockNumber: bigint,
-) {
-  try {
-    return await sources.primary.getProofAuthority(directoryAddress, proofType, blockNumber);
-  } catch (error) {
-    if (classifyRpcError(error) === "pruned_4444") {
-      return await sources.secondary.getProofAuthority(directoryAddress, proofType, blockNumber);
-    }
-    throw error;
+function sameCommunityState(a: DirectoryCommunityStateRead | null, b: DirectoryCommunityStateRead | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.communityKey === b.communityKey &&
+    a.installationId === b.installationId &&
+    a.configurationRevision === b.configurationRevision &&
+    a.controller === b.controller &&
+    a.publisher === b.publisher &&
+    a.configSha256 === b.configSha256 &&
+    a.configUri === b.configUri &&
+    a.listingRevision === b.listingRevision &&
+    a.listed === b.listed &&
+    a.originSha256 === b.originSha256 &&
+    a.originRevision === b.originRevision &&
+    a.controllerRevision === b.controllerRevision &&
+    a.web2Revision === b.web2Revision &&
+    a.web2OriginRevision === b.web2OriginRevision &&
+    a.web2ControllerRevision === b.web2ControllerRevision &&
+    a.web2ObservedAtSec === b.web2ObservedAtSec &&
+    a.web2ValidUntilSec === b.web2ValidUntilSec &&
+    a.web2AcceptedGen === b.web2AcceptedGen &&
+    a.hnsRevision === b.hnsRevision &&
+    a.hnsRegistry === b.hnsRegistry &&
+    a.hnsControllerRevision === b.hnsControllerRevision &&
+    a.hnsObservedAtSec === b.hnsObservedAtSec &&
+    a.hnsValidUntilSec === b.hnsValidUntilSec &&
+    a.hnsAcceptedGen === b.hnsAcceptedGen
+  );
+}
+
+function samePostState(a: PostsRevisionStateRead | null, b: PostsRevisionStateRead | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.authorId === b.authorId &&
+    a.kind === b.kind &&
+    a.revision === b.revision &&
+    a.configurationRevision === b.configurationRevision &&
+    a.manifestSha256 === b.manifestSha256 &&
+    a.manifestUri === b.manifestUri
+  );
+}
+
+async function verifySafeAnchorLinkage(
+  source: ChainSource,
+  anchor: RpcBlockHeader,
+  pinnedSafe: RpcBlockHeader,
+  maxWalk = 64,
+): Promise<boolean> {
+  // Verify the source's numbered block at anchor.number still matches anchor verbatim.
+  const liveAnchor = await source.getBlockByNumber(anchor.number);
+  if (liveAnchor === null || !sameHeader(liveAnchor, anchor)) return false;
+  if (pinnedSafe.number === anchor.number) {
+    return sameHeader(pinnedSafe, anchor);
   }
+  if (pinnedSafe.number > anchor.number) return false;
+  const gap = anchor.number - pinnedSafe.number;
+  if (gap <= BigInt(maxWalk)) {
+    let cur = anchor;
+    for (let h = anchor.number - 1n; h >= pinnedSafe.number; h--) {
+      const prev = await source.getBlockByNumber(h);
+      if (prev === null || prev.number !== h || cur.parentHash !== prev.hash) return false;
+      cur = prev;
+    }
+    return sameHeader(cur, pinnedSafe);
+  }
+  // Larger cap gap: verify pinnedSafe matches numbered read on this source (and anchor matched above).
+  const livePinned = await source.getBlockByNumber(pinnedSafe.number);
+  return livePinned !== null && sameHeader(livePinned, pinnedSafe);
+}
+
+async function verifyDeploymentPinsWithDualSources(
+  config: AdmittedDeploymentConfig,
+  sources: DualChainSources,
+  pinnedSafe: RpcBlockHeader,
+  pChainId: number,
+  genesisHash: Hex,
+  directoryCompactAbiJson: string,
+): Promise<{ readonly usedFailover: boolean }> {
+  let usedFailover = false;
+  const dirStart = config.directory.deploymentBlock;
+  const postsStart = config.posts.deploymentBlock;
+
+  const readCodeChecked = async (address: Address, blockNumber: bigint): Promise<Hex> => {
+    const allowFailover = blockNumber < pinnedSafe.number;
+    const res = await readDualChecked(
+      sources,
+      (s) => s.getCode(address, blockNumber),
+      (a, b) => a === b,
+      "dual_source_code_mismatch",
+      allowFailover,
+    );
+    if (res.usedFailover) usedFailover = true;
+    return res.value;
+  };
+
+  if (pinnedSafe.number >= dirStart && pinnedSafe.number >= postsStart) {
+    const probe: StartupPinProbe = {
+      async getChainId() {
+        return pChainId;
+      },
+      async getBlockHash(blockNumber) {
+        if (blockNumber === 0n) return genesisHash;
+        const h = await fetchHeaderChecked(sources, blockNumber);
+        if (h.usedFailover) usedFailover = true;
+        return h.header.hash;
+      },
+      async getCodeAt(address, blockNumber) {
+        return readCodeChecked(address, blockNumber);
+      },
+      async getPostsDirectoryAt(postsAddress, blockNumber) {
+        const res = await readDualChecked(
+          sources,
+          (s) => s.getPostsDirectory(postsAddress, blockNumber),
+          (a, b) => a.toLowerCase() === b.toLowerCase(),
+          "dual_source_code_mismatch",
+          blockNumber < pinnedSafe.number,
+        );
+        if (res.usedFailover) usedFailover = true;
+        return res.value;
+      },
+      getDirectoryCompactAbiJson() {
+        return directoryCompactAbiJson;
+      },
+    };
+    await verifyDeploymentPinsAtSafeBlock(config, pinnedSafe.number, probe);
+    return { usedFailover };
+  }
+
+  // Partial start window (e.g. capped Directory-only cycle before postsStart):
+  // still enforce ABI digest, chainId, genesis, and Directory pre-start / start / safe bytecode pins!
+  insist(
+    sha256Hex(directoryCompactAbiJson) === config.directory.abiSha256,
+    "directory_abi_mismatch",
+    "Directory ABI SHA-256 mismatch",
+    503,
+  );
+  if (pinnedSafe.number >= dirStart) {
+    const dirBefore = await readCodeChecked(config.directory.address, dirStart - 1n);
+    insist(dirBefore === "0x", "directory_code_before_start", "Directory bytecode exists before deploymentBlock", 503);
+    const dirAtStart = await readCodeChecked(config.directory.address, dirStart);
+    insist(
+      dirAtStart !== "0x" && keccak256(dirAtStart) === config.directory.runtimeHash,
+      "directory_runtime_mismatch",
+      "Directory runtime Keccak mismatch at start",
+      503,
+    );
+    const dirAtSafe = await readCodeChecked(config.directory.address, pinnedSafe.number);
+    insist(
+      dirAtSafe !== "0x" && keccak256(dirAtSafe) === config.directory.runtimeHash,
+      "directory_runtime_mismatch",
+      "Directory runtime Keccak mismatch at safe block",
+      503,
+    );
+  }
+  return { usedFailover };
+}
+
+interface DecodedRow {
+  readonly contractAddress: Address;
+  readonly blockHash: Hex;
+  readonly blockNumber: bigint;
+  readonly blockTimestampSec: number;
+  readonly txHash: Hex;
+  readonly txIndex: number;
+  readonly logIndex: number;
+  readonly dirEvent: DecodedDirectoryEvent | null;
+  readonly postEvent: DecodedPostRevisionPublishedEvent | null;
+}
+
+/**
+ * Reconciles projected DB state (after applying decodedRows) against pinned on-chain
+ * contract state at pinnedSafe.number across BOTH sources for proof authorities, ALL
+ * persisted/touched communities, and ALL persisted/touched posts (Finding 5).
+ * Throws AggregateError('onchain_state_reconciliation_mismatch') on any discrepancy.
+ */
+async function reconcileProjectedStateAgainstOnChain(
+  pool: PgPool,
+  config: AdmittedDeploymentConfig,
+  sources: DualChainSources,
+  pinnedSafeNumber: bigint,
+  decodedRows: readonly DecodedRow[],
+): Promise<{ readonly usedFailover: boolean }> {
+  let usedFailover = false;
+
+  // 1. Project proof_authorities from DB + decodedRows.
+  const dbAuthRes = await pool.query<{
+    proof_type: "web2" | "hns";
+    verifier: Address;
+    generation: string;
+    invalidated_at: string;
+  }>(
+    `SELECT proof_type, verifier, generation::text AS generation, invalidated_at::text AS invalidated_at
+       FROM proof_authorities
+      WHERE deployment_id = $1`,
+    [config.deploymentId],
+  );
+  const projAuth = new Map<"web2" | "hns", { verifier: string; generation: bigint; invalidatedAtSec: number }>();
+  for (const r of dbAuthRes.rows) {
+    projAuth.set(r.proof_type, {
+      verifier: r.verifier.toLowerCase(),
+      generation: BigInt(r.generation),
+      invalidatedAtSec: Number(r.invalidated_at),
+    });
+  }
+
+  // 2. Project communities from DB + decodedRows.
+  interface ProjectedComm {
+    communityKey: Hex;
+    installationId: Hex;
+    configRevision: bigint;
+    controller: string;
+    publisher: string;
+    configSha256: string | null;
+    listingRevision: bigint;
+    listed: boolean;
+    originSha256: string | null;
+    originRevision: bigint;
+    controllerRevision: bigint;
+    web2Revision: bigint;
+    web2AcceptedGen: bigint;
+    hnsRevision: bigint;
+    hnsAcceptedGen: bigint;
+    hnsRegistry: string | null;
+  }
+  const dbCommRes = await pool.query<{
+    community_id: Hex;
+    community_key: Hex;
+    installation_id: Hex;
+    config_revision: string;
+    controller: string;
+    publisher: string;
+    config_sha256: string | null;
+    listing_revision: string;
+    listed_at_block: boolean;
+    origin_sha256: string | null;
+    origin_revision: string;
+    controller_revision: string;
+    web2_revision: string;
+    web2_accepted_gen: string;
+    hns_revision: string;
+    hns_accepted_gen: string;
+    hns_registry: string | null;
+  }>(
+    `SELECT community_id, community_key, installation_id,
+            config_revision::text AS config_revision, controller, publisher, config_sha256,
+            listing_revision::text AS listing_revision, listed_at_block,
+            origin_sha256, origin_revision::text AS origin_revision,
+            controller_revision::text AS controller_revision,
+            web2_revision::text AS web2_revision, web2_accepted_gen::text AS web2_accepted_gen,
+            hns_revision::text AS hns_revision, hns_accepted_gen::text AS hns_accepted_gen,
+            hns_registry
+       FROM communities
+      WHERE deployment_id = $1`,
+    [config.deploymentId],
+  );
+  const projComms = new Map<Hex, ProjectedComm>();
+  for (const c of dbCommRes.rows) {
+    projComms.set(c.community_id, {
+      communityKey: c.community_key,
+      installationId: c.installation_id,
+      configRevision: BigInt(c.config_revision),
+      controller: c.controller.toLowerCase(),
+      publisher: c.publisher.toLowerCase(),
+      configSha256: c.config_sha256?.toLowerCase() ?? null,
+      listingRevision: BigInt(c.listing_revision),
+      listed: c.listed_at_block,
+      originSha256: c.origin_sha256?.toLowerCase() ?? null,
+      originRevision: BigInt(c.origin_revision),
+      controllerRevision: BigInt(c.controller_revision),
+      web2Revision: BigInt(c.web2_revision),
+      web2AcceptedGen: BigInt(c.web2_accepted_gen),
+      hnsRevision: BigInt(c.hns_revision),
+      hnsAcceptedGen: BigInt(c.hns_accepted_gen),
+      hnsRegistry: c.hns_registry?.toLowerCase() ?? null,
+    });
+  }
+
+  // 3. Project posts from DB + decodedRows.
+  interface ProjectedPost {
+    communityId: Hex;
+    postId: Hex;
+    authorId: Hex;
+    kind: "song" | "video";
+    revision: bigint;
+    configurationRevision: bigint;
+    manifestSha256: Hex;
+    manifestUri: string;
+  }
+  const dbPostRes = await pool.query<{
+    community_id: Hex;
+    post_id: Hex;
+    author_id: Hex;
+    kind: "song" | "video";
+    chain_latest_rev: string;
+    config_revision: string;
+    manifest_sha256: Hex;
+    manifest_uri: string;
+  }>(
+    `SELECT p.community_id, p.post_id, p.author_id, p.kind,
+            p.chain_latest_rev::text AS chain_latest_rev,
+            pr.config_revision::text AS config_revision,
+            pr.manifest_sha256,
+            pr.manifest_uri
+       FROM posts p
+       JOIN post_revisions pr
+         ON pr.deployment_id = p.deployment_id
+        AND pr.community_id = p.community_id
+        AND pr.post_id = p.post_id
+        AND pr.revision = p.chain_latest_rev
+      WHERE p.deployment_id = $1`,
+    [config.deploymentId],
+  );
+  const projPosts = new Map<string, ProjectedPost>();
+  for (const p of dbPostRes.rows) {
+    projPosts.set(`${p.community_id}:${p.post_id}`, {
+      communityId: p.community_id,
+      postId: p.post_id,
+      authorId: p.author_id,
+      kind: p.kind,
+      revision: BigInt(p.chain_latest_rev),
+      configurationRevision: BigInt(p.config_revision),
+      manifestSha256: p.manifest_sha256,
+      manifestUri: p.manifest_uri,
+    });
+  }
+
+  // Apply decodedRows in memory in strict canonical order to compute expected post-reduction state.
+  for (const row of decodedRows) {
+    if (row.postEvent !== null) {
+      const pe = row.postEvent;
+      const key = `${pe.communityId}:${pe.postId}`;
+      const existing = projPosts.get(key);
+      if (existing === undefined) {
+        insist(pe.revision === 1n, "post_revision_gap", `First post revision must be 1, got ${pe.revision}`, 409);
+      } else {
+        insist(
+          pe.revision === existing.revision + 1n,
+          "post_revision_gap",
+          `Skipped post revision: expected ${existing.revision + 1n}, got ${pe.revision}`,
+          409,
+        );
+      }
+      projPosts.set(key, {
+        communityId: pe.communityId,
+        postId: pe.postId,
+        authorId: pe.authorId,
+        kind: pe.kind,
+        revision: pe.revision,
+        configurationRevision: pe.configurationRevision,
+        manifestSha256: pe.manifestSha256,
+        manifestUri: pe.manifestUri,
+      });
+      continue;
+    }
+    const ev = row.dirEvent;
+    if (ev === null) continue;
+    if (ev.eventName === "Web2ProofsInvalidated") {
+      projAuth.set("web2", {
+        verifier: ev.newVerifier.toLowerCase(),
+        generation: ev.generation,
+        invalidatedAtSec: ev.invalidatedAtSec,
+      });
+    } else if (ev.eventName === "HnsProofsInvalidated") {
+      projAuth.set("hns", {
+        verifier: ev.newVerifier.toLowerCase(),
+        generation: ev.generation,
+        invalidatedAtSec: ev.invalidatedAtSec,
+      });
+    } else if (ev.eventName === "VerificationRolesChanged") {
+      const w = projAuth.get("web2");
+      if (w) w.verifier = ev.web2Verifier.toLowerCase();
+      const h = projAuth.get("hns");
+      if (h) h.verifier = ev.namespaceVerifier.toLowerCase();
+    } else if (ev.eventName === "CommunityBound") {
+      projComms.set(ev.communityId, {
+        communityKey: ev.communityKey,
+        installationId: ev.installationId,
+        configRevision: 0n,
+        controller: "0x0000000000000000000000000000000000000000",
+        publisher: "0x0000000000000000000000000000000000000000",
+        configSha256: null,
+        listingRevision: 0n,
+        listed: false,
+        originSha256: null,
+        originRevision: 0n,
+        controllerRevision: 0n,
+        web2Revision: 0n,
+        web2AcceptedGen: 0n,
+        hnsRevision: 0n,
+        hnsAcceptedGen: 0n,
+        hnsRegistry: null,
+      });
+    } else if (ev.eventName === "OriginConfigured") {
+      const c = projComms.get(ev.communityId);
+      if (c) {
+        if (ev.controllerRevision > c.controllerRevision) c.listed = false;
+        c.originSha256 = ev.originSha256;
+        c.originRevision = ev.originRevision;
+        c.controllerRevision = ev.controllerRevision;
+      }
+    } else if (ev.eventName === "ConfigurationPublished") {
+      const c = projComms.get(ev.communityId);
+      if (c) {
+        c.configRevision = ev.revision;
+        c.controller = ev.controller.toLowerCase();
+        c.publisher = ev.publisher.toLowerCase();
+        c.configSha256 = ev.sha256Digest.toLowerCase();
+      }
+    } else if (ev.eventName === "ListingChanged") {
+      const c = projComms.get(ev.communityId);
+      if (c) {
+        c.listed = ev.listed;
+        c.listingRevision = ev.revision;
+      }
+    } else if (ev.eventName === "Web2Verified") {
+      const c = projComms.get(ev.communityId);
+      if (c) c.web2Revision = ev.verificationRevision;
+    } else if (ev.eventName === "Web2ProofGenerationAccepted") {
+      const c = projComms.get(ev.communityId);
+      if (c) c.web2AcceptedGen = ev.generation;
+    } else if (ev.eventName === "Web2Revoked") {
+      const c = projComms.get(ev.communityId);
+      if (c) c.web2Revision = ev.verificationRevision;
+    } else if (ev.eventName === "HnsAttached") {
+      const c = projComms.get(ev.communityId);
+      if (c) {
+        c.hnsRevision = ev.attachmentRevision;
+        c.hnsRegistry = ev.registry.toLowerCase();
+      }
+    } else if (ev.eventName === "HnsProofGenerationAccepted") {
+      const c = projComms.get(ev.communityId);
+      if (c) c.hnsAcceptedGen = ev.generation;
+    } else if (ev.eventName === "HnsRevoked") {
+      const c = projComms.get(ev.communityId);
+      if (c) c.hnsRevision = ev.attachmentRevision;
+    }
+  }
+
+  // 4. Cross-check live proof authorities at pinnedSafeNumber.
+  if (pinnedSafeNumber >= config.directory.deploymentBlock) {
+    for (const pt of ["web2", "hns"] as const) {
+      const expected = projAuth.get(pt);
+      if (!expected) continue;
+      const liveAuthRes = await readDualChecked(
+        sources,
+        (s) => s.getProofAuthority(config.directory.address, pt, pinnedSafeNumber),
+        sameAuthority,
+        "dual_source_authority_mismatch",
+        true,
+      );
+      if (liveAuthRes.usedFailover) usedFailover = true;
+      const live = liveAuthRes.value;
+      insist(
+        live.verifier.toLowerCase() === expected.verifier &&
+          live.generation === expected.generation &&
+          live.invalidatedAtSec === expected.invalidatedAtSec,
+        "onchain_state_reconciliation_mismatch",
+        `Projected ${pt} proof authority disagrees with on-chain state at block ${pinnedSafeNumber}`,
+        503,
+      );
+    }
+
+    // 5. Cross-check EVERY persisted/touched community at pinnedSafeNumber.
+    for (const [commId, expected] of projComms.entries()) {
+      const liveRes = await readDualChecked(
+        sources,
+        (s) => s.getDirectoryCommunityState(config.directory.address, commId, pinnedSafeNumber),
+        sameCommunityState,
+        "dual_source_state_mismatch",
+        true,
+      );
+      if (liveRes.usedFailover) usedFailover = true;
+      const live = liveRes.value;
+      insist(
+        live !== null &&
+          live.communityKey === expected.communityKey &&
+          live.installationId === expected.installationId &&
+          live.configurationRevision === expected.configRevision &&
+          live.controller === expected.controller &&
+          live.publisher === expected.publisher &&
+          live.configSha256 === expected.configSha256 &&
+          live.listingRevision === expected.listingRevision &&
+          live.listed === expected.listed &&
+          live.originSha256 === expected.originSha256 &&
+          live.originRevision === expected.originRevision &&
+          live.controllerRevision === expected.controllerRevision &&
+          live.web2Revision === expected.web2Revision &&
+          live.web2AcceptedGen === expected.web2AcceptedGen &&
+          live.hnsRevision === expected.hnsRevision &&
+          live.hnsAcceptedGen === expected.hnsAcceptedGen &&
+          live.hnsRegistry === expected.hnsRegistry,
+        "onchain_state_reconciliation_mismatch",
+        `Projected Directory state for community ${commId} disagrees with on-chain state at block ${pinnedSafeNumber}`,
+        503,
+      );
+    }
+  }
+
+  // 6. Cross-check EVERY persisted/touched post at pinnedSafeNumber.
+  if (pinnedSafeNumber >= config.posts.deploymentBlock) {
+    for (const expected of projPosts.values()) {
+      const liveRes = await readDualChecked(
+        sources,
+        (s) => s.getPostsRevisionState(config.posts.address, expected.communityId, expected.postId, pinnedSafeNumber),
+        samePostState,
+        "dual_source_state_mismatch",
+        true,
+      );
+      if (liveRes.usedFailover) usedFailover = true;
+      const live = liveRes.value;
+      insist(
+        live !== null &&
+          live.authorId === expected.authorId &&
+          live.kind === expected.kind &&
+          live.revision === expected.revision &&
+          live.configurationRevision === expected.configurationRevision &&
+          live.manifestSha256 === expected.manifestSha256 &&
+          live.manifestUri === expected.manifestUri,
+        "onchain_state_reconciliation_mismatch",
+        `Projected Posts state for (${expected.communityId}, ${expected.postId}) disagrees with on-chain state at block ${pinnedSafeNumber}`,
+        503,
+      );
+    }
+  }
+
+  return { usedFailover };
 }
 
 export type SyncDeploymentOutcome =
   | { readonly status: "frozen"; readonly freezeReason: string }
+  | { readonly status: "stale_worker" }
   | { readonly status: "before_start"; readonly safeBlock: bigint }
+  | { readonly status: "waiting_for_confirmations"; readonly safeBlock: bigint; readonly latestBlock: bigint }
+  | { readonly status: "stale_safe_head"; readonly safeBlock: bigint; readonly scannedBlock: bigint }
   | {
       readonly status: "reorg_rolled_back";
       readonly ancestorBlockNumber: bigint;
@@ -209,15 +801,7 @@ export type SyncDeploymentOutcome =
     };
 
 /**
- * Runs one complete dual-source ingestion + reduction cycle for one admitted deployment:
- * 1. Enforces distinct provider groups and pins one common numbered safe block across both sources.
- * 2. Re-verifies immutable deployment pins at the pinned safe block (freezing on drift).
- * 3. Detects canonical reorgs against persisted headers, locates the common ancestor, and invokes
- *    atomic rollbackDeploymentToAncestor.
- * 4. Scans contiguous headers and adaptive log windows for Directory and Posts with 4444 archive
- *    failover, dual-source range-count and digest cross-checks, and successful receipt proofs.
- * 5. Reduces all unreduced canonical logs in strict (block_number, tx_index, log_index) order
- *    inside publishSafeStateAndResolveHolds, refreshes HNS registry validity, and clears eligible holds.
+ * Runs one complete dual-source ingestion + reduction cycle for one admitted deployment.
  */
 export async function syncDeploymentCycle(
   pool: PgPool,
@@ -226,10 +810,13 @@ export async function syncDeploymentCycle(
   options?: {
     readonly scanOptions?: AdaptiveScanOptions;
     readonly maxBlocksPerCycle?: bigint;
-    readonly verifyPreDeploymentEmptyCode?: boolean;
+    readonly directoryCompactAbiJson?: string;
+    readonly ancestorWalkPageSize?: number;
   },
 ): Promise<SyncDeploymentOutcome> {
   assertIndependentSources(sources);
+  const directoryCompactAbiJson = options?.directoryCompactAbiJson ?? COMMUNITY_DIRECTORY_V3_COMPACT_ABI_JSON;
+  const ancestorPageSize = options?.ancestorWalkPageSize ?? 128;
 
   const depRes = await pool.query<{
     reconciliation_version: string;
@@ -255,31 +842,64 @@ export async function syncDeploymentCycle(
   const postsStart = config.posts.deploymentBlock;
   const admittedStart = dirStart < postsStart ? dirStart : postsStart;
 
-  // 1. Pin common safe head and check chainId + genesis across BOTH sources.
-  const [pChainId, sChainId, pGenesis, sGenesis, pSafe, sSafe] = await Promise.all([
-    sources.primary.getChainId(),
-    sources.secondary.getChainId(),
-    sources.primary.getBlockByNumber(0n),
-    sources.secondary.getBlockByNumber(0n),
-    sources.primary.getSafeBlock(),
-    sources.secondary.getSafeBlock(),
-  ]);
-  if (
-    pChainId !== config.chainId ||
-    sChainId !== config.chainId ||
-    pGenesis === null ||
-    sGenesis === null ||
-    pGenesis.hash !== config.genesisHash ||
-    sGenesis.hash !== config.genesisHash
-  ) {
-    await freezeDeployment(pool, config.deploymentId, "deployment_pin_mismatch");
-    return { status: "frozen", freezeReason: "deployment_pin_mismatch" };
+  const freezeAndReturn = async (reason: string): Promise<SyncDeploymentOutcome> => {
+    await freezeDeployment(pool, config.deploymentId, reason);
+    return { status: "frozen", freezeReason: reason };
+  };
+
+  let usedArchiveFailover = false;
+
+  // 1. Pin common safe head strictly below BOTH observed tips, checking chainId, genesis,
+  //    and canonical linkage to each source's safe anchor (Findings 8 & 9).
+  let pChainId: number;
+  let genesisHash: Hex;
+  let pSafe: RpcBlockHeader;
+  let sSafe: RpcBlockHeader;
+  let pLatest: RpcBlockHeader;
+  let sLatest: RpcBlockHeader;
+  try {
+    const [pc, sc, pg, sg, ps, ss, pl, sl] = await Promise.all([
+      sources.primary.getChainId(),
+      sources.secondary.getChainId(),
+      sources.primary.getBlockByNumber(0n),
+      sources.secondary.getBlockByNumber(0n),
+      sources.primary.getSafeBlock(),
+      sources.secondary.getSafeBlock(),
+      sources.primary.getLatestBlock(),
+      sources.secondary.getLatestBlock(),
+    ]);
+    if (
+      pc !== config.chainId ||
+      sc !== config.chainId ||
+      pg === null ||
+      sg === null ||
+      pg.hash !== config.genesisHash ||
+      sg.hash !== config.genesisHash
+    ) {
+      return await freezeAndReturn("deployment_pin_mismatch");
+    }
+    pChainId = pc;
+    genesisHash = pg.hash;
+    pSafe = ps;
+    sSafe = ss;
+    pLatest = pl;
+    sLatest = sl;
+  } catch (error) {
+    const reason = error instanceof AggregateError ? error.code : "history_source_unavailable";
+    return await freezeAndReturn(reason);
   }
 
-  let pinnedSafeNum = pSafe.number < sSafe.number ? pSafe.number : sSafe.number;
-  if (pinnedSafeNum < admittedStart) {
-    return { status: "before_start", safeBlock: pinnedSafeNum };
+  const minLatest = pLatest.number < sLatest.number ? pLatest.number : sLatest.number;
+  const minSafe = pSafe.number < sSafe.number ? pSafe.number : sSafe.number;
+  if (minSafe < admittedStart) {
+    return { status: "before_start", safeBlock: minSafe };
   }
+  // SPEC.md:799 — safe block MUST be strictly below BOTH observed tips.
+  if (minSafe >= minLatest || pSafe.number >= pLatest.number || sSafe.number >= sLatest.number) {
+    return { status: "waiting_for_confirmations", safeBlock: minSafe, latestBlock: minLatest };
+  }
+
+  let pinnedSafeNum = minSafe;
   if (options?.maxBlocksPerCycle !== undefined && options.maxBlocksPerCycle >= 1n) {
     const startCursor = dep.scanned_block !== null ? BigInt(dep.scanned_block) + 1n : admittedStart;
     const capped = startCursor + options.maxBlocksPerCycle - 1n;
@@ -288,99 +908,42 @@ export async function syncDeploymentCycle(
     }
   }
 
-  const [pPinnedHdr, sPinnedHdr] = await Promise.all([
-    sources.primary.getBlockByNumber(pinnedSafeNum),
-    sources.secondary.getBlockByNumber(pinnedSafeNum),
-  ]);
-  if (pPinnedHdr === null || sPinnedHdr === null || !sameHeader(pPinnedHdr, sPinnedHdr)) {
-    await freezeDeployment(pool, config.deploymentId, "dual_source_header_mismatch");
-    return { status: "frozen", freezeReason: "dual_source_header_mismatch" };
-  }
-  const pinnedSafe = pPinnedHdr;
-
-  // 2. Verify immutable deployment bytecode pins at the pinned safe block (and pre-start empty code on initial bootstrap).
+  let pinnedSafe: RpcBlockHeader;
   try {
-    const checkPreDeploy = options?.verifyPreDeploymentEmptyCode ?? dep.scanned_block === null;
-    const dirCodeAtSafe = await sources.primary.getCode(config.directory.address, pinnedSafe.number);
-    const dirCodeSecondary = await sources.secondary.getCode(config.directory.address, pinnedSafe.number);
-    insist(dirCodeAtSafe === dirCodeSecondary, "dual_source_code_mismatch", "Directory code differs across sources", 503);
-    const dirCodeAtStart =
-      pinnedSafe.number >= dirStart
-        ? await readCodeWithFailover(sources, config.directory.address, dirStart)
-        : dirCodeAtSafe;
-    const dirCodeBeforeStart =
-      checkPreDeploy && dirStart > 0n
-        ? await readCodeWithFailover(sources, config.directory.address, dirStart - 1n)
-        : ("0x" as Hex);
-
-    let postsCodeAtSafe: Hex;
-    let postsCodeAtStart: Hex;
-    let postsCodeBeforeStart: Hex = "0x";
-    let postsDirectoryPtr: Address;
-    if (pinnedSafe.number >= postsStart) {
-      postsCodeAtSafe = await sources.primary.getCode(config.posts.address, pinnedSafe.number);
-      const postsCodeSec = await sources.secondary.getCode(config.posts.address, pinnedSafe.number);
-      insist(postsCodeAtSafe === postsCodeSec, "dual_source_code_mismatch", "Posts code differs across sources", 503);
-      postsCodeAtStart = await readCodeWithFailover(sources, config.posts.address, postsStart);
-      if (checkPreDeploy && postsStart > 0n) {
-        postsCodeBeforeStart = await readCodeWithFailover(sources, config.posts.address, postsStart - 1n);
-      }
-      postsDirectoryPtr = await sources.primary.getPostsDirectory(config.posts.address, pinnedSafe.number);
-      const postsDirSec = await sources.secondary.getPostsDirectory(config.posts.address, pinnedSafe.number);
-      insist(postsDirectoryPtr === postsDirSec, "dual_source_code_mismatch", "Posts.directory() differs across sources", 503);
-
-      verifyDeploymentPinsAtSafeBlock(config, {
-        chainId: pChainId,
-        genesisHash: pGenesis.hash,
-        safeBlockNumber: pinnedSafe.number,
-        directoryCodeAtStart: dirCodeAtStart,
-        directoryCodeBeforeStart: dirCodeBeforeStart,
-        directoryCodeAtSafe: dirCodeAtSafe,
-        postsCodeAtStart,
-        postsCodeBeforeStart,
-        postsCodeAtSafe,
-        postsDirectoryAddress: postsDirectoryPtr,
-      });
-    } else {
-      // Directory started before Posts: verify Directory pins strictly now.
-      insist(
-        dirCodeAtSafe !== "0x" &&
-          keccak256(dirCodeAtSafe) === config.directory.runtimeHash &&
-          keccak256(dirCodeAtStart) === config.directory.runtimeHash &&
-          dirCodeBeforeStart === "0x",
-        "directory_runtime_hash_mismatch",
-        "Directory bytecode pin mismatch",
-        503,
-      );
+    const hdrRes = await fetchHeaderChecked(sources, pinnedSafeNum);
+    if (hdrRes.usedFailover) usedArchiveFailover = true;
+    pinnedSafe = hdrRes.header;
+    const [pLinked, sLinked] = await Promise.all([
+      verifySafeAnchorLinkage(sources.primary, pSafe, pinnedSafe),
+      verifySafeAnchorLinkage(sources.secondary, sSafe, pinnedSafe),
+    ]);
+    if (!pLinked || !sLinked) {
+      return await freezeAndReturn("stale_safe_anchor_mismatch");
     }
   } catch (error) {
+    const reason = error instanceof AggregateError ? error.code : "dual_source_header_mismatch";
+    return await freezeAndReturn(reason);
+  }
+
+  // 2. Await full immutable deployment pin verification (ABI SHA-256, chainId, genesis,
+  //    pre-start empty code, start code, safe code, Posts.directory()) BEFORE any writes (Finding 1).
+  try {
+    const pinRes = await verifyDeploymentPinsWithDualSources(
+      config,
+      sources,
+      pinnedSafe,
+      pChainId,
+      genesisHash,
+      directoryCompactAbiJson,
+    );
+    if (pinRes.usedFailover) usedArchiveFailover = true;
+  } catch (error) {
     const reason = error instanceof AggregateError ? error.code : "deployment_pin_mismatch";
-    await freezeDeployment(pool, config.deploymentId, reason);
-    return { status: "frozen", freezeReason: reason };
+    return await freezeAndReturn(reason);
   }
 
-  // Ensure initial proof_authority_baselines exist (recorded once at dirStart).
-  const existingBaselines = await pool.query<{ proof_type: "web2" | "hns" }>(
-    `SELECT proof_type FROM proof_authority_baselines WHERE deployment_id = $1`,
-    [config.deploymentId],
-  );
-  const existingBaselineTypes = new Set(existingBaselines.rows.map((r) => r.proof_type));
-  for (const pt of ["web2", "hns"] as const) {
-    if (!existingBaselineTypes.has(pt)) {
-      const auth = await readAuthorityWithFailover(sources, config.directory.address, pt, dirStart);
-      await initializeProofAuthorityBaseline(pool, {
-        deploymentId: config.deploymentId,
-        proofType: pt,
-        verifier: auth.verifier,
-        generation: auth.generation,
-        invalidatedAtSec: auth.invalidatedAtSec,
-        blockNumber: dirStart,
-      });
-    }
-  }
-
-  // 3. Reorg check against persisted canonical block_headers.
-  if (dep.scanned_block !== null) {
+  // 3. Reorg check against persisted canonical block_headers BEFORE baseline/scan writes (Finding 6).
+  if (dep.scanned_block !== null && dep.scanned_block_hash !== null) {
     const persistedScanned = BigInt(dep.scanned_block);
     const checkHeight = persistedScanned <= pinnedSafe.number ? persistedScanned : pinnedSafe.number;
     const persistedAtCheck = await pool.query<{ block_hash: string }>(
@@ -390,45 +953,95 @@ export async function syncDeploymentCycle(
     );
     let liveAtCheck: RpcBlockHeader;
     try {
-      liveAtCheck = (await fetchHeaderFromPrimaryOrSecondary(sources, checkHeight)).header;
+      const checkRes = await fetchHeaderChecked(sources, checkHeight);
+      if (checkRes.usedFailover) usedArchiveFailover = true;
+      liveAtCheck = checkRes.header;
     } catch (error) {
       const reason = error instanceof AggregateError ? error.code : "dual_source_header_mismatch";
-      await freezeDeployment(pool, config.deploymentId, reason);
-      return { status: "frozen", freezeReason: reason };
+      return await freezeAndReturn(reason);
     }
-    const reorgDetected =
-      persistedAtCheck.rowCount !== 1 ||
-      persistedAtCheck.rows[0]!.block_hash !== liveAtCheck.hash ||
-      persistedScanned > pinnedSafe.number;
 
-    if (reorgDetected) {
-      // Walk backward through persisted canonical headers to find the highest verified common ancestor.
-      const persistedHeaders = await pool.query<{ block_number: string; block_hash: string }>(
-        `SELECT block_number::text AS block_number, block_hash
-           FROM block_headers
-          WHERE deployment_id = $1 AND canonical = TRUE AND block_number <= $2
-          ORDER BY block_number DESC`,
-        [config.deploymentId, checkHeight.toString()],
-      );
-      let ancestor: { readonly number: bigint; readonly hash: Hex } | null = null;
-      for (const row of persistedHeaders.rows) {
-        const hNum = BigInt(row.block_number);
+    let forkConfirmed =
+      persistedAtCheck.rowCount !== 1 || persistedAtCheck.rows[0]!.block_hash !== liveAtCheck.hash;
+
+    if (!forkConfirmed && persistedScanned > pinnedSafe.number) {
+      // Safe tag is lower than our persisted scanned height, but hashes matched at pinnedSafe.number.
+      // Check whether persistedScanned itself still matches the live canonical chain (if within latest).
+      if (persistedScanned <= minLatest) {
         try {
-          const live = (await fetchHeaderFromPrimaryOrSecondary(sources, hNum)).header;
-          if (live.hash === row.block_hash) {
-            ancestor = { number: hNum, hash: live.hash };
-            break;
+          const liveScanned = (await fetchHeaderChecked(sources, persistedScanned)).header;
+          if (liveScanned.hash !== dep.scanned_block_hash) {
+            forkConfirmed = true;
           }
         } catch {
-          await freezeDeployment(pool, config.deploymentId, "dual_source_header_mismatch");
-          return { status: "frozen", freezeReason: "dual_source_header_mismatch" };
+          forkConfirmed = true;
         }
       }
+      if (!forkConfirmed) {
+        return { status: "stale_safe_head", safeBlock: pinnedSafe.number, scannedBlock: persistedScanned };
+      }
+    }
+
+    if (forkConfirmed) {
+      // Freeze and fence BEFORE doing any ancestor RPC walk (Finding 6).
+      let fencedVersion: bigint;
+      try {
+        fencedVersion = (
+          await beginFencedReorgFreeze(pool, {
+            deploymentId: config.deploymentId,
+            expectedReconciliationVersion: expectedVersion,
+            freezeReason: "chain_reorg_detected",
+          })
+        ).fencedVersion;
+      } catch (error) {
+        if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
+          return { status: "stale_worker" };
+        }
+        throw error;
+      }
+
+      // Walk persisted canonical block_headers in bounded descending NUMERIC pages (ORDER BY bh.block_number DESC).
+      let ancestor: { readonly number: bigint; readonly hash: Hex } | null = null;
+      let pageCursor = checkHeight + 1n;
+      for (;;) {
+        const persistedPage = await pool.query<{ block_number: string; block_hash: string }>(
+          `SELECT bh.block_number::text AS block_number, bh.block_hash
+             FROM block_headers bh
+            WHERE bh.deployment_id = $1
+              AND bh.canonical = TRUE
+              AND bh.block_number < $2
+            ORDER BY bh.block_number DESC
+            LIMIT $3`,
+          [config.deploymentId, pageCursor.toString(), ancestorPageSize],
+        );
+        if (persistedPage.rowCount === 0) break;
+        for (const row of persistedPage.rows) {
+          const hNum = BigInt(row.block_number);
+          pageCursor = hNum;
+          try {
+            const live = (await fetchHeaderChecked(sources, hNum)).header;
+            if (live.hash === row.block_hash) {
+              ancestor = { number: hNum, hash: live.hash };
+              break;
+            }
+          } catch {
+            return { status: "frozen", freezeReason: "dual_source_header_mismatch" };
+          }
+        }
+        if (ancestor !== null) break;
+      }
+
       if (ancestor === null) {
-        // Common ancestor precedes all stored headers: look up admittedStart - 1 if > 0 and record it as pre-start anchor.
+        // Common ancestor precedes all stored canonical headers: verify admittedStart - 1 as pre-start anchor.
         const preStartNum = admittedStart > 0n ? admittedStart - 1n : 0n;
         try {
-          const preHdr = (await fetchHeaderFromPrimaryOrSecondary(sources, preStartNum)).header;
+          const preHdr = (await fetchHeaderChecked(sources, preStartNum)).header;
+          await pool.query(
+            `UPDATE block_headers
+                SET canonical = FALSE
+              WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE AND block_hash <> $3`,
+            [config.deploymentId, preHdr.number.toString(), preHdr.hash],
+          );
           await pool.query(
             `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
              VALUES ($1,$2,$3,$4,$5,TRUE)
@@ -437,29 +1050,86 @@ export async function syncDeploymentCycle(
           );
           ancestor = { number: preHdr.number, hash: preHdr.hash };
         } catch {
-          await freezeDeployment(pool, config.deploymentId, "reorg_common_ancestor_missing");
           return { status: "frozen", freezeReason: "reorg_common_ancestor_missing" };
         }
       }
 
-      const rolled = await rollbackDeploymentToAncestor(pool, {
-        deploymentId: config.deploymentId,
-        ancestorBlockNumber: ancestor.number,
-        ancestorBlockHash: ancestor.hash,
-        freezeReason: "chain_reorg_detected",
-      });
-      return {
-        status: "reorg_rolled_back",
-        ancestorBlockNumber: ancestor.number,
-        ancestorBlockHash: ancestor.hash,
-        reconciliationVersion: rolled.reconciliationVersion,
-      };
+      try {
+        const rolled = await rollbackDeploymentToAncestor(pool, {
+          deploymentId: config.deploymentId,
+          ancestorBlockNumber: ancestor.number,
+          ancestorBlockHash: ancestor.hash,
+          freezeReason: "chain_reorg_detected",
+          expectedFencedVersion: fencedVersion,
+        });
+        return {
+          status: "reorg_rolled_back",
+          ancestorBlockNumber: ancestor.number,
+          ancestorBlockHash: ancestor.hash,
+          reconciliationVersion: rolled.reconciliationVersion,
+        };
+      } catch (error) {
+        if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
+          return { status: "stale_worker" };
+        }
+        const reason = error instanceof AggregateError ? error.code : "rollback_failed";
+        return { status: "frozen", freezeReason: reason };
+      }
     }
   }
 
-  // 4. Dual-source scan from nextScanStart through pinnedSafe.number.
+  // 4. Ensure BOTH proof_authority_baselines AND live proof_authorities exist at dirStart (Finding 10).
+  if (pinnedSafe.number >= dirStart) {
+    try {
+      const existingBaseRes = await pool.query<{ proof_type: "web2" | "hns"; block_hash: string | null }>(
+        `SELECT proof_type, block_hash FROM proof_authority_baselines WHERE deployment_id = $1`,
+        [config.deploymentId],
+      );
+      const existingLiveRes = await pool.query<{ proof_type: "web2" | "hns" }>(
+        `SELECT proof_type FROM proof_authorities WHERE deployment_id = $1`,
+        [config.deploymentId],
+      );
+      const baseMap = new Map(existingBaseRes.rows.map((r) => [r.proof_type, r.block_hash]));
+      const liveSet = new Set(existingLiveRes.rows.map((r) => r.proof_type));
+
+      const needsAnyBaseline =
+        !baseMap.has("web2") || !baseMap.has("hns") || !liveSet.has("web2") || !liveSet.has("hns");
+      if (needsAnyBaseline) {
+        const dirStartHdrRes = await fetchHeaderChecked(sources, dirStart);
+        if (dirStartHdrRes.usedFailover) usedArchiveFailover = true;
+        const dirStartHash = dirStartHdrRes.header.hash;
+        for (const pt of ["web2", "hns"] as const) {
+          if (!baseMap.has(pt) || !liveSet.has(pt)) {
+            const authRes = await readDualChecked(
+              sources,
+              (s) => s.getProofAuthority(config.directory.address, pt, dirStart),
+              sameAuthority,
+              "dual_source_authority_mismatch",
+              true,
+            );
+            if (authRes.usedFailover) usedArchiveFailover = true;
+            await initializeProofAuthorityBaseline(pool, {
+              deploymentId: config.deploymentId,
+              proofType: pt,
+              verifier: authRes.value.verifier,
+              generation: authRes.value.generation,
+              invalidatedAtSec: authRes.value.invalidatedAtSec,
+              blockNumber: dirStart,
+              blockHash: dirStartHash,
+            });
+          } else if (baseMap.get(pt) !== null && baseMap.get(pt) !== dirStartHash) {
+            return await freezeAndReturn("conflicting_proof_baseline");
+          }
+        }
+      }
+    } catch (error) {
+      const reason = error instanceof AggregateError ? error.code : "history_source_unavailable";
+      return await freezeAndReturn(reason);
+    }
+  }
+
+  // 5. Dual-source scan from nextScanStart through pinnedSafe.number.
   const nextScanStart = dep.scanned_block !== null ? BigInt(dep.scanned_block) + 1n : admittedStart;
-  let usedArchiveFailover = false;
 
   if (nextScanStart <= pinnedSafe.number) {
     const headers: ScannedBlockHeaderInput[] = [];
@@ -467,24 +1137,21 @@ export async function syncDeploymentCycle(
     for (let h = nextScanStart; h <= pinnedSafe.number; h++) {
       let fetched: { readonly header: RpcBlockHeader; readonly usedFailover: boolean };
       try {
-        fetched = await fetchHeaderFromPrimaryOrSecondary(sources, h);
+        fetched = await fetchHeaderChecked(sources, h);
       } catch (error) {
         const reason = error instanceof AggregateError ? error.code : "history_source_unavailable";
-        await freezeDeployment(pool, config.deploymentId, reason);
-        return { status: "frozen", freezeReason: reason };
+        return await freezeAndReturn(reason);
       }
       if (fetched.usedFailover) usedArchiveFailover = true;
       const hdr = fetched.header;
       if (h === nextScanStart && dep.scanned_block_hash !== null) {
         if (hdr.parentHash !== dep.scanned_block_hash) {
-          await freezeDeployment(pool, config.deploymentId, "scan_parent_mismatch");
-          return { status: "frozen", freezeReason: "scan_parent_mismatch" };
+          return await freezeAndReturn("scan_parent_mismatch");
         }
       } else if (headers.length > 0) {
         const prev = headers[headers.length - 1]!;
         if (hdr.parentHash !== prev.blockHash) {
-          await freezeDeployment(pool, config.deploymentId, "scan_parent_mismatch");
-          return { status: "frozen", freezeReason: "scan_parent_mismatch" };
+          return await freezeAndReturn("scan_parent_mismatch");
         }
       }
       headers.push({
@@ -498,25 +1165,27 @@ export async function syncDeploymentCycle(
 
     const scanRanges: ScannedRangeInput[] = [];
     const allVerifiedLogs: ScannedRawLogInput[] = [];
+    const verifiedLogKeySet = new Set<string>();
     const receiptCache = new Map<string, RpcTxReceipt>();
+    const scannedWindowByContract = new Map<string, { readonly from: bigint; readonly to: bigint }>();
 
     const contractsToScan: { readonly address: Address; readonly from: bigint }[] = [];
     if (pinnedSafe.number >= dirStart) {
-      contractsToScan.push({
-        address: config.directory.address,
-        from: nextScanStart > dirStart ? nextScanStart : dirStart,
-      });
+      const from = nextScanStart > dirStart ? nextScanStart : dirStart;
+      if (from <= pinnedSafe.number) {
+        contractsToScan.push({ address: config.directory.address, from });
+        scannedWindowByContract.set(config.directory.address.toLowerCase(), { from, to: pinnedSafe.number });
+      }
     }
     if (pinnedSafe.number >= postsStart) {
-      contractsToScan.push({
-        address: config.posts.address,
-        from: nextScanStart > postsStart ? nextScanStart : postsStart,
-      });
+      const from = nextScanStart > postsStart ? nextScanStart : postsStart;
+      if (from <= pinnedSafe.number) {
+        contractsToScan.push({ address: config.posts.address, from });
+        scannedWindowByContract.set(config.posts.address.toLowerCase(), { from, to: pinnedSafe.number });
+      }
     }
 
     for (const target of contractsToScan) {
-      if (target.from > pinnedSafe.number) continue;
-
       let primaryRanges: readonly { readonly fromBlock: bigint; readonly toBlock: bigint; readonly logs: readonly RpcRawLog[] }[] | null = null;
       let primaryPruned = false;
       try {
@@ -524,85 +1193,109 @@ export async function syncDeploymentCycle(
           target.from,
           pinnedSafe.number,
           (from, to) => sources.primary.getLogs({ address: target.address, fromBlock: from, toBlock: to }),
-          options?.scanOptions,
+          { ...options?.scanOptions, expectedAddress: target.address },
         );
       } catch (error) {
+        if (error instanceof AggregateError && error.code === "log_emitter_mismatch") {
+          return await freezeAndReturn("log_emitter_mismatch");
+        }
         if (classifyRpcError(error) === "pruned_4444") {
           primaryPruned = true;
           usedArchiveFailover = true;
         } else {
-          await freezeDeployment(pool, config.deploymentId, "history_source_unavailable");
-          return { status: "frozen", freezeReason: "history_source_unavailable" };
+          return await freezeAndReturn("history_source_unavailable");
         }
       }
 
-      let secondaryRanges: readonly { readonly fromBlock: bigint; readonly toBlock: bigint; readonly logs: readonly RpcRawLog[] }[];
+      let secondaryRanges: readonly { readonly fromBlock: bigint; readonly toBlock: bigint; readonly logs: readonly RpcRawLog[] }[] | null = null;
+      let secondaryPruned = false;
       try {
         secondaryRanges = await scanLogsAdaptive(
           target.from,
           pinnedSafe.number,
           (from, to) => sources.secondary.getLogs({ address: target.address, fromBlock: from, toBlock: to }),
-          options?.scanOptions,
+          { ...options?.scanOptions, expectedAddress: target.address },
         );
-      } catch {
-        await freezeDeployment(pool, config.deploymentId, "history_source_unavailable");
-        return { status: "frozen", freezeReason: "history_source_unavailable" };
+      } catch (error) {
+        if (error instanceof AggregateError && error.code === "log_emitter_mismatch") {
+          return await freezeAndReturn("log_emitter_mismatch");
+        }
+        if (classifyRpcError(error) === "pruned_4444" && !primaryPruned) {
+          secondaryPruned = true;
+          usedArchiveFailover = true;
+        } else {
+          return await freezeAndReturn("history_source_unavailable");
+        }
       }
 
-      const authoritativeRanges = primaryPruned ? secondaryRanges : primaryRanges!;
-      if (!primaryPruned) {
+      const authoritativeRanges = primaryPruned ? secondaryRanges! : primaryRanges!;
+      if (!primaryPruned && !secondaryPruned) {
         const primaryLogs = primaryRanges!.flatMap((r) => r.logs);
-        const secondaryLogs = secondaryRanges.flatMap((r) => r.logs);
+        const secondaryLogs = secondaryRanges!.flatMap((r) => r.logs);
         if (
           primaryLogs.length !== secondaryLogs.length ||
           canonicalLogsDigest(primaryLogs) !== canonicalLogsDigest(secondaryLogs)
         ) {
-          await freezeDeployment(pool, config.deploymentId, "dual_source_log_mismatch");
-          return { status: "frozen", freezeReason: "dual_source_log_mismatch" };
+          return await freezeAndReturn("dual_source_log_mismatch");
         }
       }
 
       for (const r of authoritativeRanges) {
         const fromHdr = headerByHeight.get(r.fromBlock.toString());
         const toHdr = headerByHeight.get(r.toBlock.toString());
-        insist(fromHdr !== undefined && toHdr !== undefined, "scan_range_header_missing", "Missing header for scanned range", 503);
+        if (fromHdr === undefined || toHdr === undefined) {
+          return await freezeAndReturn("scan_range_header_missing");
+        }
 
         const sortedRangeLogs = [...r.logs].sort(logSortCmp);
         for (const log of sortedRangeLogs) {
           const logHdr = headerByHeight.get(log.blockNumber.toString());
           if (logHdr === undefined || log.blockHash !== logHdr.hash) {
-            await freezeDeployment(pool, config.deploymentId, "scan_log_header_mismatch");
-            return { status: "frozen", freezeReason: "scan_log_header_mismatch" };
+            return await freezeAndReturn("scan_log_header_mismatch");
           }
           let receipt = receiptCache.get(log.transactionHash);
           if (receipt === undefined) {
-            const receiptSource = primaryPruned ? sources.secondary : sources.primary;
-            let fetchedReceipt: RpcTxReceipt | null = null;
             try {
-              fetchedReceipt = await receiptSource.getTransactionReceipt(log.transactionHash);
-            } catch (error) {
-              if (!primaryPruned && classifyRpcError(error) === "pruned_4444") {
-                usedArchiveFailover = true;
-                fetchedReceipt = await sources.secondary.getTransactionReceipt(log.transactionHash);
-              } else {
-                throw error;
+              const recRes = await readDualChecked(
+                sources,
+                (s) => s.getTransactionReceipt(log.transactionHash),
+                (a, b) =>
+                  a !== null &&
+                  b !== null &&
+                  a.transactionHash === b.transactionHash &&
+                  a.blockHash === b.blockHash &&
+                  a.blockNumber === b.blockNumber &&
+                  a.status === b.status &&
+                  a.logs.length === b.logs.length &&
+                  canonicalLogsDigest(a.logs) === canonicalLogsDigest(b.logs),
+                "dual_source_receipt_mismatch",
+                true,
+              );
+              if (recRes.usedFailover) usedArchiveFailover = true;
+              if (recRes.value === null) {
+                return await freezeAndReturn("receipt_missing");
               }
+              receipt = recRes.value;
+              receiptCache.set(log.transactionHash, receipt);
+            } catch (error) {
+              const reason = error instanceof AggregateError ? error.code : "receipt_missing";
+              return await freezeAndReturn(reason);
             }
-            if (fetchedReceipt === null) {
-              await freezeDeployment(pool, config.deploymentId, "receipt_missing");
-              return { status: "frozen", freezeReason: "receipt_missing" };
-            }
-            receipt = fetchedReceipt;
-            receiptCache.set(log.transactionHash, receipt);
           }
           try {
-            verifyLogInReceipt(log, receipt, logHdr);
+            verifyLogInReceipt(log, receipt, logHdr, target.address);
           } catch (error) {
             const reason = error instanceof AggregateError ? error.code : "receipt_log_mismatch";
-            await freezeDeployment(pool, config.deploymentId, reason);
-            return { status: "frozen", freezeReason: reason };
+            return await freezeAndReturn(reason);
           }
-          insist(log.topics.length >= 1, "invalid_log_topics", "Log requires topic0", 409);
+          if (log.topics.length < 1) {
+            return await freezeAndReturn("invalid_log_topics");
+          }
+          const logKey = `${target.address.toLowerCase()}:${log.blockHash}:${log.transactionHash}:${log.logIndex}`;
+          if (verifiedLogKeySet.has(logKey)) {
+            return await freezeAndReturn("duplicate_scanned_log");
+          }
+          verifiedLogKeySet.add(logKey);
           allVerifiedLogs.push({
             contractAddress: target.address,
             blockNumber: log.blockNumber,
@@ -628,27 +1321,105 @@ export async function syncDeploymentCycle(
       }
     }
 
-    // Recheck pinned safe head on BOTH sources right before committing scan batch.
-    const [pRecheck, sRecheck] = await Promise.all([
-      sources.primary.getBlockByNumber(pinnedSafe.number),
-      sources.secondary.getBlockByNumber(pinnedSafe.number),
-    ]);
-    if (pRecheck === null || sRecheck === null || !sameHeader(pRecheck, pinnedSafe) || !sameHeader(sRecheck, pinnedSafe)) {
-      await freezeDeployment(pool, config.deploymentId, "safe_head_changed_during_scan");
-      return { status: "frozen", freezeReason: "safe_head_changed_during_scan" };
+    // Sibling-log completeness check (Finding 4): EVERY non-removed log emitted by any
+    // in-scope tracked contract in ANY fetched receipt MUST be present in allVerifiedLogs!
+    for (const receipt of receiptCache.values()) {
+      for (const rl of receipt.logs) {
+        if (rl.removed === true) continue;
+        const addrLow = rl.address.toLowerCase();
+        const win = scannedWindowByContract.get(addrLow);
+        if (win === undefined) continue;
+        if (rl.blockNumber < win.from || rl.blockNumber > win.to) continue;
+        const key = `${addrLow}:${rl.blockHash}:${rl.transactionHash}:${rl.logIndex}`;
+        if (!verifiedLogKeySet.has(key)) {
+          return await freezeAndReturn("receipt_sibling_log_missing");
+        }
+      }
     }
 
-    await commitScannedBlockBatch(pool, {
-      deploymentId: config.deploymentId,
-      expectedReconciliationVersion: expectedVersion,
-      headers,
-      rawLogs: allVerifiedLogs,
-      scanRanges,
-    });
+    // Build atomic pending worker jobs staged alongside block_headers, raw_logs, scan_ranges (SPEC.md:801).
+    const zeroBytes32 = "0x0000000000000000000000000000000000000000000000000000000000000000" as Hex;
+    const pendingJobs: PendingWorkerJobInput[] = [
+      {
+        jobKind: "reconcile_block",
+        communityId: zeroBytes32,
+        targetId: pinnedSafe.number.toString(),
+        targetRev: 0n,
+        blockNumber: pinnedSafe.number,
+        blockHash: pinnedSafe.hash,
+        txHash: zeroBytes32,
+        logIndex: 0,
+      },
+    ];
+    for (const log of allVerifiedLogs) {
+      if (
+        log.contractAddress === config.directory.address &&
+        log.topic0 === DIRECTORY_EVENT_TOPICS.ConfigurationPublished
+      ) {
+        const decoded = decodeDirectoryRawLog({ topics: log.topics, data: log.dataHex });
+        if (decoded?.eventName === "ConfigurationPublished") {
+          pendingJobs.push({
+            jobKind: "config_hydrate",
+            communityId: decoded.communityId,
+            targetId: decoded.communityId,
+            targetRev: decoded.revision,
+            blockNumber: log.blockNumber,
+            blockHash: log.blockHash,
+            txHash: log.txHash,
+            logIndex: log.logIndex,
+          });
+        }
+      } else if (
+        log.contractAddress === config.posts.address &&
+        log.topic0 === POSTS_EVENT_TOPICS.PostRevisionPublished
+      ) {
+        const decoded = decodePostsRawLog({ topics: log.topics, data: log.dataHex });
+        if (decoded !== null) {
+          pendingJobs.push({
+            jobKind: "post_hydrate",
+            communityId: decoded.communityId,
+            targetId: decoded.postId,
+            targetRev: decoded.revision,
+            blockNumber: log.blockNumber,
+            blockHash: log.blockHash,
+            txHash: log.txHash,
+            logIndex: log.logIndex,
+          });
+        }
+      }
+    }
+
+    // Recheck pinned safe head on BOTH sources right before committing scan batch.
+    try {
+      const recheck = await fetchHeaderChecked(sources, pinnedSafe.number);
+      if (!sameHeader(recheck.header, pinnedSafe)) {
+        return await freezeAndReturn("safe_head_changed_during_scan");
+      }
+    } catch {
+      return await freezeAndReturn("safe_head_changed_during_scan");
+    }
+
+    try {
+      await commitScannedBlockBatch(pool, {
+        deploymentId: config.deploymentId,
+        expectedReconciliationVersion: expectedVersion,
+        headers,
+        rawLogs: allVerifiedLogs,
+        scanRanges,
+        pendingJobs,
+      });
+    } catch (error) {
+      if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
+        return { status: "stale_worker" };
+      }
+      const reason = error instanceof AggregateError ? error.code : "scan_batch_commit_failed";
+      return await freezeAndReturn(reason);
+    }
   }
 
-  // 5. Load all unreduced canonical logs <= pinnedSafe.number in strict canonical order,
-  //    check HNS registry validity at pinnedSafe, and publish atomically with hold resolutions.
+  // 6. Load all unreduced canonical logs <= pinnedSafe.number in strict canonical order,
+  //    verify persisted coverage, reconcile against live on-chain contract state, check HNS
+  //    registry validity, and publish atomically with hold resolutions.
   const unreducedLogsRes = await pool.query<{
     contract_address: Address;
     block_hash: Hex;
@@ -693,19 +1464,6 @@ export async function syncDeploymentCycle(
     [config.deploymentId, pinnedSafe.number.toString(), dep.served_block],
   );
 
-  // Decode all unreduced logs up front and determine any HNS registries needing runtime code checks at pinnedSafe.
-  interface DecodedRow {
-    readonly contractAddress: Address;
-    readonly blockHash: Hex;
-    readonly blockNumber: bigint;
-    readonly blockTimestampSec: number;
-    readonly txHash: Hex;
-    readonly txIndex: number;
-    readonly logIndex: number;
-    readonly dirEvent: DecodedDirectoryEvent | null;
-    readonly postEvent: DecodedPostRevisionPublishedEvent | null;
-  }
-
   const decodedRows: DecodedRow[] = [];
   const admittedRegistriesMap = new Map<string, Hex>();
   const existingRegistries = await pool.query<{ registry_address: string; runtime_code_hash: Hex }>(
@@ -716,46 +1474,71 @@ export async function syncDeploymentCycle(
     admittedRegistriesMap.set(row.registry_address.toLowerCase(), row.runtime_code_hash.toLowerCase() as Hex);
   }
 
-  for (const row of unreducedLogsRes.rows) {
-    const rawInput = { topics: row.topics_json, data: row.data_hex };
-    let dirEvent: DecodedDirectoryEvent | null = null;
-    let postEvent: DecodedPostRevisionPublishedEvent | null = null;
-    if (row.contract_address === config.directory.address) {
-      dirEvent = decodeDirectoryRawLog(rawInput);
-      if (dirEvent?.eventName === "RegistryAdmitted") {
-        admittedRegistriesMap.set(dirEvent.registry.toLowerCase(), dirEvent.runtimeCodeHash);
+  try {
+    for (const row of unreducedLogsRes.rows) {
+      const rawInput = { topics: row.topics_json, data: row.data_hex };
+      let dirEvent: DecodedDirectoryEvent | null = null;
+      let postEvent: DecodedPostRevisionPublishedEvent | null = null;
+      if (row.contract_address === config.directory.address) {
+        dirEvent = decodeDirectoryRawLog(rawInput);
+        if (dirEvent?.eventName === "RegistryAdmitted") {
+          admittedRegistriesMap.set(dirEvent.registry.toLowerCase(), dirEvent.runtimeCodeHash);
+        }
+      } else if (row.contract_address === config.posts.address) {
+        postEvent = decodePostsRawLog(rawInput);
       }
-    } else if (row.contract_address === config.posts.address) {
-      postEvent = decodePostsRawLog(rawInput);
+      decodedRows.push({
+        contractAddress: row.contract_address,
+        blockHash: row.block_hash,
+        blockNumber: BigInt(row.block_number),
+        blockTimestampSec: Number(row.block_timestamp),
+        txHash: row.tx_hash,
+        txIndex: row.tx_index,
+        logIndex: row.log_index,
+        dirEvent,
+        postEvent,
+      });
     }
-    decodedRows.push({
-      contractAddress: row.contract_address,
-      blockHash: row.block_hash,
-      blockNumber: BigInt(row.block_number),
-      blockTimestampSec: Number(row.block_timestamp),
-      txHash: row.tx_hash,
-      txIndex: row.tx_index,
-      logIndex: row.log_index,
-      dirEvent,
-      postEvent,
-    });
+  } catch (error) {
+    const reason = error instanceof AggregateError ? error.code : "invalid_log_encoding";
+    return await freezeAndReturn(reason);
   }
 
-  // Verify HNS registry code hashes at pinnedSafe across primary & secondary (SPEC.md:817).
+  // Verify HNS registry code hashes at pinnedSafe across primary & secondary (SPEC.md:817, Finding 9).
   const registryValidity = new Map<string, boolean>();
-  for (const [registryAddr, expectedCodeHash] of admittedRegistriesMap.entries()) {
-    const [pCode, sCode] = await Promise.all([
-      sources.primary.getCode(registryAddr as Address, pinnedSafe.number),
-      sources.secondary.getCode(registryAddr as Address, pinnedSafe.number),
-    ]);
-    if (pCode !== sCode) {
-      await freezeDeployment(pool, config.deploymentId, "dual_source_code_mismatch");
-      return { status: "frozen", freezeReason: "dual_source_code_mismatch" };
+  try {
+    for (const [registryAddr, expectedCodeHash] of admittedRegistriesMap.entries()) {
+      const codeRes = await readDualChecked(
+        sources,
+        (s) => s.getCode(registryAddr as Address, pinnedSafe.number),
+        (a, b) => a === b,
+        "dual_source_code_mismatch",
+        true,
+      );
+      if (codeRes.usedFailover) usedArchiveFailover = true;
+      registryValidity.set(
+        registryAddr,
+        codeRes.value !== "0x" && keccak256(codeRes.value).toLowerCase() === expectedCodeHash.toLowerCase(),
+      );
     }
-    registryValidity.set(
-      registryAddr,
-      pCode !== "0x" && keccak256(pCode).toLowerCase() === expectedCodeHash.toLowerCase(),
+  } catch (error) {
+    const reason = error instanceof AggregateError ? error.code : "dual_source_code_mismatch";
+    return await freezeAndReturn(reason);
+  }
+
+  // Reconcile projected state against live pinned on-chain contract state (Finding 5).
+  try {
+    const recState = await reconcileProjectedStateAgainstOnChain(
+      pool,
+      config,
+      sources,
+      pinnedSafe.number,
+      decodedRows,
     );
+    if (recState.usedFailover) usedArchiveFailover = true;
+  } catch (error) {
+    const reason = error instanceof AggregateError ? error.code : "onchain_state_reconciliation_mismatch";
+    return await freezeAndReturn(reason);
   }
 
   // Compute eligible hold resolutions for active holds at <= pinnedSafe.number.
@@ -810,8 +1593,7 @@ export async function syncDeploymentCycle(
     }
   }
 
-  // Avoid idle projection_version churn when already caught up with zero unreduced logs,
-  // zero hold resolutions, and unchanged HNS registry code validity.
+  // Idle check: ALWAYS verify persisted coverage integrity even when already at pinnedSafe (Finding 9).
   let registryValidityChanged = false;
   if (registryValidity.size > 0) {
     const hnsComms = await pool.query<{ hns_registry: string; hns_registry_valid: boolean }>(
@@ -835,6 +1617,14 @@ export async function syncDeploymentCycle(
     resolutions.length === 0 &&
     !registryValidityChanged
   ) {
+    const covCheck = await verifyPersistedCoverageIntegrity(pool, {
+      deploymentId: config.deploymentId,
+      targetBlockNumber: pinnedSafe.number,
+      targetBlockHash: pinnedSafe.hash,
+    });
+    if (!covCheck.ok) {
+      return await freezeAndReturn(covCheck.code);
+    }
     return {
       status: "synced",
       scannedBlock: pinnedSafe.number,
@@ -846,287 +1636,403 @@ export async function syncDeploymentCycle(
   }
 
   // Final pinned safe-head recheck across BOTH sources before publishing.
-  const [pFinal, sFinal] = await Promise.all([
-    sources.primary.getBlockByNumber(pinnedSafe.number),
-    sources.secondary.getBlockByNumber(pinnedSafe.number),
-  ]);
-  if (pFinal === null || sFinal === null || !sameHeader(pFinal, pinnedSafe) || !sameHeader(sFinal, pinnedSafe)) {
-    await freezeDeployment(pool, config.deploymentId, "safe_head_changed_during_publish");
-    return { status: "frozen", freezeReason: "safe_head_changed_during_publish" };
+  try {
+    const finalRecheck = await fetchHeaderChecked(sources, pinnedSafe.number);
+    if (!sameHeader(finalRecheck.header, pinnedSafe)) {
+      return await freezeAndReturn("safe_head_changed_during_publish");
+    }
+  } catch {
+    return await freezeAndReturn("safe_head_changed_during_publish");
   }
 
-  const pubResult = await publishSafeStateAndResolveHolds(pool, {
+  try {
+    const pubResult = await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: config.deploymentId,
+      expectedReconciliationVersion: expectedVersion,
+      safeBlockNumber: pinnedSafe.number,
+      safeBlockHash: pinnedSafe.hash,
+      applyReduction: async (ctx) => {
+        const txGroups: DecodedRow[][] = [];
+        for (const row of decodedRows) {
+          const lastGroup = txGroups[txGroups.length - 1];
+          if (
+            lastGroup !== undefined &&
+            lastGroup[0]!.blockHash === row.blockHash &&
+            lastGroup[0]!.txHash === row.txHash
+          ) {
+            lastGroup.push(row);
+          } else {
+            txGroups.push([row]);
+          }
+        }
+
+        for (const group of txGroups) {
+          const consumed = new Set<number>();
+          for (let i = 0; i < group.length; i++) {
+            if (consumed.has(i)) continue;
+            const row = group[i]!;
+
+            if (row.postEvent !== null) {
+              await stageAndApplyPostRevisionInTx(ctx, {
+                blockHash: row.blockHash,
+                blockNumber: row.blockNumber,
+                blockTimestampSec: row.blockTimestampSec,
+                txHash: row.txHash,
+                txIndex: row.txIndex,
+                logIndex: row.logIndex,
+                communityId: row.postEvent.communityId,
+                postId: row.postEvent.postId,
+                authorId: row.postEvent.authorId,
+                kind: row.postEvent.kind,
+                revision: row.postEvent.revision,
+                configurationRevision: row.postEvent.configurationRevision,
+                manifestUri: row.postEvent.manifestUri,
+                manifestSha256: row.postEvent.manifestSha256,
+              });
+              consumed.add(i);
+              continue;
+            }
+
+            const ev = row.dirEvent;
+            if (ev === null) continue;
+
+            if (ev.eventName === "CommunityRegistered") {
+              const boundIdx = group.findIndex(
+                (other, idx) =>
+                  idx > i &&
+                  !consumed.has(idx) &&
+                  other.dirEvent?.eventName === "CommunityBound" &&
+                  other.dirEvent.communityId === ev.communityId,
+              );
+              insist(boundIdx !== -1, "community_bound_log_missing", "CommunityRegistered lacks paired CommunityBound in same tx", 409);
+              const boundRow = group[boundIdx]!;
+              const boundEv = boundRow.dirEvent as Extract<DecodedDirectoryEvent, { readonly eventName: "CommunityBound" }>;
+              await applyCommunityRegistrationInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                registeredLogIndex: row.logIndex,
+                boundLogIndex: boundRow.logIndex,
+                blockNumber: row.blockNumber,
+                communityId: ev.communityId,
+                communityKey: boundEv.communityKey,
+                installationId: boundEv.installationId,
+              });
+              consumed.add(i);
+              consumed.add(boundIdx);
+            } else if (ev.eventName === "OriginConfigured") {
+              const cfgIdx = group.findIndex(
+                (other, idx) =>
+                  idx > i &&
+                  !consumed.has(idx) &&
+                  other.dirEvent?.eventName === "ConfigurationPublished" &&
+                  other.dirEvent.communityId === ev.communityId &&
+                  other.dirEvent.revision === ev.configurationRevision,
+              );
+              insist(
+                cfgIdx !== -1,
+                "configuration_published_log_missing",
+                "OriginConfigured lacks paired ConfigurationPublished in same tx",
+                409,
+              );
+              const cfgRow = group[cfgIdx]!;
+              const cfgEv = cfgRow.dirEvent as Extract<
+                DecodedDirectoryEvent,
+                { readonly eventName: "ConfigurationPublished" }
+              >;
+              await applyCommunityConfigAndRevocationsInTx(ctx, {
+                blockHash: cfgRow.blockHash,
+                txHash: cfgRow.txHash,
+                logIndex: cfgRow.logIndex,
+                originLogIndex: row.logIndex,
+                blockNumber: cfgRow.blockNumber,
+                communityId: cfgEv.communityId,
+                configRevision: cfgEv.revision,
+                publisher: cfgEv.publisher,
+                controller: cfgEv.controller,
+                originUrl: null,
+                originSha256: ev.originSha256,
+                originRevision: ev.originRevision,
+                controllerRevision: ev.controllerRevision,
+                manifestUri: cfgEv.uri,
+                manifestSha256: cfgEv.sha256Digest,
+                rawManifestBytes: null,
+                validationState: "missing",
+                revocations: [],
+              });
+              consumed.add(i);
+              consumed.add(cfgIdx);
+            } else if (ev.eventName === "ListingChanged") {
+              await applyCommunityListingChangeInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                logIndex: row.logIndex,
+                blockNumber: row.blockNumber,
+                communityId: ev.communityId,
+                listed: ev.listed,
+                listingRevision: ev.revision,
+              });
+              consumed.add(i);
+            } else if (ev.eventName === "Web2ProofsInvalidated") {
+              await applyProofAuthorityInvalidationInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                logIndex: row.logIndex,
+                blockNumber: row.blockNumber,
+                proofType: "web2",
+                verifier: ev.newVerifier,
+                newGeneration: ev.generation,
+                invalidatedAtSec: ev.invalidatedAtSec,
+              });
+              consumed.add(i);
+            } else if (ev.eventName === "HnsProofsInvalidated") {
+              await applyProofAuthorityInvalidationInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                logIndex: row.logIndex,
+                blockNumber: row.blockNumber,
+                proofType: "hns",
+                verifier: ev.newVerifier,
+                newGeneration: ev.generation,
+                invalidatedAtSec: ev.invalidatedAtSec,
+              });
+              consumed.add(i);
+            } else if (ev.eventName === "VerificationRolesChanged") {
+              await applyVerificationRolesChangedInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                logIndex: row.logIndex,
+                blockNumber: row.blockNumber,
+                web2Verifier: ev.web2Verifier,
+                namespaceVerifier: ev.namespaceVerifier,
+              });
+              consumed.add(i);
+            } else if (ev.eventName === "RegistryAdmitted") {
+              await applyRegistryAdmittedInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                logIndex: row.logIndex,
+                blockNumber: row.blockNumber,
+                registry: ev.registry,
+                runtimeCodeHash: ev.runtimeCodeHash,
+                sourceCommit: ev.sourceCommit,
+                abiSha256: ev.abiSha256,
+              });
+              consumed.add(i);
+            } else if (ev.eventName === "Web2Verified") {
+              const genIdx = group.findIndex(
+                (other, idx) =>
+                  idx > i &&
+                  !consumed.has(idx) &&
+                  other.dirEvent?.eventName === "Web2ProofGenerationAccepted" &&
+                  other.dirEvent.communityId === ev.communityId &&
+                  other.dirEvent.verificationRevision === ev.verificationRevision,
+              );
+              insist(genIdx !== -1, "web2_generation_log_missing", "Web2Verified lacks paired Web2ProofGenerationAccepted", 409);
+              const genRow = group[genIdx]!;
+              const genEv = genRow.dirEvent as Extract<
+                DecodedDirectoryEvent,
+                { readonly eventName: "Web2ProofGenerationAccepted" }
+              >;
+              await applyCommunityWeb2VerifiedInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                logIndex: row.logIndex,
+                generationLogIndex: genRow.logIndex,
+                blockNumber: row.blockNumber,
+                communityId: ev.communityId,
+                verificationRevision: ev.verificationRevision,
+                originRevision: ev.originRevision,
+                controllerRevision: ev.controllerRevision,
+                generation: genEv.generation,
+                observedAtSec: ev.observedAtSec,
+                validUntilSec: ev.validUntilSec,
+              });
+              consumed.add(i);
+              consumed.add(genIdx);
+            } else if (ev.eventName === "Web2Revoked") {
+              await applyCommunityWeb2RevokedInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                logIndex: row.logIndex,
+                blockNumber: row.blockNumber,
+                communityId: ev.communityId,
+                verificationRevision: ev.verificationRevision,
+              });
+              consumed.add(i);
+            } else if (ev.eventName === "HnsAttached") {
+              const genIdx = group.findIndex(
+                (other, idx) =>
+                  idx > i &&
+                  !consumed.has(idx) &&
+                  other.dirEvent?.eventName === "HnsProofGenerationAccepted" &&
+                  other.dirEvent.communityId === ev.communityId &&
+                  other.dirEvent.attachmentRevision === ev.attachmentRevision,
+              );
+              insist(genIdx !== -1, "hns_generation_log_missing", "HnsAttached lacks paired HnsProofGenerationAccepted", 409);
+              const genRow = group[genIdx]!;
+              const genEv = genRow.dirEvent as Extract<
+                DecodedDirectoryEvent,
+                { readonly eventName: "HnsProofGenerationAccepted" }
+              >;
+              await applyCommunityHnsAttachedInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                logIndex: row.logIndex,
+                generationLogIndex: genRow.logIndex,
+                blockNumber: row.blockNumber,
+                communityId: ev.communityId,
+                attachmentRevision: ev.attachmentRevision,
+                controllerRevision: ev.controllerRevision,
+                generation: genEv.generation,
+                registry: ev.registry,
+                registryValid: registryValidity.get(ev.registry.toLowerCase()) === true,
+                observedAtSec: ev.observedAtSec,
+                validUntilSec: ev.validUntilSec,
+              });
+              consumed.add(i);
+              consumed.add(genIdx);
+            } else if (ev.eventName === "HnsRevoked") {
+              await applyCommunityHnsRevokedInTx(ctx, {
+                blockHash: row.blockHash,
+                txHash: row.txHash,
+                logIndex: row.logIndex,
+                blockNumber: row.blockNumber,
+                communityId: ev.communityId,
+                attachmentRevision: ev.attachmentRevision,
+              });
+              consumed.add(i);
+            }
+          }
+        }
+
+        await refreshHnsRegistryValidityInTx(ctx, registryValidity);
+      },
+      resolutions,
+    });
+
+    return {
+      status: "synced",
+      scannedBlock: pinnedSafe.number,
+      servedBlock: pinnedSafe.number,
+      servedBlockHash: pinnedSafe.hash,
+      resolvedHolds: pubResult.resolvedCount,
+      usedArchiveFailover,
+    };
+  } catch (error) {
+    if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
+      return { status: "stale_worker" };
+    }
+    const reason = error instanceof AggregateError ? error.code : "publish_safe_state_failed";
+    return await freezeAndReturn(reason);
+  }
+}
+
+/**
+ * Fenced post-rollback recovery step: verifies deployment pins, persisted canonical coverage,
+ * live on-chain state reconciliation at the retained served head (when non-null), and current
+ * HNS registry bytecode validity before clearing freeze_reason under reconciliation_version (Finding 10).
+ */
+export async function reopenFrozenDeploymentAfterRecovery(
+  pool: PgPool,
+  config: AdmittedDeploymentConfig,
+  sources: DualChainSources,
+  options?: {
+    readonly expectedReconciliationVersion?: bigint;
+    readonly directoryCompactAbiJson?: string;
+  },
+): Promise<{ readonly unfrozen: boolean; readonly reconciliationVersion: bigint }> {
+  assertIndependentSources(sources);
+  const directoryCompactAbiJson = options?.directoryCompactAbiJson ?? COMMUNITY_DIRECTORY_V3_COMPACT_ABI_JSON;
+
+  const depRes = await pool.query<{
+    reconciliation_version: string;
+    scanned_block: string | null;
+    scanned_block_hash: Hex | null;
+    served_block: string | null;
+    served_block_hash: Hex | null;
+    freeze_reason: string | null;
+  }>(
+    `SELECT reconciliation_version, scanned_block, scanned_block_hash,
+            served_block, served_block_hash, freeze_reason
+       FROM deployments
+      WHERE deployment_id = $1`,
+    [config.deploymentId],
+  );
+  insist(depRes.rowCount === 1, "deployment_not_found", `Unknown deployment ${config.deploymentId}`, 404);
+  const dep = depRes.rows[0]!;
+  const currentVersion = BigInt(dep.reconciliation_version);
+  if (
+    options?.expectedReconciliationVersion !== undefined &&
+    options.expectedReconciliationVersion !== currentVersion
+  ) {
+    throw new AggregateError("reconciliation_version_mismatch", "Expected reconciliation_version changed before recovery", 409);
+  }
+
+  const [pChainId, sChainId, pGenesis, sGenesis, pSafe, sSafe] = await Promise.all([
+    sources.primary.getChainId(),
+    sources.secondary.getChainId(),
+    sources.primary.getBlockByNumber(0n),
+    sources.secondary.getBlockByNumber(0n),
+    sources.primary.getSafeBlock(),
+    sources.secondary.getSafeBlock(),
+  ]);
+  insist(
+    pChainId === config.chainId &&
+      sChainId === config.chainId &&
+      pGenesis !== null &&
+      sGenesis !== null &&
+      pGenesis.hash === config.genesisHash &&
+      sGenesis.hash === config.genesisHash,
+    "deployment_pin_mismatch",
+    "Chain ID or genesis hash mismatch during recovery",
+    503,
+  );
+
+  const pinTargetNum = pSafe.number < sSafe.number ? pSafe.number : sSafe.number;
+  const pinTarget = (await fetchHeaderChecked(sources, pinTargetNum)).header;
+  await verifyDeploymentPinsWithDualSources(
+    config,
+    sources,
+    pinTarget,
+    pChainId,
+    pGenesis.hash,
+    directoryCompactAbiJson,
+  );
+
+  const registryValidity = new Map<string, boolean>();
+  const regRes = await pool.query<{ registry_address: string; runtime_code_hash: Hex }>(
+    `SELECT registry_address, runtime_code_hash FROM admitted_hns_registries WHERE deployment_id = $1`,
+    [config.deploymentId],
+  );
+  for (const row of regRes.rows) {
+    const codeRes = await readDualChecked(
+      sources,
+      (s) => s.getCode(row.registry_address as Address, pinTarget.number),
+      (a, b) => a === b,
+      "dual_source_code_mismatch",
+      true,
+    );
+    registryValidity.set(
+      row.registry_address.toLowerCase(),
+      codeRes.value !== "0x" && keccak256(codeRes.value).toLowerCase() === row.runtime_code_hash.toLowerCase(),
+    );
+  }
+
+  if (dep.served_block !== null && dep.served_block_hash !== null) {
+    const servedNum = BigInt(dep.served_block);
+    const liveServed = (await fetchHeaderChecked(sources, servedNum)).header;
+    insist(
+      liveServed.hash === dep.served_block_hash,
+      "recovery_served_head_mismatch",
+      "Retained served_block disagrees with live canonical chain",
+      409,
+    );
+    await reconcileProjectedStateAgainstOnChain(pool, config, sources, servedNum, []);
+  }
+
+  return unfreezeDeploymentAfterRecovery(pool, {
     deploymentId: config.deploymentId,
-    expectedReconciliationVersion: expectedVersion,
-    safeBlockNumber: pinnedSafe.number,
-    safeBlockHash: pinnedSafe.hash,
-    applyReduction: async (ctx) => {
-      // Group rows by transaction (blockHash:txHash) while preserving strict canonical order across txs.
-      const txGroups: DecodedRow[][] = [];
-      for (const row of decodedRows) {
-        const lastGroup = txGroups[txGroups.length - 1];
-        if (
-          lastGroup !== undefined &&
-          lastGroup[0]!.blockHash === row.blockHash &&
-          lastGroup[0]!.txHash === row.txHash
-        ) {
-          lastGroup.push(row);
-        } else {
-          txGroups.push([row]);
-        }
-      }
-
-      for (const group of txGroups) {
-        const consumed = new Set<number>();
-        for (let i = 0; i < group.length; i++) {
-          if (consumed.has(i)) continue;
-          const row = group[i]!;
-
-          if (row.postEvent !== null) {
-            await stageAndApplyPostRevisionInTx(ctx, {
-              blockHash: row.blockHash,
-              blockNumber: row.blockNumber,
-              blockTimestampSec: row.blockTimestampSec,
-              txHash: row.txHash,
-              txIndex: row.txIndex,
-              logIndex: row.logIndex,
-              communityId: row.postEvent.communityId,
-              postId: row.postEvent.postId,
-              authorId: row.postEvent.authorId,
-              kind: row.postEvent.kind,
-              revision: row.postEvent.revision,
-              configurationRevision: row.postEvent.configurationRevision,
-              manifestUri: row.postEvent.manifestUri,
-              manifestSha256: row.postEvent.manifestSha256,
-            });
-            consumed.add(i);
-            continue;
-          }
-
-          const ev = row.dirEvent;
-          if (ev === null) continue;
-
-          if (ev.eventName === "CommunityRegistered") {
-            const boundIdx = group.findIndex(
-              (other, idx) =>
-                idx > i &&
-                !consumed.has(idx) &&
-                other.dirEvent?.eventName === "CommunityBound" &&
-                other.dirEvent.communityId === ev.communityId,
-            );
-            insist(boundIdx !== -1, "community_bound_log_missing", "CommunityRegistered lacks paired CommunityBound in same tx", 409);
-            const boundRow = group[boundIdx]!;
-            const boundEv = boundRow.dirEvent as Extract<DecodedDirectoryEvent, { readonly eventName: "CommunityBound" }>;
-            await applyCommunityRegistrationInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              registeredLogIndex: row.logIndex,
-              boundLogIndex: boundRow.logIndex,
-              blockNumber: row.blockNumber,
-              communityId: ev.communityId,
-              communityKey: boundEv.communityKey,
-              installationId: boundEv.installationId,
-            });
-            consumed.add(i);
-            consumed.add(boundIdx);
-          } else if (ev.eventName === "OriginConfigured") {
-            const cfgIdx = group.findIndex(
-              (other, idx) =>
-                idx > i &&
-                !consumed.has(idx) &&
-                other.dirEvent?.eventName === "ConfigurationPublished" &&
-                other.dirEvent.communityId === ev.communityId &&
-                other.dirEvent.revision === ev.configurationRevision,
-            );
-            insist(
-              cfgIdx !== -1,
-              "configuration_published_log_missing",
-              "OriginConfigured lacks paired ConfigurationPublished in same tx",
-              409,
-            );
-            const cfgRow = group[cfgIdx]!;
-            const cfgEv = cfgRow.dirEvent as Extract<
-              DecodedDirectoryEvent,
-              { readonly eventName: "ConfigurationPublished" }
-            >;
-            await applyCommunityConfigAndRevocationsInTx(ctx, {
-              blockHash: cfgRow.blockHash,
-              txHash: cfgRow.txHash,
-              logIndex: cfgRow.logIndex,
-              originLogIndex: row.logIndex,
-              blockNumber: cfgRow.blockNumber,
-              communityId: cfgEv.communityId,
-              configRevision: cfgEv.revision,
-              publisher: cfgEv.publisher,
-              controller: cfgEv.controller,
-              originUrl: null,
-              originSha256: ev.originSha256,
-              originRevision: ev.originRevision,
-              controllerRevision: ev.controllerRevision,
-              manifestUri: cfgEv.uri,
-              manifestSha256: cfgEv.sha256Digest,
-              rawManifestBytes: null,
-              validationState: "missing",
-              revocations: [],
-            });
-            consumed.add(i);
-            consumed.add(cfgIdx);
-          } else if (ev.eventName === "ListingChanged") {
-            await applyCommunityListingChangeInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              logIndex: row.logIndex,
-              blockNumber: row.blockNumber,
-              communityId: ev.communityId,
-              listed: ev.listed,
-              listingRevision: ev.revision,
-            });
-            consumed.add(i);
-          } else if (ev.eventName === "Web2ProofsInvalidated") {
-            await applyProofAuthorityInvalidationInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              logIndex: row.logIndex,
-              blockNumber: row.blockNumber,
-              proofType: "web2",
-              verifier: ev.newVerifier,
-              newGeneration: ev.generation,
-              invalidatedAtSec: ev.invalidatedAtSec,
-            });
-            consumed.add(i);
-          } else if (ev.eventName === "HnsProofsInvalidated") {
-            await applyProofAuthorityInvalidationInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              logIndex: row.logIndex,
-              blockNumber: row.blockNumber,
-              proofType: "hns",
-              verifier: ev.newVerifier,
-              newGeneration: ev.generation,
-              invalidatedAtSec: ev.invalidatedAtSec,
-            });
-            consumed.add(i);
-          } else if (ev.eventName === "VerificationRolesChanged") {
-            await applyVerificationRolesChangedInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              logIndex: row.logIndex,
-              blockNumber: row.blockNumber,
-              web2Verifier: ev.web2Verifier,
-              namespaceVerifier: ev.namespaceVerifier,
-            });
-            consumed.add(i);
-          } else if (ev.eventName === "RegistryAdmitted") {
-            await applyRegistryAdmittedInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              logIndex: row.logIndex,
-              blockNumber: row.blockNumber,
-              registry: ev.registry,
-              runtimeCodeHash: ev.runtimeCodeHash,
-              sourceCommit: ev.sourceCommit,
-              abiSha256: ev.abiSha256,
-            });
-            consumed.add(i);
-          } else if (ev.eventName === "Web2Verified") {
-            const genIdx = group.findIndex(
-              (other, idx) =>
-                idx > i &&
-                !consumed.has(idx) &&
-                other.dirEvent?.eventName === "Web2ProofGenerationAccepted" &&
-                other.dirEvent.communityId === ev.communityId &&
-                other.dirEvent.verificationRevision === ev.verificationRevision,
-            );
-            insist(genIdx !== -1, "web2_generation_log_missing", "Web2Verified lacks paired Web2ProofGenerationAccepted", 409);
-            const genRow = group[genIdx]!;
-            const genEv = genRow.dirEvent as Extract<
-              DecodedDirectoryEvent,
-              { readonly eventName: "Web2ProofGenerationAccepted" }
-            >;
-            await applyCommunityWeb2VerifiedInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              logIndex: row.logIndex,
-              generationLogIndex: genRow.logIndex,
-              blockNumber: row.blockNumber,
-              communityId: ev.communityId,
-              verificationRevision: ev.verificationRevision,
-              originRevision: ev.originRevision,
-              controllerRevision: ev.controllerRevision,
-              generation: genEv.generation,
-              observedAtSec: ev.observedAtSec,
-              validUntilSec: ev.validUntilSec,
-            });
-            consumed.add(i);
-            consumed.add(genIdx);
-          } else if (ev.eventName === "Web2Revoked") {
-            await applyCommunityWeb2RevokedInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              logIndex: row.logIndex,
-              blockNumber: row.blockNumber,
-              communityId: ev.communityId,
-              verificationRevision: ev.verificationRevision,
-            });
-            consumed.add(i);
-          } else if (ev.eventName === "HnsAttached") {
-            const genIdx = group.findIndex(
-              (other, idx) =>
-                idx > i &&
-                !consumed.has(idx) &&
-                other.dirEvent?.eventName === "HnsProofGenerationAccepted" &&
-                other.dirEvent.communityId === ev.communityId &&
-                other.dirEvent.attachmentRevision === ev.attachmentRevision,
-            );
-            insist(genIdx !== -1, "hns_generation_log_missing", "HnsAttached lacks paired HnsProofGenerationAccepted", 409);
-            const genRow = group[genIdx]!;
-            const genEv = genRow.dirEvent as Extract<
-              DecodedDirectoryEvent,
-              { readonly eventName: "HnsProofGenerationAccepted" }
-            >;
-            await applyCommunityHnsAttachedInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              logIndex: row.logIndex,
-              generationLogIndex: genRow.logIndex,
-              blockNumber: row.blockNumber,
-              communityId: ev.communityId,
-              attachmentRevision: ev.attachmentRevision,
-              controllerRevision: ev.controllerRevision,
-              generation: genEv.generation,
-              registry: ev.registry,
-              registryValid: registryValidity.get(ev.registry.toLowerCase()) === true,
-              observedAtSec: ev.observedAtSec,
-              validUntilSec: ev.validUntilSec,
-            });
-            consumed.add(i);
-            consumed.add(genIdx);
-          } else if (ev.eventName === "HnsRevoked") {
-            await applyCommunityHnsRevokedInTx(ctx, {
-              blockHash: row.blockHash,
-              txHash: row.txHash,
-              logIndex: row.logIndex,
-              blockNumber: row.blockNumber,
-              communityId: ev.communityId,
-              attachmentRevision: ev.attachmentRevision,
-            });
-            consumed.add(i);
-          }
-        }
-      }
-
-      // Refresh live HNS registry code validity across all HNS communities at pinnedSafe (SPEC.md:817).
-      await refreshHnsRegistryValidityInTx(ctx, registryValidity);
-    },
-    resolutions,
+    expectedReconciliationVersion: currentVersion,
+    registryValidity,
   });
-
-  return {
-    status: "synced",
-    scannedBlock: pinnedSafe.number,
-    servedBlock: pinnedSafe.number,
-    servedBlockHash: pinnedSafe.hash,
-    resolvedHolds: pubResult.resolvedCount,
-    usedArchiveFailover,
-  };
 }

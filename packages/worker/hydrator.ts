@@ -1,18 +1,21 @@
 // Verifier & IPFS hydrator worker (SPEC.md Sections 2 and 6):
-// - Fetches immutable IPFS config manifests, song manifests/media, and video manifests/media
-//   strictly through the SSRF-hardened egress client against configured IPFS gateways;
-// - Re-verifies SHA-256, byte length, and UnixFS CIDv1 root on EVERY fetch and cache hit;
-// - Authenticates pirate.community-config/4 raw bytes (with optional off-host permanent backup);
-// - Validates song /1../4 manifests + pure-TS 48 kHz MP3 probing;
-// - Validates video /1 manifests (rev 1 public with backing-song check, rev 2 confirmed hide,
-//   suppressing any invalid/unsupported revision with zero fallback);
-// - Commits results exclusively via fenced store writes bound to reconciliation_version.
+// - Race-free content-addressed blob storage (never rewrites verified cache hits;
+//   atomic temp+rename writes on cache miss or repair — Finding 21);
+// - Separates deterministic manifest validation failures from retryable IPFS/backup/DB
+//   errors so operational failures never invalidate valid configs (Finding 15);
+// - Separates immutable video rev 1 verification from live backing-song availability so
+//   transient policy gaps or song repairs recover automatically with zero video fallback (Finding 16);
+// - Fair round-robin scheduling across communities with retry backoff and SPEC line 817
+//   song 'missing' recovery for earlier validated editions (Finding 17);
+// - Separates optional song artwork failures from core song hydration (Finding 19);
+// - Enforces bounded structural JPEG/PNG/WebP/MP4 validation and pixel dimension caps (Finding 20).
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Address, Hex } from "viem";
 import { decodeDirectoryConfigurationPublishedLog } from "../core/deployments.ts";
-import { AggregateError, insist, parseStrictJson, sha256Hex } from "../core/identity.ts";
+import { AggregateError, insist, parseStrictJson } from "../core/identity.ts";
 import {
   MAX_AUDIO_BYTES,
   MAX_AUX_MEDIA_BYTES,
@@ -22,15 +25,17 @@ import {
   MAX_VIDEO_MANIFEST_BYTES,
   parseAndVerifyConfigManifest,
   parseAndVerifySongManifest,
-  parseAndVerifyVideoManifest,
+  parseAndVerifyVideoManifestImmutable,
   probeMp3Audio48k,
   verifyIpfsBytes,
   verifyIpfsUri,
-  type BackingSongFacts,
 } from "../core/manifests.ts";
+import { validateImageBytes, validateMp4Bytes } from "../core/media-probe.ts";
 import {
   commitFencedConfigHydration,
   commitFencedHydration,
+  deferConfigHydrationRetry,
+  deferPostHydrationRetry,
   type PgPool,
   type VerifiedBlobRefInput,
 } from "../db/store.ts";
@@ -42,6 +47,7 @@ export const DEFAULT_IPFS_GATEWAY_ORIGINS = [
 ] as const;
 
 export interface BlobStorageAdapter {
+  pathOf(storageKey: string): string;
   get(storageKey: string): Promise<Uint8Array | null>;
   put(storageKey: string, bytes: Uint8Array): Promise<string>;
 }
@@ -50,6 +56,9 @@ export interface BlobStorageAdapter {
 export function createMemoryBlobStorage(): BlobStorageAdapter {
   const store = new Map<string, Uint8Array>();
   return {
+    pathOf(storageKey) {
+      return `mem://${storageKey}`;
+    },
     async get(storageKey) {
       const hit = store.get(storageKey);
       return hit ? hit.slice() : null;
@@ -61,13 +70,23 @@ export function createMemoryBlobStorage(): BlobStorageAdapter {
   };
 }
 
-/** Local filesystem content-addressed blob storage (two-char shard prefix under rootDir). */
+/**
+ * Local filesystem content-addressed blob storage (two-char shard prefix under rootDir)
+ * publishing new or repaired files atomically via unique temp file + rename (Finding 21).
+ */
 export function createFileBlobStorage(rootDir: string): BlobStorageAdapter {
+  const resolvePath = (storageKey: string): { readonly dir: string; readonly path: string } => {
+    insist(/^0x[0-9a-f]{64}$/.test(storageKey), "invalid_storage_key");
+    const hex = storageKey.slice(2);
+    const dir = join(rootDir, hex.slice(0, 2));
+    return { dir, path: join(dir, hex) };
+  };
   return {
+    pathOf(storageKey) {
+      return resolvePath(storageKey).path;
+    },
     async get(storageKey) {
-      insist(/^0x[0-9a-f]{64}$/.test(storageKey), "invalid_storage_key");
-      const hex = storageKey.slice(2);
-      const path = join(rootDir, hex.slice(0, 2), hex);
+      const { path } = resolvePath(storageKey);
       try {
         const buf = await readFile(path);
         return new Uint8Array(buf);
@@ -77,13 +96,17 @@ export function createFileBlobStorage(rootDir: string): BlobStorageAdapter {
       }
     },
     async put(storageKey, bytes) {
-      insist(/^0x[0-9a-f]{64}$/.test(storageKey), "invalid_storage_key");
-      const hex = storageKey.slice(2);
-      const dir = join(rootDir, hex.slice(0, 2));
-      const path = join(dir, hex);
+      const { dir, path } = resolvePath(storageKey);
       await mkdir(dir, { recursive: true });
-      await writeFile(path, bytes);
-      return path;
+      const tmpPath = `${path}.tmp.${process.pid}.${randomUUID()}`;
+      try {
+        await writeFile(tmpPath, bytes, { flag: "wx" });
+        await rename(tmpPath, path);
+        return path;
+      } catch (error) {
+        await unlink(tmpPath).catch(() => {});
+        throw error;
+      }
     },
   };
 }
@@ -101,7 +124,7 @@ export interface VerifiedFetchedBlob {
 /**
  * Fetches and verifies immutable IPFS content by URI + expected SHA-256 + byte cap.
  * Re-verifies byte length, SHA-256, and UnixFS CIDv1 root identically on cache hits
- * and on gateway downloads (SPEC.md:820).
+ * and on gateway downloads (SPEC.md:820), WITHOUT rewriting verified files on cache hit (Finding 21).
  */
 export async function fetchVerifiedIpfsBlob(input: {
   readonly uri: string;
@@ -119,7 +142,8 @@ export async function fetchVerifiedIpfsBlob(input: {
   const gateways = input.gatewayOrigins ?? DEFAULT_IPFS_GATEWAY_ORIGINS;
   insist(gateways.length > 0, "ipfs_gateways_empty", "At least one IPFS gateway origin required");
 
-  // 1. Check content-addressed cache; ALWAYS re-verify digest + length + CID root on hit!
+  // 1. Check content-addressed cache; ALWAYS re-verify digest + length + CID root on hit,
+  //    and reuse existing verified path without rewriting the file!
   const cached = await input.blobStore.get(storageKey);
   if (cached !== null) {
     try {
@@ -130,18 +154,17 @@ export async function fetchVerifiedIpfsBlob(input: {
         maxBytes: input.maxBytes,
         ...(input.expectedByteLength !== undefined ? { expectedByteLength: input.expectedByteLength } : {}),
       });
-      const storagePath = await input.blobStore.put(storageKey, cached);
       return {
         bytes: cached,
         cid: checked.cid,
         sha256: checked.sha256,
         byteLength: checked.byteLength,
         storageKey,
-        storagePath,
+        storagePath: input.blobStore.pathOf(storageKey),
         fromCache: true,
       };
     } catch {
-      // Corrupt cache entry is never trusted; fall through to gateways.
+      // Corrupt cache entry is never trusted; fall through to gateways and atomically replace.
     }
   }
 
@@ -195,18 +218,6 @@ export type ConfigBackupSink = (entry: {
   readonly rawBytes: Uint8Array;
 }) => Promise<void>;
 
-function isJpegBytes(bytes: Uint8Array): boolean {
-  return bytes.byteLength >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-}
-
-function mayBeMp4Bytes(bytes: Uint8Array): boolean {
-  if (bytes.byteLength < 8) return false;
-  const head = new TextDecoder("latin1").decode(bytes.subarray(0, Math.min(bytes.byteLength, 64 * 1024)));
-  const tailStart = Math.max(0, bytes.byteLength - 64 * 1024);
-  const tail = new TextDecoder("latin1").decode(bytes.subarray(tailStart));
-  return head.includes("ftyp") || head.includes("moov") || head.includes("moof") || tail.includes("moov");
-}
-
 export interface HydrateConfigsResult {
   readonly hydrated: number;
   readonly invalid: number;
@@ -214,11 +225,11 @@ export interface HydrateConfigsResult {
 }
 
 /**
- * Bounded per-community config manifest hydrator:
- * Fetches missing config_revisions raw bytes from IPFS, authenticates pirate.community-config/4
- * against the canonical ConfigurationPublished log and OriginConfigured digest, replicates raw
- * bytes to the optional off-host backup sink, stores permanent blob_refs, and commits fenced
- * via commitFencedConfigHydration.
+ * Fair round-robin per-community config manifest hydrator (Findings 15, 17, 18):
+ * - Selects ready missing config revisions (retry_after_ms <= nowMs) rotating fairly
+ *   across communities (rn ASC, last_hydration_attempt_at ASC NULLS FIRST, community_id ASC);
+ * - Separates deterministic parseAndVerifyConfigManifest failures (validationState='invalid')
+ *   from transient IPFS, off-host backup, or DB failures (deferConfigHydrationRetry).
  */
 export async function hydratePendingConfigRevisions(
   pool: PgPool,
@@ -230,8 +241,13 @@ export async function hydratePendingConfigRevisions(
     readonly backupConfigManifest?: ConfigBackupSink;
     readonly maxPerCommunity?: number;
     readonly limit?: number;
+    readonly nowMs?: number;
+    readonly retryBackoffMs?: number;
   },
 ): Promise<HydrateConfigsResult> {
+  const nowMs = input.nowMs ?? Date.now();
+  const retryBackoffMs = input.retryBackoffMs ?? 15_000;
+
   const depRes = await pool.query<{
     chain_id: string;
     directory_address: Address;
@@ -287,6 +303,7 @@ export async function hydratePendingConfigRevisions(
               cr.origin_sha256,
               cr.manifest_uri,
               cr.manifest_sha256,
+              cr.last_hydration_attempt_at,
               rl.topic0,
               rl.topics_json,
               rl.data_hex,
@@ -305,15 +322,16 @@ export async function hydratePendingConfigRevisions(
           AND rl.canonical = TRUE
         WHERE cr.deployment_id = $1
           AND cr.validation_state = 'missing'
+          AND cr.retry_after_ms <= $5
      )
      SELECT community_id, community_key, installation_id, config_revision,
             block_number, block_hash, tx_hash, log_index, publisher, controller,
             origin_sha256, manifest_uri, manifest_sha256, topic0, topics_json, data_hex
        FROM ranked
       WHERE rn <= $3
-      ORDER BY community_id ASC, config_revision::numeric ASC
+      ORDER BY rn ASC, last_hydration_attempt_at ASC NULLS FIRST, community_id ASC, config_revision::numeric ASC
       LIMIT $4`,
-    [input.deploymentId, dep.directory_address, maxPerCommunity, limit],
+    [input.deploymentId, dep.directory_address, maxPerCommunity, limit, nowMs],
   );
 
   let hydrated = 0;
@@ -321,6 +339,7 @@ export async function hydratePendingConfigRevisions(
   let deferred = 0;
 
   for (const row of pendingRes.rows) {
+    const cfgRev = BigInt(row.config_revision);
     let fetched: VerifiedFetchedBlob;
     try {
       fetched = await fetchVerifiedIpfsBlob({
@@ -332,6 +351,13 @@ export async function hydratePendingConfigRevisions(
         ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
       });
     } catch {
+      await deferConfigHydrationRetry(pool, {
+        deploymentId: input.deploymentId,
+        communityId: row.community_id,
+        configRevision: cfgRev,
+        retryAfterMs: nowMs + retryBackoffMs,
+        lastError: "public_ipfs_unavailable",
+      }).catch(() => {});
       deferred++;
       continue;
     }
@@ -342,15 +368,18 @@ export async function hydratePendingConfigRevisions(
       dataHex: row.data_hex,
     });
 
+    // Deterministic validation ONLY (strictly isolated from backup and DB writes — Finding 15).
+    let verified;
+    let parsedJson: Record<string, unknown>;
     try {
-      const verified = parseAndVerifyConfigManifest(fetched.bytes, {
+      verified = parseAndVerifyConfigManifest(fetched.bytes, {
         chainId,
         directoryAddress: dep.directory_address,
         postsAddress: dep.posts_address,
         communityId: row.community_id,
         communityKey: row.community_key,
         installationId: row.installation_id,
-        configRevision: BigInt(row.config_revision),
+        configRevision: cfgRev,
         controller: decodedLog.controller,
         publisher: decodedLog.publisher,
         operatorPayments: decodedLog.operatorPayments,
@@ -359,22 +388,54 @@ export async function hydratePendingConfigRevisions(
         manifestSha256: row.manifest_sha256,
         eventBlockNumber: BigInt(row.block_number),
       });
+      parsedJson = parseStrictJson(verified.rawCanonicalJson, MAX_CONFIG_MANIFEST_BYTES) as Record<
+        string,
+        unknown
+      >;
+    } catch {
+      const invRes = await commitFencedConfigHydration(pool, {
+        deploymentId: input.deploymentId,
+        expectedReconciliationVersion: fenceVersion,
+        expectedBlockHash: row.block_hash,
+        expectedTxHash: row.tx_hash,
+        expectedLogIndex: row.log_index,
+        communityId: row.community_id,
+        configRevision: cfgRev,
+        rawManifestBytes: fetched.bytes,
+        validationState: "invalid",
+        revocations: [],
+      });
+      if (invRes.applied) invalid++;
+      else deferred++;
+      continue;
+    }
 
-      if (input.backupConfigManifest) {
+    // Off-host permanent backup is operational: transient failure defers without invalidating!
+    if (input.backupConfigManifest) {
+      try {
         await input.backupConfigManifest({
           deploymentId: input.deploymentId,
           communityId: row.community_id,
-          configRevision: BigInt(row.config_revision),
+          configRevision: cfgRev,
           manifestSha256: row.manifest_sha256,
           cid: fetched.cid,
           rawBytes: fetched.bytes,
         });
+      } catch {
+        await deferConfigHydrationRetry(pool, {
+          deploymentId: input.deploymentId,
+          communityId: row.community_id,
+          configRevision: cfgRev,
+          retryAfterMs: nowMs + retryBackoffMs,
+          lastError: "config_backup_unavailable",
+        }).catch(() => {});
+        deferred++;
+        continue;
       }
+    }
 
-      const parsedJson = parseStrictJson(verified.rawCanonicalJson, MAX_CONFIG_MANIFEST_BYTES) as Record<
-        string,
-        unknown
-      >;
+    // Fenced positive commit is operational: transient DB failure defers without invalidating!
+    try {
       const commitRes = await commitFencedConfigHydration(pool, {
         deploymentId: input.deploymentId,
         expectedReconciliationVersion: fenceVersion,
@@ -382,7 +443,7 @@ export async function hydratePendingConfigRevisions(
         expectedTxHash: row.tx_hash,
         expectedLogIndex: row.log_index,
         communityId: row.community_id,
-        configRevision: BigInt(row.config_revision),
+        configRevision: cfgRev,
         originUrl: verified.app.origin,
         rawManifestBytes: fetched.bytes,
         parsedManifestJson: parsedJson,
@@ -394,7 +455,7 @@ export async function hydratePendingConfigRevisions(
         blob: {
           ownerKind: "config",
           ownerId: row.community_id,
-          ownerRev: BigInt(row.config_revision),
+          ownerRev: cfgRev,
           storageKey: fetched.storageKey,
           sha256: fetched.sha256,
           cid: fetched.cid,
@@ -406,21 +467,24 @@ export async function hydratePendingConfigRevisions(
       });
       if (commitRes.applied) hydrated++;
       else deferred++;
-    } catch {
-      const invRes = await commitFencedConfigHydration(pool, {
-        deploymentId: input.deploymentId,
-        expectedReconciliationVersion: fenceVersion,
-        expectedBlockHash: row.block_hash,
-        expectedTxHash: row.tx_hash,
-        expectedLogIndex: row.log_index,
-        communityId: row.community_id,
-        configRevision: BigInt(row.config_revision),
-        rawManifestBytes: fetched.bytes,
-        validationState: "invalid",
-        revocations: [],
-      });
-      if (invRes.applied) invalid++;
-      else deferred++;
+    } catch (error) {
+      if (
+        error instanceof AggregateError &&
+        (error.code === "conflicting_config_revocations" ||
+          error.code === "non_cumulative_publisher_revocations" ||
+          error.code === "invalid_publisher_revocation")
+      ) {
+        deferred++;
+      } else {
+        await deferConfigHydrationRetry(pool, {
+          deploymentId: input.deploymentId,
+          communityId: row.community_id,
+          configRevision: cfgRev,
+          retryAfterMs: nowMs + retryBackoffMs,
+          lastError: "config_commit_transient_error",
+        }).catch(() => {});
+        deferred++;
+      }
     }
   }
 
@@ -466,11 +530,16 @@ function extractIssuingPolicy(parsedConfig: unknown): {
 }
 
 /**
- * Bounded per-community post manifest & media hydrator (songs first, then videos):
- * - Songs: validates /1../4 against issuing config policy, verifies audio/lyrics/artwork IPFS
- *   blobs, probes MP3 into normalized 48 kHz samples, and commits fenced with blob_refs.
- * - Videos: revision > 2 suppresses immediately; revision 2 validates exact hidden manifest;
- *   revision 1 validates public manifest + backing song bounds + video/mp4 IPFS blob.
+ * Fair round-robin per-community post manifest & media hydrator (Findings 16, 17, 19, 20):
+ * - Songs: validates /1../4 against issuing config policy, verifies audio & optional lyrics
+ *   IPFS blobs, probes MP3 into 48 kHz samples; optional IPFS artwork failure NEVER blocks
+ *   or invalidates the song (local covers are fetched separately via pollSongArtwork);
+ *   unavailable newest song bytes mark 'missing' with retry backoff so SPEC line 817 can
+ *   select an earlier validated edition while continuing to retry.
+ * - Videos: rev > 2 suppresses immediately; rev 2 validates exact hidden manifest;
+ *   rev 1 validates immutable video manifest + structural MP4 container + dimensions and
+ *   commits 'ok' with full backing-song reference + clip bounds so live recomputePostEditionSelectionInTx
+ *   evaluates transient backing-song availability and recovers cleanly on policy repair!
  */
 export async function hydratePendingPostRevisions(
   pool: PgPool,
@@ -481,8 +550,13 @@ export async function hydratePendingPostRevisions(
     readonly gatewayOrigins?: readonly string[];
     readonly maxPerCommunity?: number;
     readonly limit?: number;
+    readonly nowMs?: number;
+    readonly retryBackoffMs?: number;
   },
 ): Promise<HydratePostsResult> {
+  const nowMs = input.nowMs ?? Date.now();
+  const retryBackoffMs = input.retryBackoffMs ?? 15_000;
+
   const depRes = await pool.query<{
     chain_id: string;
     posts_address: Address;
@@ -532,6 +606,7 @@ export async function hydratePendingPostRevisions(
               pr.log_index,
               pr.manifest_uri,
               pr.manifest_sha256,
+              pr.last_hydration_attempt_at,
               cr.validation_state AS cfg_validation_state,
               cr.parsed_manifest_json AS cfg_parsed_json,
               ROW_NUMBER() OVER (
@@ -553,16 +628,19 @@ export async function hydratePendingPostRevisions(
           AND bh.block_number = pr.block_number
           AND bh.canonical = TRUE
         WHERE pr.deployment_id = $1
-          AND pr.hydration_state = 'pending'
+          AND pr.hydration_state IN ('pending', 'missing')
+          AND pr.retry_after_ms <= $4
+          AND (p.kind = 'video' OR cr.validation_state = 'ok')
      )
      SELECT community_id, post_id, author_id, kind, revision, config_revision,
             block_hash, tx_hash, log_index, manifest_uri, manifest_sha256,
             cfg_validation_state, cfg_parsed_json
        FROM ranked
       WHERE rn <= $2
-      ORDER BY CASE WHEN kind = 'song' THEN 0 ELSE 1 END, community_id ASC, revision::numeric ASC
+      ORDER BY rn ASC, CASE WHEN kind = 'song' THEN 0 ELSE 1 END,
+               last_hydration_attempt_at ASC NULLS FIRST, community_id ASC, revision::numeric ASC
       LIMIT $3`,
-    [input.deploymentId, maxPerCommunity, limit],
+    [input.deploymentId, maxPerCommunity, limit, nowMs],
   );
 
   let hydrated = 0;
@@ -576,14 +654,48 @@ export async function hydratePendingPostRevisions(
 
     if (row.kind === "song") {
       if (row.cfg_validation_state !== "ok") {
+        await deferPostHydrationRetry(pool, {
+          deploymentId: input.deploymentId,
+          communityId: row.community_id,
+          postId: row.post_id,
+          revision: rev,
+          retryAfterMs: nowMs + retryBackoffMs,
+          lastError: "issuing_config_pending",
+        }).catch(() => {});
         deferred++;
         continue;
       }
       const issuingPolicy = extractIssuingPolicy(row.cfg_parsed_json);
       if (issuingPolicy === null) {
+        await deferPostHydrationRetry(pool, {
+          deploymentId: input.deploymentId,
+          communityId: row.community_id,
+          postId: row.post_id,
+          revision: rev,
+          retryAfterMs: nowMs + retryBackoffMs,
+          lastError: "issuing_config_policy_missing",
+        }).catch(() => {});
         deferred++;
         continue;
       }
+
+      const markSongMissing = async (reason: string) => {
+        await commitFencedHydration(pool, {
+          deploymentId: input.deploymentId,
+          expectedReconciliationVersion: fenceVersion,
+          expectedBlockHash: row.block_hash,
+          expectedTxHash: row.tx_hash,
+          expectedLogIndex: row.log_index,
+          communityId: row.community_id,
+          postId: row.post_id,
+          revision: rev,
+          hydrationState: "missing",
+          hydrationReason: reason,
+          retryAfterMs: nowMs + retryBackoffMs,
+        }).catch(() => {});
+        deferred++;
+      };
+
       let manifestBlob: VerifiedFetchedBlob;
       try {
         manifestBlob = await fetchVerifiedIpfsBlob({
@@ -595,7 +707,7 @@ export async function hydratePendingPostRevisions(
           ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
         });
       } catch {
-        deferred++;
+        await markSongMissing("song_manifest_unavailable");
         continue;
       }
 
@@ -632,7 +744,6 @@ export async function hydratePendingPostRevisions(
         continue;
       }
 
-      // Fetch and verify audio (+ optional lyrics and artwork) through IPFS gateways.
       const blobs: VerifiedBlobRefInput[] = [
         {
           ownerKind: "post_manifest",
@@ -659,7 +770,7 @@ export async function hydratePendingPostRevisions(
           ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
         });
       } catch {
-        deferred++;
+        await markSongMissing("song_audio_unavailable");
         continue;
       }
 
@@ -698,11 +809,10 @@ export async function hydratePendingPostRevisions(
         storagePath: audioBlob.storagePath,
       });
 
-      let auxFailedTransient = false;
-      let auxInvalidReason: string | null = null;
       if (songManifest.lyrics !== null) {
+        let lyricsBlob: VerifiedFetchedBlob;
         try {
-          const lyricsBlob = await fetchVerifiedIpfsBlob({
+          lyricsBlob = await fetchVerifiedIpfsBlob({
             uri: songManifest.lyrics.uri,
             expectedSha256: songManifest.lyrics.sha256,
             maxBytes: MAX_AUX_MEDIA_BYTES,
@@ -711,29 +821,45 @@ export async function hydratePendingPostRevisions(
             blobStore: input.blobStore,
             ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
           });
-          try {
-            parseStrictJson(lyricsBlob.bytes, MAX_AUX_MEDIA_BYTES);
-          } catch {
-            auxInvalidReason = "lyrics_json_invalid";
-          }
-          if (auxInvalidReason === null) {
-            blobs.push({
-              ownerKind: "lyrics",
-              ownerId: row.post_id,
-              ownerRev: rev,
-              storageKey: lyricsBlob.storageKey,
-              sha256: lyricsBlob.sha256,
-              cid: lyricsBlob.cid,
-              mediaType: "application/json",
-              byteLength: lyricsBlob.byteLength,
-              storagePath: lyricsBlob.storagePath,
-            });
-          }
         } catch {
-          auxFailedTransient = true;
+          await markSongMissing("song_lyrics_unavailable");
+          continue;
         }
+        try {
+          parseStrictJson(lyricsBlob.bytes, MAX_AUX_MEDIA_BYTES);
+        } catch {
+          const res = await commitFencedHydration(pool, {
+            deploymentId: input.deploymentId,
+            expectedReconciliationVersion: fenceVersion,
+            expectedBlockHash: row.block_hash,
+            expectedTxHash: row.tx_hash,
+            expectedLogIndex: row.log_index,
+            communityId: row.community_id,
+            postId: row.post_id,
+            revision: rev,
+            hydrationState: "invalid",
+            hydrationReason: "lyrics_json_invalid",
+          });
+          if (res.applied) invalidOrSuppressed++;
+          else deferred++;
+          continue;
+        }
+        blobs.push({
+          ownerKind: "lyrics",
+          ownerId: row.post_id,
+          ownerRev: rev,
+          storageKey: lyricsBlob.storageKey,
+          sha256: lyricsBlob.sha256,
+          cid: lyricsBlob.cid,
+          mediaType: "application/json",
+          byteLength: lyricsBlob.byteLength,
+          storagePath: lyricsBlob.storagePath,
+        });
       }
-      if (!auxFailedTransient && auxInvalidReason === null && songManifest.artwork !== null) {
+
+      // Optional embedded IPFS artwork (/1../2): unavailable or corrupt optional cover NEVER
+      // blocks or invalidates the core song; omit unverified artwork cleanly (Finding 19 & 20).
+      if (songManifest.artwork !== null) {
         try {
           const artBlob = await fetchVerifiedIpfsBlob({
             uri: songManifest.artwork.uri,
@@ -744,46 +870,21 @@ export async function hydratePendingPostRevisions(
             blobStore: input.blobStore,
             ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
           });
-          if (!isJpegBytes(artBlob.bytes)) {
-            auxInvalidReason = "artwork_not_jpeg";
-          } else {
-            blobs.push({
-              ownerKind: "artwork",
-              ownerId: row.post_id,
-              ownerRev: rev,
-              storageKey: artBlob.storageKey,
-              sha256: artBlob.sha256,
-              cid: artBlob.cid,
-              mediaType: "image/jpeg",
-              byteLength: artBlob.byteLength,
-              storagePath: artBlob.storagePath,
-            });
-          }
+          validateImageBytes(artBlob.bytes, { allowedTypes: ["image/jpeg"] });
+          blobs.push({
+            ownerKind: "artwork",
+            ownerId: row.post_id,
+            ownerRev: rev,
+            storageKey: artBlob.storageKey,
+            sha256: artBlob.sha256,
+            cid: artBlob.cid,
+            mediaType: "image/jpeg",
+            byteLength: artBlob.byteLength,
+            storagePath: artBlob.storagePath,
+          });
         } catch {
-          auxFailedTransient = true;
+          // Omit unavailable/invalid optional artwork; core song still hydrates cleanly.
         }
-      }
-
-      if (auxFailedTransient) {
-        deferred++;
-        continue;
-      }
-      if (auxInvalidReason !== null) {
-        const res = await commitFencedHydration(pool, {
-          deploymentId: input.deploymentId,
-          expectedReconciliationVersion: fenceVersion,
-          expectedBlockHash: row.block_hash,
-          expectedTxHash: row.tx_hash,
-          expectedLogIndex: row.log_index,
-          communityId: row.community_id,
-          postId: row.post_id,
-          revision: rev,
-          hydrationState: "invalid",
-          hydrationReason: auxInvalidReason,
-        });
-        if (res.applied) invalidOrSuppressed++;
-        else deferred++;
-        continue;
       }
 
       const committed = await commitFencedHydration(pool, {
@@ -812,7 +913,7 @@ export async function hydratePendingPostRevisions(
       continue;
     }
 
-    // Video hydration path
+    // Video hydration path (Finding 16 & 20):
     if (rev > 2n) {
       const supRes = await commitFencedHydration(pool, {
         deploymentId: input.deploymentId,
@@ -842,124 +943,31 @@ export async function hydratePendingPostRevisions(
         ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
       });
     } catch {
+      await deferPostHydrationRetry(pool, {
+        deploymentId: input.deploymentId,
+        communityId: row.community_id,
+        postId: row.post_id,
+        revision: rev,
+        retryAfterMs: nowMs + retryBackoffMs,
+        lastError: "video_manifest_unavailable",
+      }).catch(() => {});
       deferred++;
       continue;
     }
 
-    let backingFacts: BackingSongFacts | null = null;
-    let parsedSongPostId: Hex | null = null;
-    let parsedSongRev: bigint | null = null;
-    let parsedSongManifestSha: Hex | null = null;
-    let parsedSongAudioSha: Hex | null = null;
+    const immutableVerdict = parseAndVerifyVideoManifestImmutable(videoManifestBlob.bytes, {
+      chainId,
+      postsContract: dep.posts_address,
+      communityId: row.community_id,
+      postId: row.post_id,
+      authorId: row.author_id,
+      revision: rev,
+      configurationRevision: cfgRev,
+      manifestSha256: row.manifest_sha256,
+      manifestUri: row.manifest_uri,
+    });
 
-    if (rev === 1n) {
-      try {
-        const preliminary = parseStrictJson(videoManifestBlob.bytes, MAX_VIDEO_MANIFEST_BYTES) as Record<
-          string,
-          unknown
-        >;
-        const sObj = preliminary.song as Record<string, unknown> | undefined;
-        if (
-          sObj &&
-          typeof sObj.postId === "string" &&
-          /^0x[0-9a-f]{64}$/.test(sObj.postId) &&
-          typeof sObj.revision === "number" &&
-          Number.isSafeInteger(sObj.revision) &&
-          sObj.revision >= 1 &&
-          typeof sObj.manifestSha256 === "string" &&
-          /^0x[0-9a-f]{64}$/.test(sObj.manifestSha256) &&
-          typeof sObj.audioSha256 === "string" &&
-          /^0x[0-9a-f]{64}$/.test(sObj.audioSha256)
-        ) {
-          parsedSongPostId = sObj.postId as Hex;
-          parsedSongRev = BigInt(sObj.revision);
-          parsedSongManifestSha = sObj.manifestSha256 as Hex;
-          parsedSongAudioSha = sObj.audioSha256 as Hex;
-
-          const bsRes = await pool.query<{
-            displayed_rev: string | null;
-            manifest_sha256: Hex;
-            rating: string | null;
-            allows_derivatives: boolean | null;
-            audio_duration_samples_48k: string | null;
-            hydration_state: string;
-            quarantined: boolean;
-            audio_sha256: Hex | null;
-          }>(
-            `SELECT p.displayed_rev::text AS displayed_rev,
-                    pr.manifest_sha256,
-                    pr.rating,
-                    pr.allows_derivatives,
-                    pr.audio_duration_samples_48k::text AS audio_duration_samples_48k,
-                    pr.hydration_state,
-                    pr.quarantined,
-                    (
-                      SELECT br.sha256 FROM blob_refs br
-                       WHERE br.deployment_id = pr.deployment_id
-                         AND br.community_id = pr.community_id
-                         AND br.owner_kind = 'audio'
-                         AND br.owner_id = pr.post_id
-                         AND br.owner_rev = pr.revision
-                       LIMIT 1
-                    ) AS audio_sha256
-               FROM posts p
-               JOIN post_revisions pr
-                 ON pr.deployment_id = p.deployment_id
-                AND pr.community_id = p.community_id
-                AND pr.post_id = p.post_id
-                AND pr.revision = $4::numeric
-              WHERE p.deployment_id = $1
-                AND p.community_id = $2
-                AND p.post_id = $3
-                AND p.kind = 'song'`,
-            [input.deploymentId, row.community_id, parsedSongPostId, parsedSongRev.toString()],
-          );
-          if (bsRes.rowCount === 1) {
-            const bs = bsRes.rows[0]!;
-            // Wait if backing song is still pending hydration (do not falsely suppress before song hydrates).
-            if (bs.hydration_state === "pending") {
-              deferred++;
-              continue;
-            }
-            if (bs.audio_sha256 !== null && bs.displayed_rev === parsedSongRev.toString()) {
-              backingFacts = {
-                communityId: row.community_id,
-                postId: parsedSongPostId,
-                revision: parsedSongRev,
-                manifestSha256: bs.manifest_sha256,
-                audioSha256: bs.audio_sha256,
-                rating: bs.rating,
-                allowsDerivatives: bs.allows_derivatives,
-                durationSamples48k:
-                  bs.audio_duration_samples_48k !== null ? Number(bs.audio_duration_samples_48k) : null,
-                hydrationState: bs.hydration_state,
-                quarantined: bs.quarantined,
-              };
-            }
-          }
-        }
-      } catch {
-        // Malformed JSON falls through to parseAndVerifyVideoManifest which suppresses as video_manifest_invalid.
-      }
-    }
-
-    const verdict = parseAndVerifyVideoManifest(
-      videoManifestBlob.bytes,
-      {
-        chainId,
-        postsContract: dep.posts_address,
-        communityId: row.community_id,
-        postId: row.post_id,
-        authorId: row.author_id,
-        revision: rev,
-        configurationRevision: cfgRev,
-        manifestSha256: row.manifest_sha256,
-        manifestUri: row.manifest_uri,
-      },
-      backingFacts,
-    );
-
-    if (verdict.kind === "hidden") {
+    if (immutableVerdict.kind === "hidden") {
       const hiddenRes = await commitFencedHydration(pool, {
         deploymentId: input.deploymentId,
         expectedReconciliationVersion: fenceVersion,
@@ -983,7 +991,7 @@ export async function hydratePendingPostRevisions(
       continue;
     }
 
-    if (verdict.kind === "suppressed") {
+    if (immutableVerdict.kind === "suppressed") {
       const supRes = await commitFencedHydration(pool, {
         deploymentId: input.deploymentId,
         expectedReconciliationVersion: fenceVersion,
@@ -994,35 +1002,42 @@ export async function hydratePendingPostRevisions(
         postId: row.post_id,
         revision: rev,
         hydrationState: "suppressed",
-        hydrationReason: verdict.reason,
-        backingSongPostId: parsedSongPostId,
-        backingSongRev: parsedSongRev,
-        backingSongManifestSha256: parsedSongManifestSha,
-        backingAudioSha256: parsedSongAudioSha,
+        hydrationReason: immutableVerdict.reason,
       });
       if (supRes.applied) invalidOrSuppressed++;
       else deferred++;
       continue;
     }
 
-    // Verified public revision 1 video: fetch and verify the MP4 blob!
+    // Verified immutable revision 1 video: fetch and structurally validate MP4 container + dimensions!
     let mp4Blob: VerifiedFetchedBlob;
     try {
       mp4Blob = await fetchVerifiedIpfsBlob({
-        uri: verdict.manifest.video.uri,
-        expectedSha256: verdict.manifest.video.sha256,
+        uri: immutableVerdict.manifest.video.uri,
+        expectedSha256: immutableVerdict.manifest.video.sha256,
         maxBytes: MAX_VIDEO_BYTES,
-        expectedByteLength: verdict.manifest.video.byteLength,
+        expectedByteLength: immutableVerdict.manifest.video.byteLength,
         egress: input.egress,
         blobStore: input.blobStore,
         ...(input.gatewayOrigins !== undefined ? { gatewayOrigins: input.gatewayOrigins } : {}),
       });
     } catch {
+      await deferPostHydrationRetry(pool, {
+        deploymentId: input.deploymentId,
+        communityId: row.community_id,
+        postId: row.post_id,
+        revision: rev,
+        retryAfterMs: nowMs + retryBackoffMs,
+        lastError: "video_mp4_unavailable",
+      }).catch(() => {});
       deferred++;
       continue;
     }
 
-    if (!mayBeMp4Bytes(mp4Blob.bytes)) {
+    try {
+      validateMp4Bytes(mp4Blob.bytes);
+    } catch (err) {
+      const reason = err instanceof AggregateError ? err.code : "video_mp4_container_invalid";
       const invRes = await commitFencedHydration(pool, {
         deploymentId: input.deploymentId,
         expectedReconciliationVersion: fenceVersion,
@@ -1033,13 +1048,16 @@ export async function hydratePendingPostRevisions(
         postId: row.post_id,
         revision: rev,
         hydrationState: "suppressed",
-        hydrationReason: "video_mp4_container_invalid",
+        hydrationReason: reason,
       });
       if (invRes.applied) invalidOrSuppressed++;
       else deferred++;
       continue;
     }
 
+    // Persist verified immutable video revision with complete backing-song reference & clip bounds.
+    // Live visibility (posts.displayed_rev) is evaluated dynamically by recomputePostEditionSelectionInTx
+    // against live backing-song state, so transient policy gaps suppress and recover cleanly (Finding 16)!
     const okRes = await commitFencedHydration(pool, {
       deploymentId: input.deploymentId,
       expectedReconciliationVersion: fenceVersion,
@@ -1053,11 +1071,13 @@ export async function hydratePendingPostRevisions(
       hydrationReason: null,
       schemaName: "pirate.community-video/1",
       rawManifestBytes: Buffer.from(videoManifestBlob.bytes),
-      parsedManifestJson: verdict.manifest.parsedJson,
-      backingSongPostId: verdict.manifest.song.postId,
-      backingSongRev: verdict.manifest.song.revision,
-      backingSongManifestSha256: verdict.manifest.song.manifestSha256,
-      backingAudioSha256: verdict.manifest.song.audioSha256,
+      parsedManifestJson: immutableVerdict.manifest.parsedJson,
+      backingSongPostId: immutableVerdict.manifest.song.postId,
+      backingSongRev: immutableVerdict.manifest.song.revision,
+      backingSongManifestSha256: immutableVerdict.manifest.song.manifestSha256,
+      backingAudioSha256: immutableVerdict.manifest.song.audioSha256,
+      backingStartSample: immutableVerdict.manifest.song.startSample,
+      backingDurationSamples: immutableVerdict.manifest.song.durationSamples,
       blobs: [
         {
           ownerKind: "post_manifest",

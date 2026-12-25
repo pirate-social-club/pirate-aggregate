@@ -18,6 +18,7 @@ import {
   requireBytes32,
   requireHexAddress,
 } from "./identity.ts";
+export { COMMUNITY_DIRECTORY_V3_COMPACT_ABI_JSON } from "./directory-v3-abi.ts";
 
 const COMMUNITY_DOMAIN: Hex = keccak256(toBytes("pirate.community/2"));
 const ZERO_BYTES32: Hex =
@@ -315,6 +316,156 @@ export const COMMUNITY_DIRECTORY_V3_ABI = [
       },
     ],
   },
+  {
+    type: "function",
+    name: "getCommunity",
+    stateMutability: "view",
+    inputs: [{ name: "communityId", type: "bytes32" }],
+    outputs: [
+      {
+        name: "",
+        type: "tuple",
+        components: [
+          { name: "registry", type: "address" },
+          { name: "tldHash", type: "bytes32" },
+          { name: "configurationRevision", type: "uint64" },
+          {
+            name: "configuration",
+            type: "tuple",
+            components: [
+              { name: "controller", type: "address" },
+              { name: "publisher", type: "address" },
+              { name: "operatorPayments", type: "address" },
+              { name: "learningRecords", type: "address" },
+              { name: "sha256Digest", type: "bytes32" },
+              { name: "uri", type: "string" },
+            ],
+          },
+          { name: "verificationRevision", type: "uint64" },
+          {
+            name: "verification",
+            type: "tuple",
+            components: [
+              { name: "configurationRevision", type: "uint64" },
+              { name: "hnsHeight", type: "uint64" },
+              { name: "hnsBlockHash", type: "bytes32" },
+              { name: "observedAt", type: "uint64" },
+              { name: "validUntil", type: "uint64" },
+              { name: "evidenceSha256", type: "bytes32" },
+            ],
+          },
+          { name: "listingRevision", type: "uint64" },
+          { name: "listed", type: "bool" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "function",
+    name: "getBinding",
+    stateMutability: "view",
+    inputs: [{ name: "id", type: "bytes32" }],
+    outputs: [
+      {
+        name: "",
+        type: "tuple",
+        components: [
+          { name: "communityKey", type: "bytes32" },
+          { name: "installationId", type: "bytes32" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "function",
+    name: "getOrigin",
+    stateMutability: "view",
+    inputs: [{ name: "id", type: "bytes32" }],
+    outputs: [
+      {
+        name: "",
+        type: "tuple",
+        components: [
+          { name: "sha256Digest", type: "bytes32" },
+          { name: "revision", type: "uint64" },
+          { name: "controllerRevision", type: "uint64" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "function",
+    name: "getWeb2Verification",
+    stateMutability: "view",
+    inputs: [{ name: "id", type: "bytes32" }],
+    outputs: [
+      { name: "", type: "uint64" },
+      {
+        name: "",
+        type: "tuple",
+        components: [
+          { name: "originRevision", type: "uint64" },
+          { name: "controllerRevision", type: "uint64" },
+          { name: "observedAt", type: "uint64" },
+          { name: "validUntil", type: "uint64" },
+          { name: "evidenceSha256", type: "bytes32" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "function",
+    name: "getWeb2ProofGeneration",
+    stateMutability: "view",
+    inputs: [{ name: "id", type: "bytes32" }],
+    outputs: [{ name: "", type: "uint64" }],
+  },
+  {
+    type: "function",
+    name: "getHnsAttachment",
+    stateMutability: "view",
+    inputs: [{ name: "id", type: "bytes32" }],
+    outputs: [
+      { name: "", type: "uint64" },
+      {
+        name: "",
+        type: "tuple",
+        components: [
+          { name: "registry", type: "address" },
+          { name: "namespaceId", type: "bytes32" },
+          { name: "namespaceAuthorizationHash", type: "bytes32" },
+          { name: "namespaceAuthorizationRevision", type: "uint64" },
+          { name: "controllerRevision", type: "uint64" },
+          { name: "hnsHeight", type: "uint64" },
+          { name: "hnsBlockHash", type: "bytes32" },
+          { name: "observedAt", type: "uint64" },
+          { name: "validUntil", type: "uint64" },
+          { name: "evidenceSha256", type: "bytes32" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "function",
+    name: "getHnsProofGeneration",
+    stateMutability: "view",
+    inputs: [{ name: "id", type: "bytes32" }],
+    outputs: [{ name: "", type: "uint64" }],
+  },
+  {
+    type: "function",
+    name: "isWeb2Verified",
+    stateMutability: "view",
+    inputs: [{ name: "id", type: "bytes32" }],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "isHnsVerified",
+    stateMutability: "view",
+    inputs: [{ name: "id", type: "bytes32" }],
+    outputs: [{ name: "", type: "bool" }],
+  },
 ] as const;
 
 export const COMMUNITY_POSTS_V1_ABI = [
@@ -324,6 +475,29 @@ export const COMMUNITY_POSTS_V1_ABI = [
     stateMutability: "view",
     inputs: [],
     outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "getPost",
+    stateMutability: "view",
+    inputs: [
+      { name: "communityId", type: "bytes32" },
+      { name: "postId", type: "bytes32" },
+    ],
+    outputs: [
+      {
+        name: "",
+        type: "tuple",
+        components: [
+          { name: "authorId", type: "bytes32" },
+          { name: "kind", type: "uint8" },
+          { name: "revision", type: "uint64" },
+          { name: "configurationRevision", type: "uint64" },
+          { name: "manifestSha256", type: "bytes32" },
+          { name: "manifestURI", type: "string" },
+        ],
+      },
+    ],
   },
   {
     type: "event",

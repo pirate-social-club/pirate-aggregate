@@ -13,6 +13,7 @@ import type { Address, Hex } from "viem";
 import { communityIdFor } from "./chain-abi.ts";
 import {
   AggregateError,
+  assertValidUnicodeNoNul,
   canonicalJson,
   hashJson,
   insist,
@@ -23,6 +24,7 @@ import {
   requireExactKeys,
   requireFiniteInt,
   requireHexAddress,
+  requireNonZeroBytes32,
   requireUint64String,
   sha256Hex,
 } from "./identity.ts";
@@ -126,6 +128,7 @@ function requireBoundedText(value: unknown, maxLen: number, label = "text"): str
     "invalid_text",
     `Invalid text for ${label}`,
   );
+  assertValidUnicodeNoNul(value, label);
   return value;
 }
 
@@ -362,6 +365,7 @@ export function parseAndVerifyConfigManifest(
   } catch {
     throw new AggregateError("invalid_config_utf8", "Config manifest is not valid UTF-8");
   }
+  assertValidUnicodeNoNul(document, "configManifest");
   const parsed = parseStrictJson(document, MAX_CONFIG_MANIFEST_BYTES);
   insist(document === canonicalJson(parsed), "configuration_not_canonical");
 
@@ -391,9 +395,9 @@ export function parseAndVerifyConfigManifest(
   insist(o.chainId === expected.chainId, "configuration_chain_mismatch");
 
   const directory = requireAddressAllowZero(o.directory, false, "directory");
-  const communityKey = requireBytes32(o.communityKey, "communityKey");
-  const communityId = requireBytes32(o.communityId, "communityId");
-  const installationId = requireBytes32(o.installationId, "installationId");
+  const communityKey = requireNonZeroBytes32(o.communityKey, "communityKey");
+  const communityId = requireNonZeroBytes32(o.communityId, "communityId");
+  const installationId = requireNonZeroBytes32(o.installationId, "installationId");
   insist(
     communityId === communityIdFor(expected.chainId, communityKey),
     "community_identity_mismatch",
@@ -434,15 +438,16 @@ export function parseAndVerifyConfigManifest(
     "invalid_web2_application",
   );
   const signingKeyId = requireBoundedText(feed.signingKeyId, 128, "feed.signingKeyId");
-  if (expected.originSha256 !== null) {
-    insist(sha256Hex(origin) === expected.originSha256, "configuration_origin_mismatch");
+  const expectedOrigin = expected.originSha256;
+  if (expectedOrigin !== null) {
+    insist(sha256Hex(origin) === requireNonZeroBytes32(expectedOrigin, "originSha256"), "configuration_origin_mismatch");
   }
 
   insist(isPlainObject(o.policies), "invalid_policies");
   const admissionObj = requireExactKeys(o.policies.admission, ["version", "sha256"], "admission");
   const admission = {
     version: requireBoundedText(admissionObj.version, 128, "admission.version"),
-    sha256: requireBytes32(admissionObj.sha256, "admission.sha256"),
+    sha256: requireNonZeroBytes32(admissionObj.sha256, "admission.sha256"),
   };
   const policyKind = classifyAdmissionPolicy(admission);
   insist(policyKind !== null, "unsupported_admission_policy");
@@ -669,11 +674,11 @@ export function parseAndVerifySongManifest(
       ["namespace", "profileSha256", "intentSha256", "reservationId", "recordingId"],
       "recognition",
     );
-    const ns = requireBytes32(rec.namespace, "recognition.namespace");
-    const profileSha = requireBytes32(rec.profileSha256, "recognition.profileSha256");
-    requireBytes32(rec.intentSha256, "recognition.intentSha256");
-    requireBytes32(rec.reservationId, "recognition.reservationId");
-    requireBytes32(rec.recordingId, "recognition.recordingId");
+    const ns = requireNonZeroBytes32(rec.namespace, "recognition.namespace");
+    const profileSha = requireNonZeroBytes32(rec.profileSha256, "recognition.profileSha256");
+    requireNonZeroBytes32(rec.intentSha256, "recognition.intentSha256");
+    requireNonZeroBytes32(rec.reservationId, "recognition.reservationId");
+    requireNonZeroBytes32(rec.recordingId, "recognition.recordingId");
     insist(
       ns === expected.issuingConfig.recognitionNamespace &&
         profileSha === expected.issuingConfig.recognitionProfileSha256,
@@ -705,7 +710,7 @@ export function parseAndVerifySongManifest(
           admission.declarationSource === "operator_declared")),
     "invalid_admission_summary",
   );
-  requireBytes32(admission.evidenceSha256, "admission.evidenceSha256");
+  requireNonZeroBytes32(admission.evidenceSha256, "admission.evidenceSha256");
 
   insist(Array.isArray(o.media) && o.media.length >= 1 && o.media.length <= 3, "invalid_media");
   const media: VerifiedMediaReference[] = [];
@@ -729,7 +734,7 @@ export function parseAndVerifySongManifest(
     media.push({
       role: m.role,
       uri: verifyIpfsUri(m.uri).uri,
-      sha256: requireBytes32(m.sha256, "media.sha256"),
+      sha256: requireNonZeroBytes32(m.sha256, "media.sha256"),
       byteLength: requireFiniteInt(m.byteLength, 1, maxLen, "media.byteLength"),
       mediaType: expectedType,
     });
@@ -778,13 +783,13 @@ export function parseAndVerifySongManifest(
     requireAddressAllowZero(reg.nftContract, false, "registration.nftContract");
     requireNonnegativeDecimal(reg.tokenId, "registration.tokenId");
     requireAddressAllowZero(reg.recipient, false, "registration.recipient");
-    requireBytes32(reg.transactionHash, "registration.transactionHash");
-    requireBytes32(reg.blockHash, "registration.blockHash");
+    requireNonZeroBytes32(reg.transactionHash, "registration.transactionHash");
+    requireNonZeroBytes32(reg.blockHash, "registration.blockHash");
     requireNonnegativeDecimal(reg.blockNumber, "registration.blockNumber");
     verifyIpfsUri(reg.metadataUri);
-    requireBytes32(reg.metadataSha256, "registration.metadataSha256");
+    requireNonZeroBytes32(reg.metadataSha256, "registration.metadataSha256");
     insist(
-      requireBytes32(reg.contentSha256, "registration.contentSha256") === audio.sha256,
+      requireNonZeroBytes32(reg.contentSha256, "registration.contentSha256") === audio.sha256,
       "registration_content_mismatch",
     );
   }
@@ -1012,13 +1017,20 @@ export type VideoManifestVerificationResult =
       readonly reason: "unsupported_revision" | "video_manifest_invalid" | "video_song_changed";
     };
 
+export type VideoManifestImmutableResult =
+  | { readonly kind: "public"; readonly manifest: VerifiedPublicVideoManifest }
+  | { readonly kind: "hidden" }
+  | {
+      readonly kind: "suppressed";
+      readonly reason: "unsupported_revision" | "video_manifest_invalid";
+    };
+
 /**
- * Verifies a pirate.community-video/1 manifest against the on-chain event and
- * its backing song facts (exact revision, manifest digest, audio digest, general
- * rating, derivative permission, and 48 kHz clip bounds). Only verified revision 1
- * can publish and only verified revision 2 confirms a hide; everything else suppresses.
+ * Validates the immutable pirate.community-video/1 manifest structure, cryptographic hash,
+ * exact canonical JSON bytes, and clip-class duration policy WITHOUT conflating transient
+ * backing-song availability (which is evaluated dynamically against live song state).
  */
-export function parseAndVerifyVideoManifest(
+export function parseAndVerifyVideoManifestImmutable(
   rawBytes: Uint8Array,
   expected: {
     readonly chainId: number;
@@ -1031,8 +1043,7 @@ export function parseAndVerifyVideoManifest(
     readonly manifestSha256: Hex;
     readonly manifestUri: string;
   },
-  backingSong: BackingSongFacts | null,
-): VideoManifestVerificationResult {
+): VideoManifestImmutableResult {
   if (expected.revision !== 1n && expected.revision !== 2n) {
     return { kind: "suppressed", reason: "unsupported_revision" };
   }
@@ -1043,19 +1054,20 @@ export function parseAndVerifyVideoManifest(
       "video_manifest_invalid",
     );
     insist(
-      sha256Hex(rawBytes) === requireBytes32(expected.manifestSha256),
+      sha256Hex(rawBytes) === requireNonZeroBytes32(expected.manifestSha256),
       "video_manifest_invalid",
     );
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBytes);
+    assertValidUnicodeNoNul(text, "videoManifest");
     const body = parseStrictJson(text, MAX_VIDEO_MANIFEST_BYTES);
     insist(isPlainObject(body), "video_manifest_invalid");
 
     const baseIdentity = {
       chainId: expected.chainId,
       postsContract: expected.postsContract,
-      communityId: expected.communityId,
-      postId: expected.postId,
-      authorId: expected.authorId,
+      communityId: requireNonZeroBytes32(expected.communityId, "communityId"),
+      postId: requireNonZeroBytes32(expected.postId, "postId"),
+      authorId: requireNonZeroBytes32(expected.authorId, "authorId"),
       kind: 1,
       revision: Number(expected.revision),
       configurationRevision: Number(expected.configurationRevision),
@@ -1089,13 +1101,14 @@ export function parseAndVerifyVideoManifest(
       ],
       "song",
     );
-    const clip = body.clip;
+    const rawClip = body.clip;
     insist(
-      (clip === "song" || clip === "routine" || clip === "performance") &&
+      (rawClip === "song" || rawClip === "routine" || rawClip === "performance") &&
         videoObj.mediaType === "video/mp4" &&
         songObj.sampleRate === DANCE_SAMPLE_RATE,
       "video_manifest_invalid",
     );
+    const clip: "song" | "routine" | "performance" = rawClip;
     const policy =
       clip === "song"
         ? SONG_CLIP_POLICY
@@ -1108,7 +1121,7 @@ export function parseAndVerifyVideoManifest(
       policy.maxSamples,
       "song.durationSamples",
     );
-    const referenceId = body.referenceId === null ? null : requireBytes32(body.referenceId, "referenceId");
+    const referenceId = body.referenceId === null ? null : requireNonZeroBytes32(body.referenceId, "referenceId");
     insist(
       (clip === "song" || durationSamples % 48 === 0) &&
         (clip !== "routine" || referenceId !== null) &&
@@ -1124,14 +1137,14 @@ export function parseAndVerifyVideoManifest(
       video: {
         uri: verifyIpfsUri(videoObj.uri).uri,
         byteLength: requireFiniteInt(videoObj.byteLength, 1, MAX_VIDEO_BYTES, "video.byteLength"),
-        sha256: requireBytes32(videoObj.sha256, "video.sha256"),
+        sha256: requireNonZeroBytes32(videoObj.sha256, "video.sha256"),
         mediaType: "video/mp4" as const,
       },
       song: {
-        postId: requireBytes32(songObj.postId, "song.postId"),
-        manifestSha256: requireBytes32(songObj.manifestSha256, "song.manifestSha256"),
+        postId: requireNonZeroBytes32(songObj.postId, "song.postId"),
+        manifestSha256: requireNonZeroBytes32(songObj.manifestSha256, "song.manifestSha256"),
         revision: songRevNum,
-        audioSha256: requireBytes32(songObj.audioSha256, "song.audioSha256"),
+        audioSha256: requireNonZeroBytes32(songObj.audioSha256, "song.audioSha256"),
         startSample,
         durationSamples,
         sampleRate: 48_000 as const,
@@ -1140,24 +1153,6 @@ export function parseAndVerifyVideoManifest(
       referenceId,
     };
     insist(canonicalJson(normalized) === text, "video_manifest_invalid");
-
-    if (
-      backingSong === null ||
-      backingSong.hydrationState !== "ok" ||
-      backingSong.quarantined ||
-      backingSong.rating !== "general" ||
-      backingSong.allowsDerivatives === false ||
-      backingSong.communityId !== expected.communityId ||
-      backingSong.postId !== normalized.song.postId ||
-      backingSong.revision !== BigInt(normalized.song.revision) ||
-      backingSong.manifestSha256 !== normalized.song.manifestSha256 ||
-      backingSong.audioSha256 !== normalized.song.audioSha256 ||
-      backingSong.durationSamples48k === null ||
-      !Number.isSafeInteger(backingSong.durationSamples48k) ||
-      normalized.song.startSample > backingSong.durationSamples48k - normalized.song.durationSamples
-    ) {
-      return { kind: "suppressed", reason: "video_song_changed" };
-    }
 
     return {
       kind: "public",
@@ -1169,7 +1164,7 @@ export function parseAndVerifyVideoManifest(
           ...normalized.song,
           revision: BigInt(normalized.song.revision),
         },
-        clip: normalized.clip,
+        clip,
         referenceId: normalized.referenceId,
         parsedJson: body,
       },
@@ -1177,4 +1172,58 @@ export function parseAndVerifyVideoManifest(
   } catch {
     return { kind: "suppressed", reason: "video_manifest_invalid" };
   }
+}
+
+export function checkVideoBackingSong(
+  manifest: VerifiedPublicVideoManifest,
+  expectedCommunityId: Hex,
+  backingSong: BackingSongFacts | null,
+): boolean {
+  if (
+    backingSong === null ||
+    backingSong.hydrationState !== "ok" ||
+    backingSong.quarantined ||
+    backingSong.rating !== "general" ||
+    backingSong.allowsDerivatives === false ||
+    backingSong.communityId !== expectedCommunityId ||
+    backingSong.postId !== manifest.song.postId ||
+    backingSong.revision !== manifest.song.revision ||
+    backingSong.manifestSha256 !== manifest.song.manifestSha256 ||
+    backingSong.audioSha256 !== manifest.song.audioSha256 ||
+    backingSong.durationSamples48k === null ||
+    !Number.isSafeInteger(backingSong.durationSamples48k) ||
+    manifest.song.startSample > backingSong.durationSamples48k - manifest.song.durationSamples
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Verifies a pirate.community-video/1 manifest against the on-chain event and
+ * its backing song facts (exact revision, manifest digest, audio digest, general
+ * rating, derivative permission, and 48 kHz clip bounds). Only verified revision 1
+ * can publish and only verified revision 2 confirms a hide; everything else suppresses.
+ */
+export function parseAndVerifyVideoManifest(
+  rawBytes: Uint8Array,
+  expected: {
+    readonly chainId: number;
+    readonly postsContract: Address;
+    readonly communityId: Hex;
+    readonly postId: Hex;
+    readonly authorId: Hex;
+    readonly revision: bigint;
+    readonly configurationRevision: bigint;
+    readonly manifestSha256: Hex;
+    readonly manifestUri: string;
+  },
+  backingSong: BackingSongFacts | null,
+): VideoManifestVerificationResult {
+  const immutable = parseAndVerifyVideoManifestImmutable(rawBytes, expected);
+  if (immutable.kind !== "public") return immutable;
+  if (!checkVideoBackingSong(immutable.manifest, expected.communityId, backingSong)) {
+    return { kind: "suppressed", reason: "video_song_changed" };
+  }
+  return immutable;
 }

@@ -93,6 +93,7 @@ const VERIFIER_LOWER = "0xabcdef0123456789abcdef0123456789abcdef01" as Address;
 const VERIFIER_MIXED = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01";
 const VERIFIER_ROTATED = "0x1234567890abcdef1234567890abcdef12345678" as Address;
 const PUBLISHER_B = `0x${"7".repeat(40)}` as Address;
+const PUBLISHER_C = `0x${"6".repeat(40)}` as Address;
 
 const NOW_MS = 1_766_660_405_000;
 const GEN_1 = "b9f44d0e-3f47-4a38-8d2e-9b4f1b0a1c7d";
@@ -2295,7 +2296,10 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           manifestSha256: sha256Hex(cfg6Bytes),
           rawManifestBytes: cfg6Bytes,
           validationState: "ok",
-          revocations: [{ publisher: PUBLISHER_A, fromBlock: 100n }],
+          revocations: [
+            { publisher: PUBLISHER_A, fromBlock: 107n },
+            { publisher: PUBLISHER_A, fromBlock: 100n },
+          ],
         });
       },
       resolutions: [],
@@ -2863,7 +2867,10 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           manifestSha256: sha256Hex(cfg7Bytes),
           rawManifestBytes: cfg7Bytes,
           validationState: "ok",
-          revocations: [{ publisher: PUBLISHER_A, fromBlock: 100n }],
+          revocations: [
+            { publisher: PUBLISHER_A, fromBlock: 107n },
+            { publisher: PUBLISHER_A, fromBlock: 100n },
+          ],
         });
       },
       resolutions: [],
@@ -6970,7 +6977,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         }),
       (err: unknown) => err instanceof AggregateError && err.code === "conflicting_config_revocations",
     );
-    // Even an invalid detour must preserve rev 2's authenticated revocations and block omitted-ok!
+    // An invalid completion against an already-verified config row must NEVER downgrade it to invalid/pending!
     const invalidDetour = await commitFencedConfigHydration(pool, {
       deploymentId: dep6343.deploymentId,
       expectedReconciliationVersion: rolledOrigOnly.reconciliationVersion,
@@ -6983,8 +6990,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       validationState: "invalid",
       revocations: [],
     });
-    assert.equal(invalidDetour.applied, true);
-    assert.equal(invalidDetour.policyState, "pending");
+    assert.equal(invalidDetour.applied, false);
+    assert.equal(invalidDetour.policyState, "ok");
     await assert.rejects(
       () =>
         commitFencedConfigHydration(pool, {
@@ -7476,7 +7483,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       communityId: COMMUNITY_A,
       configRevision: 3n,
       controller: CONTROLLER_A,
-      publisher: PUBLISHER_B,
+      publisher: PUBLISHER_C,
       manifestSha256: sha256Hex(r8Cfg3Bytes),
       manifestUri: "ipfs://bafy-r8-3",
       originSha256: originShaCommA,
@@ -7572,7 +7579,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           blockNumber: BigInt(baseB + 5),
           communityId: COMMUNITY_A,
           configRevision: 3n,
-          publisher: PUBLISHER_B,
+          publisher: PUBLISHER_C,
           controller: CONTROLLER_A,
           originUrl: "https://community-a.example.invalid",
           originSha256: originShaCommA,
@@ -7590,8 +7597,9 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       },
       resolutions: [],
     });
-    // R10 High 3: Apply TWO invalid worker completions on verified nonempty rev 2 BEFORE simulated rewind ->
-    // neither invalid completion may overwrite the authenticated manifest bytes or lose verified_revocations_json!
+    // R10 High 3 + PR2 Finding 15: TWO invalid worker completions on verified nonempty rev 2 BEFORE
+    // simulated rewind must be refused (applied=false), preserving authenticated bytes, validation_state='ok',
+    // and verified_revocations_json!
     for (const corruptPayload of ["corrupt-cfg2-bytes-1", "corrupt-cfg2-bytes-2"]) {
       const invRes = await commitFencedConfigHydration(pool, {
         deploymentId: dep6343.deploymentId,
@@ -7605,8 +7613,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         validationState: "invalid",
         revocations: [],
       });
-      assert.equal(invRes.applied, true);
-      assert.equal(invRes.policyState, "pending");
+      assert.equal(invRes.applied, false);
+      assert.equal(invRes.policyState, "ok");
     }
     const cfg2BytesAfterTwoInvalids = (
       await pool.query<{ raw_manifest_bytes: Buffer }>(
@@ -7734,7 +7742,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
               blockNumber: BigInt(baseB + 5),
               communityId: COMMUNITY_A,
               configRevision: 3n,
-              publisher: PUBLISHER_B,
+              publisher: PUBLISHER_C,
               controller: CONTROLLER_A,
               originUrl: "https://community-a.example.invalid",
               originSha256: originShaCommA,
@@ -7851,7 +7859,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
               blockNumber: BigInt(baseB + 5),
               communityId: COMMUNITY_A,
               configRevision: 3n,
-              publisher: PUBLISHER_B,
+              publisher: PUBLISHER_C,
               controller: CONTROLLER_A,
               originUrl: "https://community-a.example.invalid",
               originSha256: originShaCommA,
@@ -7922,7 +7930,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
               blockNumber: BigInt(baseB + 5),
               communityId: COMMUNITY_A,
               configRevision: 3n,
-              publisher: PUBLISHER_B,
+              publisher: PUBLISHER_C,
               controller: CONTROLLER_A,
               originUrl: "https://community-a.example.invalid",
               originSha256: originShaCommA,
@@ -8056,7 +8064,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           blockNumber: BigInt(baseB + 5),
           communityId: COMMUNITY_A,
           configRevision: 3n,
-          publisher: PUBLISHER_B,
+          publisher: PUBLISHER_C,
           controller: CONTROLLER_A,
           originUrl: "https://community-a.example.invalid",
           originSha256: originShaCommA,
@@ -8151,7 +8159,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
             blockNumber: BigInt(baseB + 5),
             communityId: COMMUNITY_A,
             configRevision: 3n,
-            publisher: PUBLISHER_B,
+            publisher: PUBLISHER_C,
             controller: CONTROLLER_A,
             originUrl: "https://community-a.example.invalid",
             originSha256: originShaCommA,
@@ -8378,7 +8386,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(postAfterDir1.displayed_rev, "1");
     assert.equal(postAfterDir1.recovery_state, "ok");
 
-    // Direction 2 (ok -> invalid): roll back a new baseB+5 -> baseB+4 so deployment is frozen with a new reconciliationVersion!
+    // Direction 2 (already-verified ok row refuses invalid downgrade both while frozen and after unfreeze):
     await pool.query(
       `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
        VALUES ($1,$2,$3,$4,1766660005,TRUE)`,
@@ -8425,14 +8433,14 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       validationState: "invalid",
       revocations: [],
     });
-    assert.equal(resumedDir2.applied, true, "Retry after unfreeze must commit ok->invalid repair");
-    assert.equal(resumedDir2.policyState, "pending");
+    assert.equal(resumedDir2.applied, false, "Already-verified ok config row must NEVER be downgraded to invalid");
+    assert.equal(resumedDir2.policyState, "ok");
     const postAfterDir2 = (await pool.query<{ displayed_rev: string | null; recovery_state: string }>(`SELECT displayed_rev, recovery_state FROM posts WHERE deployment_id = $1 AND post_id = $2`, [dep6343.deploymentId, SONG_POST_B])).rows[0]!;
-    assert.equal(postAfterDir2.displayed_rev, null);
-    assert.equal(postAfterDir2.recovery_state, "policy_pending");
+    assert.equal(postAfterDir2.displayed_rev, "1");
+    assert.equal(postAfterDir2.recovery_state, "ok");
 
     // R10 High 2a: Repeating invalid completion a SECOND time on a verified EMPTY revocation set must
-    // preserve verified_revocations_json = [] and authenticated bytes, rejecting a newly invented revocation!
+    // keep validation_state='ok', preserve verified_revocations_json = [] and authenticated bytes, and reject invented revocations!
     const secondInvalidEmpty = await commitFencedConfigHydration(pool, {
       deploymentId: dep6343.deploymentId,
       expectedReconciliationVersion: rolledR8Freeze2.reconciliationVersion,
@@ -8445,8 +8453,8 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       validationState: "invalid",
       revocations: [],
     });
-    assert.equal(secondInvalidEmpty.applied, true);
-    assert.equal(secondInvalidEmpty.policyState, "pending");
+    assert.equal(secondInvalidEmpty.applied, false);
+    assert.equal(secondInvalidEmpty.policyState, "ok");
     await assert.rejects(
       () =>
         commitFencedConfigHydration(pool, {
@@ -8503,7 +8511,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       communityId: COMMUNITY_A,
       configRevision: 3n,
       controller: CONTROLLER_A,
-      publisher: PUBLISHER_A,
+      publisher: PUBLISHER_B,
       manifestSha256: sha256Hex(r8FrzCfg3Bytes),
       manifestUri: "ipfs://bafy-r8-frz3",
       originSha256: originShaCommA,
@@ -8535,7 +8543,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
           blockNumber: BigInt(baseB + 5),
           communityId: COMMUNITY_A,
           configRevision: 3n,
-          publisher: PUBLISHER_A,
+          publisher: PUBLISHER_B,
           controller: CONTROLLER_A,
           originUrl: "https://community-a.example.invalid",
           originSha256: originShaCommA,
