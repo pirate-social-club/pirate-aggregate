@@ -118,12 +118,28 @@ CREATE TABLE projection_applied_events (
   tx_hash TEXT NOT NULL,
   log_index INTEGER NOT NULL,
   block_number NUMERIC(20,0) NOT NULL,
+  tx_index INTEGER NOT NULL,
+  event_kind TEXT NOT NULL CHECK (
+    event_kind IN (
+      'community_delisted',
+      'community_relisted',
+      'community_config_updated',
+      'proof_invalidated',
+      'proof_revoked',
+      'post_revision_applied',
+      'other'
+    )
+  ),
+  community_id TEXT,
+  target_id TEXT,
   reconciliation_version NUMERIC(20,0) NOT NULL,
   applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (deployment_id, contract_address, block_hash, tx_hash, log_index),
   FOREIGN KEY (deployment_id, contract_address, block_hash, tx_hash, log_index)
     REFERENCES raw_logs(deployment_id, contract_address, block_hash, tx_hash, log_index)
 );
+CREATE INDEX projection_applied_events_community_order
+  ON projection_applied_events (deployment_id, community_id, event_kind, block_number, tx_index, log_index);
 
 CREATE TABLE adverse_holds (
   hold_id UUID PRIMARY KEY,
@@ -462,6 +478,16 @@ CREATE TABLE staged_delta_events (
   event_seq NUMERIC(20,0) NOT NULL,
   event_json JSONB NOT NULL,
   PRIMARY KEY (chain_id, event_seq)
+);
+
+CREATE TABLE discovery_observed_event_digests (
+  deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+  community_id TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  event_seq NUMERIC(20,0) NOT NULL,
+  event_sha256 TEXT NOT NULL,
+  PRIMARY KEY (deployment_id, community_id, generation, event_seq),
+  FOREIGN KEY (deployment_id, community_id) REFERENCES communities(deployment_id, community_id)
 );
 
 CREATE TABLE community_open_draws (
