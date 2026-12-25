@@ -4869,7 +4869,9 @@ export async function publishSafeStateAndResolveHolds(
         }
       }
 
-      // 2. Validate candidate height bounds and monotonicity against the now-verified anchors.
+      // 2. Validate candidate height bounds against the now-verified anchors.
+      //    Defer equal-height hash comparisons until after the parent-linked chain check
+      //    so a divergent same-height caller request cannot skip detecting a broken suffix.
       const dirStart = BigInt(dep.directory_start_block);
       const postsStart = BigInt(dep.posts_start_block);
       const admittedStart = dirStart < postsStart ? dirStart : postsStart;
@@ -4888,18 +4890,16 @@ export async function publishSafeStateAndResolveHolds(
       if (dep.reconciled_block !== null) {
         const curRec = BigInt(dep.reconciled_block);
         insist(
-          input.safeBlockNumber > curRec ||
-            (input.safeBlockNumber === curRec && dep.reconciled_block_hash === input.safeBlockHash),
+          input.safeBlockNumber >= curRec,
           "backward_publication_rejected",
-          "Cannot publish a lower or divergent height outside rollback",
+          "Cannot publish a lower height outside rollback",
           409,
         );
       }
       if (dep.served_block !== null) {
         const curServed = BigInt(dep.served_block);
         insist(
-          input.safeBlockNumber > curServed ||
-            (input.safeBlockNumber === curServed && dep.served_block_hash === input.safeBlockHash),
+          input.safeBlockNumber >= curServed,
           "backward_publication_rejected",
           "Cannot publish below served_block outside rollback",
           409,
@@ -4910,7 +4910,8 @@ export async function publishSafeStateAndResolveHolds(
       //    the persisted scanned_block_hash BEFORE comparing the candidate safeBlockHash or running
       //    any reducer callback:
       //    - When served_block is set: verify [served_block, scanned_block] from served_block_hash
-      //      to scanned_block_hash (covers both advancing publication and same-height retries).
+      //      to scanned_block_hash (covers advancing publication, matching same-height retries, and
+      //      divergent same-height caller requests).
       //    - When served_block is NULL: verify [admittedStart, scanned_block] through
       //      scanned_block_hash (ignoring unrelated headers predating both contracts).
       const scannedHeight = BigInt(dep.scanned_block!);
@@ -4942,9 +4943,31 @@ export async function publishSafeStateAndResolveHolds(
         );
       }
 
-      // 4. Verify the candidate safeBlockHash against the now-proven intact canonical chain:
-      //    a mismatch here is guaranteed to be a stale caller hash against an intact chain,
-      //    so reject normally without freezing.
+      // 4. Now that the canonical chain through scanned_block_hash is proven intact,
+      //    enforce equal-height anchor hash equality and verify candidate safeBlockHash
+      //    (rejecting stale or divergent caller hashes normally without freezing).
+      if (
+        dep.reconciled_block !== null &&
+        input.safeBlockNumber === BigInt(dep.reconciled_block) &&
+        dep.reconciled_block_hash !== input.safeBlockHash
+      ) {
+        throw new AggregateError(
+          "backward_publication_rejected",
+          "Cannot publish a divergent hash at reconciled_block outside rollback",
+          409,
+        );
+      }
+      if (
+        dep.served_block !== null &&
+        input.safeBlockNumber === BigInt(dep.served_block) &&
+        dep.served_block_hash !== input.safeBlockHash
+      ) {
+        throw new AggregateError(
+          "backward_publication_rejected",
+          "Cannot publish a divergent hash at served_block outside rollback",
+          409,
+        );
+      }
       const canonAtSafeRes = await client.query<{ block_hash: string; block_timestamp: string }>(
         `SELECT block_hash, block_timestamp FROM block_headers
           WHERE deployment_id = $1 AND block_number = $2 AND canonical = TRUE`,
@@ -5637,11 +5660,15 @@ export async function rollbackDeploymentToAncestor(
       posts_start_block: string;
       reconciliation_version: string;
       scanned_block: string | null;
+      scanned_block_hash: string | null;
       reconciled_block: string | null;
+      reconciled_block_hash: string | null;
       served_block: string | null;
+      served_block_hash: string | null;
     }>(
       `SELECT directory_address, posts_address, directory_start_block, posts_start_block,
-              reconciliation_version, scanned_block, reconciled_block, served_block
+              reconciliation_version, scanned_block, scanned_block_hash,
+              reconciled_block, reconciled_block_hash, served_block, served_block_hash
          FROM deployments
         WHERE deployment_id = $1
         FOR UPDATE`,
