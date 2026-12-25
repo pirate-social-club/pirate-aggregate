@@ -1,7 +1,8 @@
-import { keccak256, toBytes, type Address, type Hex } from "viem";
+import { decodeEventLog, keccak256, toBytes, type Address, type Hex } from "viem";
 import {
   AggregateError,
   GIT_COMMIT_RE,
+  HEX_BYTES32_RE,
   insist,
   isPlainObject,
   parseStrictJson,
@@ -18,13 +19,173 @@ export const MAX_PRODUCTION_WATCHER_STALE_SECONDS = 30;
 export const MAX_PRODUCTION_LOCAL_GRANT_SECONDS = 30;
 export const MAX_PRODUCTION_POLL_INTERVAL_SECONDS = 30;
 
-// Exact CommunityDirectoryV3 event topic0 hashes from the pinned ABI.
+const ZERO_BYTES32: Hex = "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+// Exact CommunityDirectoryV3 event ABI and topic0 hashes from the pinned ABI.
+export const DIRECTORY_CONFIG_EVENTS_ABI = [
+  {
+    type: "event",
+    name: "OriginConfigured",
+    anonymous: false,
+    inputs: [
+      { name: "communityId", type: "bytes32", indexed: true },
+      { name: "configurationRevision", type: "uint64", indexed: false },
+      {
+        name: "origin",
+        type: "tuple",
+        indexed: false,
+        components: [
+          { name: "sha256Digest", type: "bytes32" },
+          { name: "revision", type: "uint64" },
+          { name: "controllerRevision", type: "uint64" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "event",
+    name: "ConfigurationPublished",
+    anonymous: false,
+    inputs: [
+      { name: "communityId", type: "bytes32", indexed: true },
+      { name: "revision", type: "uint64", indexed: false },
+      { name: "controller", type: "address", indexed: false },
+      { name: "publisher", type: "address", indexed: false },
+      { name: "operatorPayments", type: "address", indexed: false },
+      { name: "learningRecords", type: "address", indexed: false },
+      { name: "sha256Digest", type: "bytes32", indexed: false },
+      { name: "uri", type: "string", indexed: false },
+    ],
+  },
+] as const;
+
 export const DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED: Hex = keccak256(
   toBytes("ConfigurationPublished(bytes32,uint64,address,address,address,address,bytes32,string)"),
 );
 export const DIRECTORY_TOPIC_ORIGIN_CONFIGURED: Hex = keccak256(
   toBytes("OriginConfigured(bytes32,uint64,(bytes32,uint64,uint64))"),
 );
+
+export interface DecodedDirectoryConfigurationPublished {
+  readonly communityId: Hex;
+  readonly configRevision: bigint;
+  readonly controller: Address;
+  readonly publisher: Address;
+  readonly operatorPayments: Address;
+  readonly learningRecords: Address;
+  readonly manifestSha256: Hex;
+  readonly manifestUri: string;
+}
+
+export interface DecodedDirectoryOriginConfigured {
+  readonly communityId: Hex;
+  readonly configRevision: bigint;
+  readonly originSha256: Hex | null;
+  readonly originRevision: bigint;
+  readonly controllerRevision: bigint;
+}
+
+function parseDirectoryEventTopics(topicsJson: unknown, expectedTopic0: Hex): [Hex, Hex] {
+  insist(
+    Array.isArray(topicsJson) && topicsJson.length === 2,
+    "invalid_log_topics",
+    "Directory config event requires exactly 2 ABI topics",
+    409,
+  );
+  const t0 = topicsJson[0];
+  const t1 = topicsJson[1];
+  insist(
+    typeof t0 === "string" &&
+      HEX_BYTES32_RE.test(t0.toLowerCase()) &&
+      t0.toLowerCase() === expectedTopic0.toLowerCase() &&
+      typeof t1 === "string" &&
+      HEX_BYTES32_RE.test(t1.toLowerCase()),
+    "invalid_log_topics",
+    "Directory config event topics do not match expected signature and indexed communityId",
+    409,
+  );
+  return [t0.toLowerCase() as Hex, t1.toLowerCase() as Hex];
+}
+
+export function decodeDirectoryConfigurationPublishedLog(input: {
+  readonly topic0: string;
+  readonly topicsJson: unknown;
+  readonly dataHex: string;
+}): DecodedDirectoryConfigurationPublished {
+  insist(
+    input.topic0.toLowerCase() === DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED,
+    "applied_event_topic_mismatch",
+    "Canonical log topic0 does not match ConfigurationPublished",
+    409,
+  );
+  const topics = parseDirectoryEventTopics(input.topicsJson, DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED);
+  insist(
+    typeof input.dataHex === "string" && /^0x[0-9a-fA-F]*$/.test(input.dataHex) && input.dataHex.length % 2 === 0,
+    "invalid_config_log_encoding",
+    "Malformed hex data for ConfigurationPublished log",
+    409,
+  );
+  try {
+    const decoded = decodeEventLog({
+      abi: DIRECTORY_CONFIG_EVENTS_ABI,
+      eventName: "ConfigurationPublished",
+      topics,
+      data: input.dataHex as Hex,
+      strict: true,
+    });
+    return {
+      communityId: decoded.args.communityId.toLowerCase() as Hex,
+      configRevision: decoded.args.revision,
+      controller: decoded.args.controller.toLowerCase() as Address,
+      publisher: decoded.args.publisher.toLowerCase() as Address,
+      operatorPayments: decoded.args.operatorPayments.toLowerCase() as Address,
+      learningRecords: decoded.args.learningRecords.toLowerCase() as Address,
+      manifestSha256: decoded.args.sha256Digest.toLowerCase() as Hex,
+      manifestUri: decoded.args.uri,
+    };
+  } catch {
+    throw new AggregateError("invalid_config_log_encoding", "Failed to ABI-decode ConfigurationPublished log", 409);
+  }
+}
+
+export function decodeDirectoryOriginConfiguredLog(input: {
+  readonly topic0: string;
+  readonly topicsJson: unknown;
+  readonly dataHex: string;
+}): DecodedDirectoryOriginConfigured {
+  insist(
+    input.topic0.toLowerCase() === DIRECTORY_TOPIC_ORIGIN_CONFIGURED,
+    "applied_event_topic_mismatch",
+    "Canonical log topic0 does not match OriginConfigured",
+    409,
+  );
+  const topics = parseDirectoryEventTopics(input.topicsJson, DIRECTORY_TOPIC_ORIGIN_CONFIGURED);
+  insist(
+    typeof input.dataHex === "string" && /^0x[0-9a-fA-F]*$/.test(input.dataHex) && input.dataHex.length % 2 === 0,
+    "invalid_origin_log_encoding",
+    "Malformed hex data for OriginConfigured log",
+    409,
+  );
+  try {
+    const decoded = decodeEventLog({
+      abi: DIRECTORY_CONFIG_EVENTS_ABI,
+      eventName: "OriginConfigured",
+      topics,
+      data: input.dataHex as Hex,
+      strict: true,
+    });
+    const rawDigest = decoded.args.origin.sha256Digest.toLowerCase() as Hex;
+    return {
+      communityId: decoded.args.communityId.toLowerCase() as Hex,
+      configRevision: decoded.args.configurationRevision,
+      originSha256: rawDigest === ZERO_BYTES32 ? null : rawDigest,
+      originRevision: decoded.args.origin.revision,
+      controllerRevision: decoded.args.origin.controllerRevision,
+    };
+  } catch {
+    throw new AggregateError("invalid_origin_log_encoding", "Failed to ABI-decode OriginConfigured log", 409);
+  }
+}
 
 export interface DirectoryPin {
   readonly contract: "CommunityDirectoryV3";

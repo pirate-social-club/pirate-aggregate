@@ -1,7 +1,92 @@
 import { randomUUID } from "node:crypto";
-import type { AdmittedDeploymentConfig } from "../../packages/core/deployments.ts";
+import { encodeAbiParameters, type Address, type Hex } from "viem";
+import {
+  DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED,
+  DIRECTORY_TOPIC_ORIGIN_CONFIGURED,
+  type AdmittedDeploymentConfig,
+} from "../../packages/core/deployments.ts";
 import { AggregateError, insist } from "../../packages/core/identity.ts";
 import { applyInitialSchema, createPool, type PgPool } from "../../packages/db/store.ts";
+
+const ZERO_BYTES32: Hex = "0x0000000000000000000000000000000000000000000000000000000000000000";
+const ZERO_ADDRESS: Address = "0x0000000000000000000000000000000000000000";
+
+/**
+ * Encodes a genuine CommunityDirectoryV3 OriginConfigured + ConfigurationPublished log pair
+ * matching the pinned ABI (OriginConfigured emitted first per CommunityDirectoryV3.sol:474-486).
+ */
+export function encodeDirectoryConfigPairLogs(input: {
+  readonly communityId: Hex;
+  readonly configRevision: bigint;
+  readonly controller: Address;
+  readonly publisher: Address;
+  readonly operatorPayments?: Address;
+  readonly learningRecords?: Address;
+  readonly manifestSha256: Hex;
+  readonly manifestUri: string;
+  readonly originSha256: Hex | null;
+  readonly originRevision: bigint;
+  readonly controllerRevision: bigint;
+}): {
+  readonly origin: { readonly topic0: Hex; readonly topicsJson: readonly [Hex, Hex]; readonly dataHex: Hex };
+  readonly config: { readonly topic0: Hex; readonly topicsJson: readonly [Hex, Hex]; readonly dataHex: Hex };
+} {
+  const communityId = input.communityId.toLowerCase() as Hex;
+  const originData = encodeAbiParameters(
+    [
+      { name: "configurationRevision", type: "uint64" },
+      {
+        name: "origin",
+        type: "tuple",
+        components: [
+          { name: "sha256Digest", type: "bytes32" },
+          { name: "revision", type: "uint64" },
+          { name: "controllerRevision", type: "uint64" },
+        ],
+      },
+    ],
+    [
+      input.configRevision,
+      {
+        sha256Digest: input.originSha256 ?? ZERO_BYTES32,
+        revision: input.originRevision,
+        controllerRevision: input.controllerRevision,
+      },
+    ],
+  );
+  const configData = encodeAbiParameters(
+    [
+      { name: "revision", type: "uint64" },
+      { name: "controller", type: "address" },
+      { name: "publisher", type: "address" },
+      { name: "operatorPayments", type: "address" },
+      { name: "learningRecords", type: "address" },
+      { name: "sha256Digest", type: "bytes32" },
+      { name: "uri", type: "string" },
+    ],
+    [
+      input.configRevision,
+      input.controller,
+      input.publisher,
+      input.operatorPayments ?? ZERO_ADDRESS,
+      input.learningRecords ?? ZERO_ADDRESS,
+      input.manifestSha256,
+      input.manifestUri,
+    ],
+  );
+  return {
+    origin: {
+      topic0: DIRECTORY_TOPIC_ORIGIN_CONFIGURED,
+      topicsJson: [DIRECTORY_TOPIC_ORIGIN_CONFIGURED, communityId],
+      dataHex: originData,
+    },
+    config: {
+      topic0: DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED,
+      topicsJson: [DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED, communityId],
+      dataHex: configData,
+    },
+  };
+}
 
 /**
  * Test-only factory for simulated 4326 deployments. Never imported by production code

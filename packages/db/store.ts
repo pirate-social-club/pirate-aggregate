@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import type { Address, Hex } from "viem";
 import {
+  decodeDirectoryConfigurationPublishedLog,
+  decodeDirectoryOriginConfiguredLog,
   DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED,
   DIRECTORY_TOPIC_ORIGIN_CONFIGURED,
   MAX_PRODUCTION_LOCAL_GRANT_SECONDS,
@@ -2314,7 +2316,13 @@ async function verifyCanonicalLogAndReplay(
     readonly effectJson: Record<string, unknown>;
     readonly expectedTopic0?: Hex;
   },
-): Promise<{ readonly alreadyApplied: boolean; readonly txIndex: number }> {
+): Promise<{
+  readonly alreadyApplied: boolean;
+  readonly txIndex: number;
+  readonly topic0: string;
+  readonly topicsJson: unknown;
+  readonly dataHex: string;
+}> {
   insist(
     ctx[SAFE_REDUCTION_BRAND] === true,
     "invalid_reduction_context",
@@ -2334,8 +2342,13 @@ async function verifyCanonicalLogAndReplay(
   );
   insist(canonHdr.rowCount === 1, "applied_event_header_not_canonical", "Cannot apply event from non-canonical header", 409);
 
-  const canonicalLog = await ctx.client.query<{ tx_index: number; topic0: string }>(
-    `SELECT tx_index, topic0 FROM raw_logs
+  const canonicalLog = await ctx.client.query<{
+    tx_index: number;
+    topic0: string;
+    topics_json: unknown;
+    data_hex: string;
+  }>(
+    `SELECT tx_index, topic0, topics_json, data_hex FROM raw_logs
       WHERE deployment_id = $1 AND contract_address = $2 AND block_hash = $3
         AND block_number = $4 AND tx_hash = $5 AND log_index = $6 AND canonical = TRUE`,
     [
@@ -2348,15 +2361,16 @@ async function verifyCanonicalLogAndReplay(
     ],
   );
   insist(canonicalLog.rowCount === 1, "applied_event_log_not_canonical", "Cannot apply non-canonical log", 409);
+  const rawLog = canonicalLog.rows[0]!;
   if (input.expectedTopic0 !== undefined) {
     insist(
-      canonicalLog.rows[0]!.topic0.toLowerCase() === input.expectedTopic0.toLowerCase(),
+      rawLog.topic0.toLowerCase() === input.expectedTopic0.toLowerCase(),
       "applied_event_topic_mismatch",
       `Canonical log topic0 does not match expected ${input.eventKind} topic`,
       409,
     );
   }
-  const txIndex = canonicalLog.rows[0]!.tx_index;
+  const txIndex = rawLog.tx_index;
 
   const existing = await ctx.client.query<{
     event_kind: AppliedEventKind;
@@ -2378,9 +2392,21 @@ async function verifyCanonicalLogAndReplay(
       row.target_id === input.targetId &&
       hashJson(row.effect_json) === hashJson(input.effectJson);
     insist(identical, "conflicting_event_replay", "Conflicting replay for already-applied canonical log", 409);
-    return { alreadyApplied: true, txIndex };
+    return {
+      alreadyApplied: true,
+      txIndex,
+      topic0: rawLog.topic0,
+      topicsJson: rawLog.topics_json,
+      dataHex: rawLog.data_hex,
+    };
   }
-  return { alreadyApplied: false, txIndex };
+  return {
+    alreadyApplied: false,
+    txIndex,
+    topic0: rawLog.topic0,
+    topicsJson: rawLog.topics_json,
+    dataHex: rawLog.data_hex,
+  };
 }
 
 function isTupleAfter(
@@ -3252,9 +3278,9 @@ export async function applyCommunityConfigAndRevocationsInTx(
   },
 ): Promise<{ readonly applied: boolean; readonly policyState: "ok" | "pending" }> {
   insist(
-    input.originLogIndex !== input.logIndex,
+    input.originLogIndex < input.logIndex,
     "invalid_origin_log_pairing",
-    "Paired OriginConfigured log must have a distinct logIndex in the same receipt",
+    "Paired OriginConfigured log must precede ConfigurationPublished in the same receipt",
     400,
   );
   const expectedOriginSha = input.originUrl === null ? null : sha256Hex(input.originUrl);
@@ -3332,6 +3358,100 @@ export async function applyCommunityConfigAndRevocationsInTx(
     "Paired OriginConfigured log must be in the same transaction receipt as ConfigurationPublished",
     409,
   );
+
+  // Independently ABI-decode BOTH canonical logs from raw_logs and verify exact communityId,
+  // configRevision, publisher, controller, manifestSha256, manifestUri, originSha256,
+  // originRevision, controllerRevision, and exact 1-to-1 pair uniqueness in the receipt.
+  const decodedCfg = decodeDirectoryConfigurationPublishedLog({
+    topic0: checkConfig.topic0,
+    topicsJson: checkConfig.topicsJson,
+    dataHex: checkConfig.dataHex,
+  });
+  insist(
+    decodedCfg.communityId === input.communityId.toLowerCase() &&
+      decodedCfg.configRevision === input.configRevision &&
+      decodedCfg.controller === normController &&
+      decodedCfg.publisher === normPublisher &&
+      decodedCfg.manifestSha256 === input.manifestSha256.toLowerCase() &&
+      decodedCfg.manifestUri === input.manifestUri,
+    "config_log_payload_mismatch",
+    "Decoded ConfigurationPublished log fields do not match caller input",
+    409,
+  );
+  const decodedOrigin = decodeDirectoryOriginConfiguredLog({
+    topic0: checkOrigin.topic0,
+    topicsJson: checkOrigin.topicsJson,
+    dataHex: checkOrigin.dataHex,
+  });
+  insist(
+    decodedOrigin.communityId === input.communityId.toLowerCase() &&
+      decodedOrigin.configRevision === input.configRevision &&
+      decodedOrigin.originSha256 === (input.originSha256?.toLowerCase() ?? null) &&
+      decodedOrigin.originRevision === input.originRevision &&
+      decodedOrigin.controllerRevision === input.controllerRevision,
+    "origin_log_payload_mismatch",
+    "Decoded OriginConfigured log fields do not match ConfigurationPublished or caller input",
+    409,
+  );
+
+  const receiptDirLogs = await ctx.client.query<{
+    log_index: number;
+    topic0: string;
+    topics_json: unknown;
+    data_hex: string;
+  }>(
+    `SELECT log_index, topic0, topics_json, data_hex
+       FROM raw_logs
+      WHERE deployment_id = $1 AND contract_address = $2 AND block_hash = $3
+        AND block_number = $4 AND tx_hash = $5 AND canonical = TRUE
+        AND LOWER(topic0) IN ($6, $7)
+      ORDER BY log_index ASC`,
+    [
+      ctx.deploymentId,
+      ctx.directoryAddress,
+      input.blockHash,
+      input.blockNumber.toString(),
+      input.txHash,
+      DIRECTORY_TOPIC_ORIGIN_CONFIGURED,
+      DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED,
+    ],
+  );
+  const matchingOriginIndices: number[] = [];
+  const matchingConfigIndices: number[] = [];
+  for (const rl of receiptDirLogs.rows) {
+    if (rl.topic0.toLowerCase() === DIRECTORY_TOPIC_ORIGIN_CONFIGURED) {
+      const dec = decodeDirectoryOriginConfiguredLog({
+        topic0: rl.topic0,
+        topicsJson: rl.topics_json,
+        dataHex: rl.data_hex,
+      });
+      if (dec.communityId === decodedCfg.communityId && dec.configRevision === decodedCfg.configRevision) {
+        matchingOriginIndices.push(rl.log_index);
+      }
+    } else if (rl.topic0.toLowerCase() === DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED) {
+      const dec = decodeDirectoryConfigurationPublishedLog({
+        topic0: rl.topic0,
+        topicsJson: rl.topics_json,
+        dataHex: rl.data_hex,
+      });
+      if (dec.communityId === decodedCfg.communityId && dec.configRevision === decodedCfg.configRevision) {
+        matchingConfigIndices.push(rl.log_index);
+      }
+    }
+  }
+  insist(
+    matchingOriginIndices.length === 1 && matchingOriginIndices[0] === input.originLogIndex,
+    matchingOriginIndices.length > 1 ? "duplicate_origin_configured_log" : "origin_log_pairing_mismatch",
+    "Receipt must contain exactly one matching OriginConfigured log for this community and revision",
+    409,
+  );
+  insist(
+    matchingConfigIndices.length === 1 && matchingConfigIndices[0] === input.logIndex,
+    matchingConfigIndices.length > 1 ? "duplicate_config_published_log" : "config_log_pairing_mismatch",
+    "Receipt must contain exactly one matching ConfigurationPublished log for this community and revision",
+    409,
+  );
+
   if (checkConfig.alreadyApplied || checkOrigin.alreadyApplied) {
     insist(
       checkConfig.alreadyApplied && checkOrigin.alreadyApplied,
@@ -3523,10 +3643,11 @@ export async function applyCommunityConfigAndRevocationsInTx(
           409,
         );
       }
-      // Always persist the freshly authenticated bytes so corrupt bytes can never remain marked 'ok'.
+      // Always persist the freshly authenticated bytes and clear any stale unauthenticated parsed JSON.
       await ctx.client.query(
         `UPDATE config_revisions
             SET raw_manifest_bytes = $4,
+                parsed_manifest_json = NULL,
                 verified_revocations_json = COALESCE(verified_revocations_json, $5::jsonb),
                 validation_state = 'ok'
           WHERE deployment_id = $1 AND community_id = $2 AND config_revision = $3`,
@@ -3560,6 +3681,10 @@ export async function applyCommunityConfigAndRevocationsInTx(
             SET raw_manifest_bytes = CASE
                   WHEN verified_revocations_json IS NOT NULL OR validation_state = 'ok' THEN raw_manifest_bytes
                   ELSE COALESCE($4, raw_manifest_bytes)
+                END,
+                parsed_manifest_json = CASE
+                  WHEN verified_revocations_json IS NOT NULL OR validation_state = 'ok' THEN parsed_manifest_json
+                  ELSE NULL
                 END,
                 verified_revocations_json = COALESCE(
                   verified_revocations_json,
@@ -3605,7 +3730,8 @@ export async function applyCommunityConfigAndRevocationsInTx(
       if (!retainedDigestOk || !retainedStillCumulative) {
         await ctx.client.query(
           `UPDATE config_revisions
-              SET verified_revocations_json = COALESCE(verified_revocations_json, $4::jsonb),
+              SET parsed_manifest_json = CASE WHEN $6 THEN parsed_manifest_json ELSE NULL END,
+                  verified_revocations_json = COALESCE(verified_revocations_json, $4::jsonb),
                   validation_state = $5
             WHERE deployment_id = $1 AND community_id = $2 AND config_revision = $3`,
           [
@@ -3614,6 +3740,7 @@ export async function applyCommunityConfigAndRevocationsInTx(
             input.configRevision.toString(),
             JSON.stringify(storedSameRevKeys),
             retainedDigestOk ? "invalid" : "missing",
+            retainedDigestOk,
           ],
         );
       }
@@ -3833,8 +3960,12 @@ export async function commitFencedConfigHydration(
       return { applied: false, policyState: null };
     }
 
-    const canonicalLog = await client.query(
-      `SELECT 1 FROM raw_logs
+    const canonicalLog = await client.query<{
+      topic0: string;
+      topics_json: unknown;
+      data_hex: string;
+    }>(
+      `SELECT topic0, topics_json, data_hex FROM raw_logs
         WHERE deployment_id = $1 AND contract_address = $2 AND block_hash = $3
           AND block_number = $4 AND tx_hash = $5 AND log_index = $6
           AND LOWER(topic0) = $7 AND canonical = TRUE`,
@@ -3849,6 +3980,17 @@ export async function commitFencedConfigHydration(
       ],
     );
     if (canonicalLog.rowCount !== 1) return { applied: false, policyState: null };
+    const decodedRepairLog = decodeDirectoryConfigurationPublishedLog({
+      topic0: canonicalLog.rows[0]!.topic0,
+      topicsJson: canonicalLog.rows[0]!.topics_json,
+      dataHex: canonicalLog.rows[0]!.data_hex,
+    });
+    if (
+      decodedRepairLog.communityId !== input.communityId.toLowerCase() ||
+      decodedRepairLog.configRevision !== input.configRevision
+    ) {
+      return { applied: false, policyState: null };
+    }
 
     const commLock = await client.query<{ config_revision: string; policy_state: "ok" | "pending" | "invalid" }>(
       `SELECT config_revision, policy_state FROM communities
@@ -3882,6 +4024,9 @@ export async function commitFencedConfigHydration(
       ],
     );
     if (cfgRow.rowCount !== 1) return { applied: false, policyState: null };
+    if (decodedRepairLog.manifestSha256 !== cfgRow.rows[0]!.manifest_sha256.toLowerCase()) {
+      return { applied: false, policyState: null };
+    }
 
     const storedSameRevRes = await client.query<{ publisher: string; from_block: string }>(
       `SELECT publisher, from_block::text AS from_block
@@ -3944,11 +4089,12 @@ export async function commitFencedConfigHydration(
     }
 
     if (effectiveValidation === "ok") {
-      // Always persist the freshly authenticated bytes and persist the verified revocation set (including []).
+      // Always persist the freshly authenticated bytes, clear or replace parsed JSON from the
+      // authenticated repair, and persist the verified revocation set (including []).
       await client.query(
         `UPDATE config_revisions
             SET raw_manifest_bytes = $4,
-                parsed_manifest_json = COALESCE($5::jsonb, parsed_manifest_json),
+                parsed_manifest_json = $5::jsonb,
                 verified_revocations_json = COALESCE(verified_revocations_json, $6::jsonb),
                 validation_state = 'ok'
           WHERE deployment_id = $1 AND community_id = $2 AND config_revision = $3`,
@@ -4011,7 +4157,8 @@ export async function commitFencedConfigHydration(
         }
       }
     } else {
-      // Preserve authenticated bytes and verified_revocations_json across any number of invalid retries.
+      // Preserve authenticated bytes and verified_revocations_json across any number of invalid retries,
+      // and never persist parsed_manifest_json from an unauthenticated invalid fetch.
       await client.query(
         `UPDATE config_revisions
             SET raw_manifest_bytes = CASE
@@ -4020,11 +4167,11 @@ export async function commitFencedConfigHydration(
                 END,
                 parsed_manifest_json = CASE
                   WHEN verified_revocations_json IS NOT NULL OR validation_state = 'ok' THEN parsed_manifest_json
-                  ELSE $5::jsonb
+                  ELSE NULL
                 END,
                 verified_revocations_json = COALESCE(
                   verified_revocations_json,
-                  CASE WHEN validation_state = 'ok' THEN $6::jsonb ELSE NULL END
+                  CASE WHEN validation_state = 'ok' THEN $5::jsonb ELSE NULL END
                 ),
                 validation_state = 'invalid'
           WHERE deployment_id = $1 AND community_id = $2 AND config_revision = $3`,
@@ -4033,7 +4180,6 @@ export async function commitFencedConfigHydration(
           input.communityId,
           input.configRevision.toString(),
           Buffer.from(input.rawManifestBytes),
-          input.parsedManifestJson ? JSON.stringify(input.parsedManifestJson) : null,
           JSON.stringify(storedSameRevKeys),
         ],
       );
@@ -4282,12 +4428,38 @@ export interface HoldResolutionInput {
   readonly logIndex?: number;
 }
 
+async function freezeDeploymentDurably(
+  pool: PgPool,
+  deploymentId: string,
+  freezeReason: string,
+): Promise<void> {
+  await withTransaction(pool, async (client) => {
+    await client.query(
+      `UPDATE deployments
+          SET freeze_reason = $2,
+              reconciliation_version = reconciliation_version + 1
+        WHERE deployment_id = $1`,
+      [deploymentId, freezeReason],
+    );
+    await client.query(
+      `UPDATE tip_watcher_state
+          SET observed_tip_block = NULL,
+              observed_tip_hash = NULL,
+              covered_from_block = NULL,
+              last_ok_at = NULL,
+              last_error = $2
+        WHERE deployment_id = $1`,
+      [deploymentId, freezeReason],
+    );
+  });
+}
+
 /**
  * Atomically reduces and publishes a new safe reconciled/served block (deriving its
  * timestamp from canonical block_headers), checking expectedReconciliationVersion,
- * refusing backward publication outside rollback, and resolving each named adverse
- * hold individually only after verifying canonical log membership AND a durable
- * projection_applied_events checkpoint (plus projection state presence).
+ * refusing backward publication outside rollback, verifying canonical header coverage
+ * and complete Directory configuration reduction independently of the callback, and
+ * resolving each named adverse hold individually.
  */
 export async function publishSafeStateAndResolveHolds(
   pool: PgPool,
@@ -4300,164 +4472,276 @@ export async function publishSafeStateAndResolveHolds(
     readonly resolutions: readonly HoldResolutionInput[];
   },
 ): Promise<{ readonly resolvedCount: number }> {
-  return withTransaction(pool, async (client) => {
-    const depRes = await client.query<{
-      directory_address: string;
-      posts_address: string;
-      reconciliation_version: string;
-      scanned_block: string | null;
-      reconciled_block: string | null;
-      reconciled_block_hash: string | null;
-      served_block: string | null;
-      served_block_hash: string | null;
-      freeze_reason: string | null;
-    }>(
-      `SELECT directory_address, posts_address, reconciliation_version, scanned_block,
-              reconciled_block, reconciled_block_hash, served_block, served_block_hash,
-              freeze_reason
-         FROM deployments
-        WHERE deployment_id = $1
-        FOR UPDATE`,
-      [input.deploymentId],
-    );
-    insist(depRes.rowCount === 1, "deployment_not_found", "Unknown deployment", 404);
-    const dep = depRes.rows[0]!;
-    insist(dep.freeze_reason === null, "deployment_frozen", `Deployment frozen: ${dep.freeze_reason}`, 503);
-    insist(
-      BigInt(dep.reconciliation_version) === input.expectedReconciliationVersion,
-      "reconciliation_version_mismatch",
-      "Expected reconciliation_version does not match live deployment",
-      409,
-    );
-    insist(
-      dep.scanned_block !== null && BigInt(dep.scanned_block) >= input.safeBlockNumber,
-      "safe_ahead_of_scanned",
-      "Safe block exceeds scanned block",
-      409,
-    );
-    if (dep.reconciled_block !== null) {
-      const curRec = BigInt(dep.reconciled_block);
+  try {
+    return await withTransaction(pool, async (client) => {
+      const depRes = await client.query<{
+        directory_address: string;
+        posts_address: string;
+        reconciliation_version: string;
+        scanned_block: string | null;
+        reconciled_block: string | null;
+        reconciled_block_hash: string | null;
+        served_block: string | null;
+        served_block_hash: string | null;
+        freeze_reason: string | null;
+      }>(
+        `SELECT directory_address, posts_address, reconciliation_version, scanned_block,
+                reconciled_block, reconciled_block_hash, served_block, served_block_hash,
+                freeze_reason
+           FROM deployments
+          WHERE deployment_id = $1
+          FOR UPDATE`,
+        [input.deploymentId],
+      );
+      insist(depRes.rowCount === 1, "deployment_not_found", "Unknown deployment", 404);
+      const dep = depRes.rows[0]!;
+      insist(dep.freeze_reason === null, "deployment_frozen", `Deployment frozen: ${dep.freeze_reason}`, 503);
       insist(
-        input.safeBlockNumber > curRec ||
-          (input.safeBlockNumber === curRec && dep.reconciled_block_hash === input.safeBlockHash),
-        "backward_publication_rejected",
-        "Cannot publish a lower or divergent height outside rollback",
+        BigInt(dep.reconciliation_version) === input.expectedReconciliationVersion,
+        "reconciliation_version_mismatch",
+        "Expected reconciliation_version does not match live deployment",
         409,
       );
-    }
-    if (dep.served_block !== null) {
-      const curServed = BigInt(dep.served_block);
       insist(
-        input.safeBlockNumber > curServed ||
-          (input.safeBlockNumber === curServed && dep.served_block_hash === input.safeBlockHash),
-        "backward_publication_rejected",
-        "Cannot publish below served_block outside rollback",
+        dep.scanned_block !== null && BigInt(dep.scanned_block) >= input.safeBlockNumber,
+        "safe_ahead_of_scanned",
+        "Safe block exceeds scanned block",
         409,
       );
-    }
+      if (dep.reconciled_block !== null) {
+        const curRec = BigInt(dep.reconciled_block);
+        insist(
+          input.safeBlockNumber > curRec ||
+            (input.safeBlockNumber === curRec && dep.reconciled_block_hash === input.safeBlockHash),
+          "backward_publication_rejected",
+          "Cannot publish a lower or divergent height outside rollback",
+          409,
+        );
+      }
+      if (dep.served_block !== null) {
+        const curServed = BigInt(dep.served_block);
+        insist(
+          input.safeBlockNumber > curServed ||
+            (input.safeBlockNumber === curServed && dep.served_block_hash === input.safeBlockHash),
+          "backward_publication_rejected",
+          "Cannot publish below served_block outside rollback",
+          409,
+        );
+      }
 
-    const headerRes = await client.query<{ block_timestamp: string }>(
-      `SELECT block_timestamp FROM block_headers
-        WHERE deployment_id = $1 AND block_number = $2 AND block_hash = $3 AND canonical = TRUE`,
-      [input.deploymentId, input.safeBlockNumber.toString(), input.safeBlockHash],
-    );
-    insist(headerRes.rowCount === 1, "safe_header_not_canonical", "Safe block header must be canonical", 409);
-    const safeBlockTs = Number(headerRes.rows[0]!.block_timestamp);
+      const headerRes = await client.query<{ block_timestamp: string }>(
+        `SELECT block_timestamp FROM block_headers
+          WHERE deployment_id = $1 AND block_number = $2 AND block_hash = $3 AND canonical = TRUE`,
+        [input.deploymentId, input.safeBlockNumber.toString(), input.safeBlockHash],
+      );
+      insist(headerRes.rowCount === 1, "safe_header_not_canonical", "Safe block header must be canonical", 409);
+      const safeBlockTs = Number(headerRes.rows[0]!.block_timestamp);
 
-    if (input.applyReduction) {
-      await input.applyReduction({
-        [SAFE_REDUCTION_BRAND]: true,
-        client,
-        deploymentId: input.deploymentId,
-        directoryAddress: dep.directory_address,
-        postsAddress: dep.posts_address,
-        reconciliationVersion: input.expectedReconciliationVersion,
-        safeBlockNumber: input.safeBlockNumber,
-      });
-    }
+      // Verify the served_block anchor header (when set), contiguous linked canonical
+      // block_headers across (served_block, safeBlockNumber], AND every canonical raw_log and
+      // config_revisions row at <= safeBlockNumber against block_headers (LEFT JOIN so
+      // missing/mismatched headers can NEVER hide an unreduced configuration; any break
+      // triggers durable deployment freeze).
+      if (dep.served_block !== null) {
+        const servedHeaderCheck = await client.query(
+          `SELECT 1 FROM block_headers
+            WHERE deployment_id = $1 AND block_number = $2 AND block_hash = $3 AND canonical = TRUE`,
+          [input.deploymentId, dep.served_block, dep.served_block_hash],
+        );
+        if (servedHeaderCheck.rowCount !== 1) {
+          throw new AggregateError(
+            "canonical_header_coverage_break",
+            `Current served_block ${dep.served_block} lacks its canonical block header`,
+            409,
+          );
+        }
+      }
+      if (dep.served_block !== null && input.safeBlockNumber > BigInt(dep.served_block)) {
+        const prevServed = BigInt(dep.served_block);
+        const expectedCount = input.safeBlockNumber - prevServed;
+        const chainHeaders = await client.query<{
+          block_number: string;
+          block_hash: string;
+          parent_hash: string;
+        }>(
+          `SELECT block_number::text AS block_number, block_hash, parent_hash
+             FROM block_headers
+            WHERE deployment_id = $1
+              AND canonical = TRUE
+              AND block_number > $2
+              AND block_number <= $3
+            ORDER BY block_number ASC`,
+          [input.deploymentId, dep.served_block, input.safeBlockNumber.toString()],
+        );
+        let prevHash = dep.served_block_hash;
+        let expectedHeight = prevServed + 1n;
+        let chainIntact = BigInt(chainHeaders.rows.length) === expectedCount && prevHash !== null;
+        if (chainIntact) {
+          for (const hdr of chainHeaders.rows) {
+            if (BigInt(hdr.block_number) !== expectedHeight || hdr.parent_hash !== prevHash) {
+              chainIntact = false;
+              break;
+            }
+            prevHash = hdr.block_hash;
+            expectedHeight += 1n;
+          }
+          if (prevHash !== input.safeBlockHash) {
+            chainIntact = false;
+          }
+        }
+        if (!chainIntact) {
+          throw new AggregateError(
+            "canonical_header_coverage_break",
+            `Canonical block_headers gap or parent mismatch between served_block ${dep.served_block} and safeBlockNumber ${input.safeBlockNumber}`,
+            409,
+          );
+        }
+      }
 
-    // Independently verify from the canonical scan (raw_logs + block_headers) that EVERY
-    // Directory ConfigurationPublished and OriginConfigured log at <= safeBlockNumber has
-    // its matching applied checkpoint BEFORE advancing served_block (SPEC.md:799-802,808-809,814-815).
-    const unreducedLog = await client.query<{
-      block_number: string;
-      tx_hash: string;
-      log_index: number;
-      topic0: string;
-    }>(
-      `SELECT rl.block_number::text AS block_number, rl.tx_hash, rl.log_index, rl.topic0
-         FROM raw_logs rl
-         JOIN block_headers bh
-           ON bh.deployment_id = rl.deployment_id
-          AND bh.block_hash = rl.block_hash
-          AND bh.block_number = rl.block_number
-          AND bh.canonical = TRUE
-        WHERE rl.deployment_id = $1
-          AND rl.contract_address = $2
-          AND rl.canonical = TRUE
-          AND rl.block_number <= $3
-          AND LOWER(rl.topic0) IN ($4, $5)
-          AND NOT EXISTS (
-            SELECT 1
-              FROM projection_applied_events pae
-             WHERE pae.deployment_id = rl.deployment_id
-               AND pae.contract_address = rl.contract_address
-               AND pae.block_hash = rl.block_hash
-               AND pae.tx_hash = rl.tx_hash
-               AND pae.log_index = rl.log_index
-               AND pae.block_number = rl.block_number
-               AND pae.event_kind = CASE
-                 WHEN LOWER(rl.topic0) = $4 THEN 'community_config_updated'
-                 ELSE 'origin_configured'
-               END
-               AND pae.reconciliation_version <= $6
-          )
-        ORDER BY rl.block_number ASC, rl.tx_index ASC, rl.log_index ASC
-        LIMIT 1`,
-      [
-        input.deploymentId,
-        dep.directory_address,
-        input.safeBlockNumber.toString(),
-        DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED,
-        DIRECTORY_TOPIC_ORIGIN_CONFIGURED,
-        input.expectedReconciliationVersion.toString(),
-      ],
-    );
-    insist(
-      unreducedLog.rowCount === 0,
-      "unreduced_config_log_at_safe_block",
-      `Canonical Directory configuration log ${unreducedLog.rows[0]?.tx_hash ?? ""}:${unreducedLog.rows[0]?.log_index ?? ""} at block ${unreducedLog.rows[0]?.block_number ?? ""} must be reduced before publishing safe block ${input.safeBlockNumber}`,
-      409,
-    );
+      const brokenLogHeader = await client.query<{
+        block_number: string;
+        block_hash: string;
+        tx_hash: string;
+        log_index: number;
+      }>(
+        `SELECT rl.block_number::text AS block_number, rl.block_hash, rl.tx_hash, rl.log_index
+           FROM raw_logs rl
+           LEFT JOIN block_headers bh
+             ON bh.deployment_id = rl.deployment_id
+            AND bh.block_number = rl.block_number
+            AND bh.canonical = TRUE
+          WHERE rl.deployment_id = $1
+            AND rl.contract_address IN ($2, $3)
+            AND rl.canonical = TRUE
+            AND rl.block_number <= $4
+            AND (
+              bh.block_hash IS NULL
+              OR bh.block_hash <> rl.block_hash
+              OR bh.parent_hash <> rl.parent_hash
+            )
+          ORDER BY rl.block_number ASC, rl.tx_index ASC, rl.log_index ASC
+          LIMIT 1`,
+        [input.deploymentId, dep.directory_address, dep.posts_address, input.safeBlockNumber.toString()],
+      );
+      if (brokenLogHeader.rowCount !== 0) {
+        const b = brokenLogHeader.rows[0]!;
+        throw new AggregateError(
+          "canonical_header_coverage_break",
+          `Canonical log ${b.tx_hash}:${b.log_index} at block ${b.block_number} (${b.block_hash}) lacks a consistent canonical block header`,
+          409,
+        );
+      }
 
-    // Also refuse to advance served_block past any canonical config_revisions row not yet reduced into communities.
-    const unreducedCfg = await client.query<{
-      community_id: string;
-      config_revision: string;
-      block_number: string;
-    }>(
-      `SELECT cr.community_id, cr.config_revision::text AS config_revision, cr.block_number::text AS block_number
-         FROM config_revisions cr
-         JOIN communities c
-           ON c.deployment_id = cr.deployment_id
-          AND c.community_id = cr.community_id
-         JOIN block_headers bh
-           ON bh.deployment_id = cr.deployment_id
-          AND bh.block_hash = cr.block_hash
-          AND bh.block_number = cr.block_number
-          AND bh.canonical = TRUE
-        WHERE cr.deployment_id = $1
-          AND cr.block_number <= $2
-          AND cr.config_revision > c.config_revision
-        LIMIT 1`,
-      [input.deploymentId, input.safeBlockNumber.toString()],
-    );
-    insist(
-      unreducedCfg.rowCount === 0,
-      "unreduced_config_revision_at_safe_block",
-      `Canonical config revision ${unreducedCfg.rows[0]?.config_revision ?? ""} at block ${unreducedCfg.rows[0]?.block_number ?? ""} must be reduced before publishing safe block ${input.safeBlockNumber}`,
-      409,
-    );
+      const brokenCfgHeader = await client.query<{
+        community_id: string;
+        config_revision: string;
+        block_number: string;
+      }>(
+        `SELECT cr.community_id, cr.config_revision::text AS config_revision, cr.block_number::text AS block_number
+           FROM config_revisions cr
+           LEFT JOIN block_headers bh
+             ON bh.deployment_id = cr.deployment_id
+            AND bh.block_number = cr.block_number
+            AND bh.canonical = TRUE
+          WHERE cr.deployment_id = $1
+            AND cr.block_number <= $2
+            AND (bh.block_hash IS NULL OR bh.block_hash <> cr.block_hash)
+          LIMIT 1`,
+        [input.deploymentId, input.safeBlockNumber.toString()],
+      );
+      if (brokenCfgHeader.rowCount !== 0) {
+        const b = brokenCfgHeader.rows[0]!;
+        throw new AggregateError(
+          "canonical_header_coverage_break",
+          `Config revision ${b.config_revision} at block ${b.block_number} lacks a consistent canonical block header`,
+          409,
+        );
+      }
+
+      if (input.applyReduction) {
+        await input.applyReduction({
+          [SAFE_REDUCTION_BRAND]: true,
+          client,
+          deploymentId: input.deploymentId,
+          directoryAddress: dep.directory_address,
+          postsAddress: dep.posts_address,
+          reconciliationVersion: input.expectedReconciliationVersion,
+          safeBlockNumber: input.safeBlockNumber,
+        });
+      }
+
+      // Independently verify from raw_logs (already header-verified above) that EVERY canonical
+      // Directory ConfigurationPublished and OriginConfigured log at <= safeBlockNumber has
+      // its matching applied checkpoint BEFORE advancing served_block (SPEC.md:799-802,808-809,814-815).
+      const unreducedLog = await client.query<{
+        block_number: string;
+        tx_hash: string;
+        log_index: number;
+        topic0: string;
+      }>(
+        `SELECT rl.block_number::text AS block_number, rl.tx_hash, rl.log_index, rl.topic0
+           FROM raw_logs rl
+          WHERE rl.deployment_id = $1
+            AND rl.contract_address = $2
+            AND rl.canonical = TRUE
+            AND rl.block_number <= $3
+            AND LOWER(rl.topic0) IN ($4, $5)
+            AND NOT EXISTS (
+              SELECT 1
+                FROM projection_applied_events pae
+               WHERE pae.deployment_id = rl.deployment_id
+                 AND pae.contract_address = rl.contract_address
+                 AND pae.block_hash = rl.block_hash
+                 AND pae.tx_hash = rl.tx_hash
+                 AND pae.log_index = rl.log_index
+                 AND pae.block_number = rl.block_number
+                 AND pae.event_kind = CASE
+                   WHEN LOWER(rl.topic0) = $4 THEN 'community_config_updated'
+                   ELSE 'origin_configured'
+                 END
+                 AND pae.reconciliation_version <= $6
+            )
+          ORDER BY rl.block_number ASC, rl.tx_index ASC, rl.log_index ASC
+          LIMIT 1`,
+        [
+          input.deploymentId,
+          dep.directory_address,
+          input.safeBlockNumber.toString(),
+          DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED,
+          DIRECTORY_TOPIC_ORIGIN_CONFIGURED,
+          input.expectedReconciliationVersion.toString(),
+        ],
+      );
+      insist(
+        unreducedLog.rowCount === 0,
+        "unreduced_config_log_at_safe_block",
+        `Canonical Directory configuration log ${unreducedLog.rows[0]?.tx_hash ?? ""}:${unreducedLog.rows[0]?.log_index ?? ""} at block ${unreducedLog.rows[0]?.block_number ?? ""} must be reduced before publishing safe block ${input.safeBlockNumber}`,
+        409,
+      );
+
+      // Also refuse to advance served_block past any canonical config_revisions row not yet reduced into communities.
+      const unreducedCfg = await client.query<{
+        community_id: string;
+        config_revision: string;
+        block_number: string;
+      }>(
+        `SELECT cr.community_id, cr.config_revision::text AS config_revision, cr.block_number::text AS block_number
+           FROM config_revisions cr
+           JOIN communities c
+             ON c.deployment_id = cr.deployment_id
+            AND c.community_id = cr.community_id
+          WHERE cr.deployment_id = $1
+            AND cr.block_number <= $2
+            AND cr.config_revision > c.config_revision
+          LIMIT 1`,
+        [input.deploymentId, input.safeBlockNumber.toString()],
+      );
+      insist(
+        unreducedCfg.rowCount === 0,
+        "unreduced_config_revision_at_safe_block",
+        `Canonical config revision ${unreducedCfg.rows[0]?.config_revision ?? ""} at block ${unreducedCfg.rows[0]?.block_number ?? ""} must be reduced before publishing safe block ${input.safeBlockNumber}`,
+        409,
+      );
 
     await client.query(
       `UPDATE deployments
@@ -4864,7 +5148,13 @@ export async function publishSafeStateAndResolveHolds(
     }
 
     return { resolvedCount };
-  });
+    });
+  } catch (error) {
+    if (error instanceof AggregateError && error.code === "canonical_header_coverage_break") {
+      await freezeDeploymentDurably(pool, input.deploymentId, "canonical_header_coverage_break");
+    }
+    throw error;
+  }
 }
 
 export async function recordModerationOverride(
