@@ -3,6 +3,7 @@ import test from "node:test";
 import { chromium, type Page } from "playwright";
 import { backingChange } from "./fixtures/feed-edition.ts";
 import { anonymousLive, renewedTitle, titleFromSong, titleFromVideo } from "./fixtures/feed-labels.ts";
+import { profileRefresh } from "./fixtures/feed-profile.ts";
 import { profileWithdrawal } from "./fixtures/feed-races.ts";
 import { base, browse, credit, filters, playClip, profile, readFeed, released, scope } from "./fixtures/feed-journey.ts";
 import { live, uuid, video } from "./fixtures/mixed-projection.ts";
@@ -157,7 +158,8 @@ test("For You in the built anonymous site", { timeout: 180_000 }, async t => {
                 }
                 if (!headers.referer && url.origin === api && url.pathname.startsWith(base + "/") &&
                     (options.playback || (req.resourceType() !== "media" && !url.pathname.endsWith("/media")))) {
-                  if (options.paginate && url.pathname === base + "/feed" && req.method() === "GET") {
+                  if (options.paginate && (url.pathname === base + "/feed" || url.pathname === authorApi) &&
+                      req.method() === "GET") {
                     // Keep the client URL unchanged. The service issues and validates
                     // the smaller window, including the original response headers.
                     url.searchParams.set("limit", "2");
@@ -314,6 +316,8 @@ test("For You in the built anonymous site", { timeout: 180_000 }, async t => {
         page => titleFromSong(page, site), { playback: true });
       await scenario("a video-only title edit refreshes the audio bar without stopping playback",
         page => titleFromVideo(page, site), { playback: true });
+      await scenario("an updated community keeps the profile window and its Previous cursor",
+        page => profileRefresh(page, site), { playback: true, paginate: true });
       await scenario("a video-only page can disprove the edition playing in the audio bar",
         page => backingChange(page, site), { playback: true });
     }, "feed");

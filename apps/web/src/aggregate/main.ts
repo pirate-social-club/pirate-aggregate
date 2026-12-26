@@ -138,10 +138,9 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
     if (!valid) {
       if (request) vetoed.add(request);
       if (!actionScope(page)) paint(time);
-      else {
-        clearPage();
-        status("Checking updated community details…");
-      }
+      // A profile can lose its display grant while its page window
+      // remains valid. Keep the cursor and Previous history together.
+      else clearForRenewal(time);
       if (!request) void load();
       return;
     }
