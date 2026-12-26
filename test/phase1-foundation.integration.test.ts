@@ -5468,6 +5468,11 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     // BOTH freeze for the genuine coverage break rather than being masked by unrelated block 98!
     const hUnrelated98 = `0x${"3".repeat(61)}e98` as Hex;
     const hd = (offset: number) => `0x${"3".repeat(61)}d${offset.toString(16).padStart(2, "0")}` as Hex;
+    // Re-mark admittedStart header canonical after rolledNoRanges demoted unproven headers >= earliestStart.
+    await pool.query(
+      `UPDATE block_headers SET canonical = TRUE WHERE deployment_id = $1 AND block_hash = $2`,
+      [dep6343.deploymentId, hDirStart],
+    );
     await pool.query(
       `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
        VALUES

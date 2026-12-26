@@ -982,7 +982,7 @@ test("Phase 1 PR #2: Unit & contract invariants (SSRF/deadline, media probes, AB
       }
       return [{ address: "93.184.216.34", family: 4 }];
     },
-    transport: async () => ({ status: 200, headers: {}, body: buildValidJpeg() }),
+    transport: async () => ({ status: 200, headers: {}, body: buildValidJpeg(64, 64) }),
   });
   await assert.rejects(
     () =>
