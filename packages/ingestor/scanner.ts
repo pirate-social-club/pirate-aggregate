@@ -4,6 +4,7 @@
 // pre-walk fenced reorg freeze + numeric paged ancestor search, atomic scan + pending-job
 // commits, idle coverage checks, and fenced post-recovery unfreeze (SPEC.md Section 6).
 
+import { randomUUID } from "node:crypto";
 import { keccak256, type Address, type Hex } from "viem";
 import {
   COMMUNITY_DIRECTORY_V3_COMPACT_ABI_JSON,
@@ -42,9 +43,12 @@ import {
   initializeProofAuthorityBaseline,
   publishSafeStateAndResolveHolds,
   refreshHnsRegistryValidityInTx,
+  releaseWorkerLease,
+  renewWorkerLease,
   resetUnservedScannedSuffixFenced,
   rollbackDeploymentToAncestor,
   stageAndApplyPostRevisionInTx,
+  tryAcquireWorkerLease,
   unfreezeDeploymentAfterRecovery,
   verifyPersistedCoverageIntegrity,
   type HoldResolutionInput,
@@ -296,6 +300,7 @@ function samePostState(a: PostsRevisionStateRead | null, b: PostsRevisionStateRe
 
 const DEFAULT_MAX_BLOCKS_PER_CYCLE = 256n;
 const DEFAULT_MAX_ANCHOR_WALK_BLOCKS = 4096;
+const DEFAULT_SCANNER_LEASE_TTL_MS = 120_000;
 const RECONCILE_READ_CONCURRENCY = 8;
 
 async function runWithConcurrency<T>(
@@ -327,8 +332,14 @@ async function walkSingleSourceAnchorToPinned(
   pinnedSafe: RpcBlockHeader,
   maxWalk: number,
 ): Promise<SourceWalkResult> {
-  // Always verify this source's own live safe anchor verbatim (never pruned).
-  const liveAnchor = await source.getBlockByNumber(anchor.number);
+  // Always verify this source's own live safe anchor verbatim (never pruned);
+  // classify transient RPC failures as history_source_unavailable (Neon-R3 #7).
+  let liveAnchor: RpcBlockHeader | null;
+  try {
+    liveAnchor = await source.getBlockByNumber(anchor.number);
+  } catch {
+    throw new AggregateError("history_source_unavailable", `Failed fetching live safe anchor ${anchor.number}`, 503);
+  }
   if (liveAnchor === null || !sameHeader(liveAnchor, anchor)) {
     throw new AggregateError("stale_safe_anchor_mismatch", "Source live safe anchor changed or disagrees", 503);
   }
@@ -440,6 +451,7 @@ async function verifyDeploymentPinsWithDualSources(
   pChainId: number,
   genesisHash: Hex,
   directoryCompactAbiJson: string,
+  liveAnchorBlockNumber?: bigint,
 ): Promise<{ readonly usedFailover: boolean }> {
   let usedFailover = false;
   const dirStart = config.directory.deploymentBlock;
@@ -451,6 +463,18 @@ async function verifyDeploymentPinsWithDualSources(
       sources,
       (s) => s.getCode(address, blockNumber),
       (a, b) => a === b,
+      "dual_source_code_mismatch",
+      true,
+    );
+    if (res.usedFailover) usedFailover = true;
+    return res.value;
+  };
+
+  const readPostsDirectoryChecked = async (postsAddress: Address, blockNumber: bigint): Promise<Address> => {
+    const res = await readDualChecked(
+      sources,
+      (s) => s.getPostsDirectory(postsAddress, blockNumber),
+      (a, b) => a.toLowerCase() === b.toLowerCase(),
       "dual_source_code_mismatch",
       true,
     );
@@ -473,50 +497,111 @@ async function verifyDeploymentPinsWithDualSources(
         return readCodeChecked(address, blockNumber);
       },
       async getPostsDirectoryAt(postsAddress, blockNumber) {
-        const res = await readDualChecked(
-          sources,
-          (s) => s.getPostsDirectory(postsAddress, blockNumber),
-          (a, b) => a.toLowerCase() === b.toLowerCase(),
-          "dual_source_code_mismatch",
-          true,
-        );
-        if (res.usedFailover) usedFailover = true;
-        return res.value;
+        return readPostsDirectoryChecked(postsAddress, blockNumber);
       },
       getDirectoryCompactAbiJson() {
         return directoryCompactAbiJson;
       },
     };
     await verifyDeploymentPinsAtSafeBlock(config, pinnedSafe.number, probe);
-    return { usedFailover };
+  } else {
+    // Symmetric partial start window (supports BOTH Directory-first and Posts-first deployments):
+    // enforce ABI digest, chainId, genesis, and pre-start / start / safe bytecode + Posts.directory()
+    // for every contract whose deploymentBlock <= pinnedSafe.number (PR2-R3).
+    insist(pChainId === config.chainId, "chain_id_mismatch", "Chain ID mismatch", 503);
+    insist(genesisHash === config.genesisHash, "genesis_hash_mismatch", "Genesis hash mismatch", 503);
+    insist(
+      sha256Hex(directoryCompactAbiJson) === config.directory.abiSha256,
+      "directory_abi_mismatch",
+      "Directory ABI SHA-256 mismatch",
+      503,
+    );
+    if (pinnedSafe.number >= dirStart) {
+      if (dirStart > 0n) {
+        const dirBefore = await readCodeChecked(config.directory.address, dirStart - 1n);
+        insist(dirBefore === "0x", "directory_code_before_start", "Directory bytecode exists before deploymentBlock", 503);
+      }
+      const dirAtStart = await readCodeChecked(config.directory.address, dirStart);
+      insist(
+        dirAtStart !== "0x" && keccak256(dirAtStart) === config.directory.runtimeHash,
+        "directory_runtime_mismatch",
+        "Directory runtime Keccak mismatch at start",
+        503,
+      );
+      const dirAtSafe = await readCodeChecked(config.directory.address, pinnedSafe.number);
+      insist(
+        dirAtSafe !== "0x" && keccak256(dirAtSafe) === config.directory.runtimeHash,
+        "directory_runtime_mismatch",
+        "Directory runtime Keccak mismatch at safe block",
+        503,
+      );
+    }
+    if (pinnedSafe.number >= postsStart) {
+      if (postsStart > 0n) {
+        const postsBefore = await readCodeChecked(config.posts.address, postsStart - 1n);
+        insist(postsBefore === "0x", "posts_code_before_start", "Posts bytecode exists before deploymentBlock", 503);
+      }
+      const postsAtStart = await readCodeChecked(config.posts.address, postsStart);
+      insist(
+        postsAtStart !== "0x" && keccak256(postsAtStart) === config.posts.runtimeHash,
+        "posts_runtime_mismatch",
+        "Posts runtime Keccak mismatch at start",
+        503,
+      );
+      const postsAtSafe = await readCodeChecked(config.posts.address, pinnedSafe.number);
+      insist(
+        postsAtSafe !== "0x" && keccak256(postsAtSafe) === config.posts.runtimeHash,
+        "posts_runtime_mismatch",
+        "Posts runtime Keccak mismatch at safe block",
+        503,
+      );
+      const boundDirAtStart = await readPostsDirectoryChecked(config.posts.address, postsStart);
+      insist(
+        boundDirAtStart.toLowerCase() === config.directory.address.toLowerCase(),
+        "posts_directory_mismatch",
+        "Posts.directory() disagrees with admitted Directory at postsStart",
+        503,
+      );
+      const boundDirAtSafe = await readPostsDirectoryChecked(config.posts.address, pinnedSafe.number);
+      insist(
+        boundDirAtSafe.toLowerCase() === config.directory.address.toLowerCase(),
+        "posts_directory_mismatch",
+        "Posts.directory() disagrees with admitted Directory at safe block",
+        503,
+      );
+    }
   }
 
-  // Partial start window (e.g. capped Directory-only cycle before postsStart):
-  // still enforce ABI digest, chainId, genesis, and Directory pre-start / start / safe bytecode pins!
-  insist(
-    sha256Hex(directoryCompactAbiJson) === config.directory.abiSha256,
-    "directory_abi_mismatch",
-    "Directory ABI SHA-256 mismatch",
-    503,
-  );
-  if (pinnedSafe.number >= dirStart) {
-    const dirBefore = await readCodeChecked(config.directory.address, dirStart - 1n);
-    insist(dirBefore === "0x", "directory_code_before_start", "Directory bytecode exists before deploymentBlock", 503);
-    const dirAtStart = await readCodeChecked(config.directory.address, dirStart);
-    insist(
-      dirAtStart !== "0x" && keccak256(dirAtStart) === config.directory.runtimeHash,
-      "directory_runtime_mismatch",
-      "Directory runtime Keccak mismatch at start",
-      503,
-    );
-    const dirAtSafe = await readCodeChecked(config.directory.address, pinnedSafe.number);
-    insist(
-      dirAtSafe !== "0x" && keccak256(dirAtSafe) === config.directory.runtimeHash,
-      "directory_runtime_mismatch",
-      "Directory runtime Keccak mismatch at safe block",
-      503,
-    );
+  // During deep backfill (pinnedSafe < liveAnchorBlockNumber), also verify the live safe anchor
+  // carries the exact pinned runtime hashes and Posts.directory() binding (PR2-R3 #1).
+  if (liveAnchorBlockNumber !== undefined && liveAnchorBlockNumber > pinnedSafe.number) {
+    if (liveAnchorBlockNumber >= dirStart) {
+      const dirLive = await readCodeChecked(config.directory.address, liveAnchorBlockNumber);
+      insist(
+        dirLive !== "0x" && keccak256(dirLive) === config.directory.runtimeHash,
+        "directory_runtime_mismatch",
+        "Directory runtime Keccak mismatch at live safe anchor",
+        503,
+      );
+    }
+    if (liveAnchorBlockNumber >= postsStart) {
+      const postsLive = await readCodeChecked(config.posts.address, liveAnchorBlockNumber);
+      insist(
+        postsLive !== "0x" && keccak256(postsLive) === config.posts.runtimeHash,
+        "posts_runtime_mismatch",
+        "Posts runtime Keccak mismatch at live safe anchor",
+        503,
+      );
+      const dirLive = await readPostsDirectoryChecked(config.posts.address, liveAnchorBlockNumber);
+      insist(
+        dirLive.toLowerCase() === config.directory.address.toLowerCase(),
+        "posts_directory_mismatch",
+        "Posts.directory() disagrees with admitted Directory at live safe anchor",
+        503,
+      );
+    }
   }
+
   return { usedFailover };
 }
 
@@ -1001,6 +1086,14 @@ export type SyncDeploymentOutcome =
   | { readonly status: "waiting_for_confirmations"; readonly safeBlock: bigint; readonly latestBlock: bigint }
   | { readonly status: "stale_safe_head"; readonly safeBlock: bigint; readonly scannedBlock: bigint }
   | {
+      readonly status: "backfilling";
+      readonly scannedBlock: bigint;
+      readonly scannedBlockHash: Hex;
+      readonly safeAnchorBlock: bigint;
+      readonly remainingBlocks: bigint;
+      readonly usedArchiveFailover: boolean;
+    }
+  | {
       readonly status: "reorg_rolled_back";
       readonly ancestorBlockNumber: bigint;
       readonly ancestorBlockHash: Hex;
@@ -1017,9 +1110,10 @@ export type SyncDeploymentOutcome =
 
 /**
  * Runs one complete dual-source ingestion + reduction cycle for one admitted deployment.
- * Every state mutation — including error freezes — is conditioned on the observed
- * reconciliation_version and scanned_block so concurrent or stale cycles return
- * stale_worker cleanly without freezing or clobbering newer recovery (PR2-R2 #6).
+ * Serialized per deployment via a unique-owner worker_leases entry, AND every DB mutation
+ * (including error freezes) is conditioned on reconciliation_version, projection_version,
+ * scanned_block, and served_block so concurrent or paused cycles return stale_worker cleanly
+ * without freezing or clobbering a winning cycle or newer recovery (PR2-R2 #6, PR2-R3 #4, Neon-R3 #2).
  */
 export async function syncDeploymentCycle(
   pool: PgPool,
@@ -1031,9 +1125,35 @@ export async function syncDeploymentCycle(
     readonly maxAnchorWalkBlocks?: number;
     readonly directoryCompactAbiJson?: string;
     readonly ancestorWalkPageSize?: number;
+    readonly clock?: () => number;
+    readonly leaseTtlMs?: number;
+    readonly onAfterScanCommit?: () => void | Promise<void>;
   },
 ): Promise<SyncDeploymentOutcome> {
-  return runDeploymentCycleInternal(pool, config, sources, options, false);
+  const clock = options?.clock ?? (() => Date.now());
+  const leaseKey = `scanner:${config.deploymentId}`;
+  const ownerId = `scanner:${randomUUID()}`;
+  const leaseTtlMs = options?.leaseTtlMs ?? DEFAULT_SCANNER_LEASE_TTL_MS;
+  const acquired = await tryAcquireWorkerLease(pool, {
+    leaseKey,
+    ownerId,
+    nowMs: clock(),
+    ttlMs: leaseTtlMs,
+  });
+  if (!acquired) {
+    return { status: "stale_worker" };
+  }
+  try {
+    return await runDeploymentCycleInternal(
+      pool,
+      config,
+      sources,
+      { ...options, lease: { leaseKey, ownerId, ttlMs: leaseTtlMs, clock } },
+      false,
+    );
+  } finally {
+    await releaseWorkerLease(pool, leaseKey, ownerId).catch(() => {});
+  }
 }
 
 async function runDeploymentCycleInternal(
@@ -1048,6 +1168,13 @@ async function runDeploymentCycleInternal(
         readonly directoryCompactAbiJson?: string;
         readonly ancestorWalkPageSize?: number;
         readonly expectedReconciliationVersion?: bigint;
+        readonly onAfterScanCommit?: () => void | Promise<void>;
+        readonly lease?: {
+          readonly leaseKey: string;
+          readonly ownerId: string;
+          readonly ttlMs: number;
+          readonly clock: () => number;
+        };
       }
     | undefined,
   recoveryMode: boolean,
@@ -1060,13 +1187,14 @@ async function runDeploymentCycleInternal(
 
   const depRes = await pool.query<{
     reconciliation_version: string;
+    projection_version: string;
     scanned_block: string | null;
     scanned_block_hash: string | null;
     served_block: string | null;
     served_block_hash: string | null;
     freeze_reason: string | null;
   }>(
-    `SELECT reconciliation_version, scanned_block, scanned_block_hash,
+    `SELECT reconciliation_version, projection_version, scanned_block, scanned_block_hash,
             served_block, served_block_hash, freeze_reason
        FROM deployments
       WHERE deployment_id = $1`,
@@ -1077,30 +1205,35 @@ async function runDeploymentCycleInternal(
   if (!recoveryMode && dep.freeze_reason !== null) {
     return { status: "frozen", freezeReason: dep.freeze_reason };
   }
+  if (recoveryMode && dep.freeze_reason === null) {
+    return { status: "stale_worker" };
+  }
   const expectedVersion = BigInt(dep.reconciliation_version);
+  const initialProjectionVersion = BigInt(dep.projection_version);
   if (
     options?.expectedReconciliationVersion !== undefined &&
     options.expectedReconciliationVersion !== expectedVersion
   ) {
     return { status: "stale_worker" };
   }
-  const initialScannedBlock = dep.scanned_block !== null ? BigInt(dep.scanned_block) : null;
+  let currentScannedBlock = dep.scanned_block !== null ? BigInt(dep.scanned_block) : null;
+  const initialServedBlock = dep.served_block !== null ? BigInt(dep.served_block) : null;
   const dirStart = config.directory.deploymentBlock;
   const postsStart = config.posts.deploymentBlock;
   const admittedStart = dirStart < postsStart ? dirStart : postsStart;
 
-  // Fence freezes on BOTH observed reconciliation_version AND scanned_block so a concurrent
-  // losing cycle or delayed error can never freeze over a winning cycle or newer recovery (PR2-R2 #6).
-  const freezeAndReturn = async (
-    reason: string,
-    enforceScannedBlock = true,
-  ): Promise<SyncDeploymentOutcome> => {
+  // Fence EVERY freeze on reconciliation_version, projection_version, current scanned_block,
+  // and served_block so a concurrent or paused cycle can NEVER freeze a winning cycle that
+  // already committed or published ahead of it (PR2-R2 #6, PR2-R3 #4, Neon-R3 #2).
+  const freezeAndReturn = async (reason: string): Promise<SyncDeploymentOutcome> => {
     if (recoveryMode) {
       return { status: "frozen", freezeReason: reason };
     }
     const res = await freezeDeployment(pool, config.deploymentId, reason, {
       expectedReconciliationVersion: expectedVersion,
-      ...(enforceScannedBlock ? { expectedScannedBlock: initialScannedBlock } : {}),
+      expectedProjectionVersion: initialProjectionVersion,
+      expectedScannedBlock: currentScannedBlock,
+      expectedServedBlock: initialServedBlock,
     });
     if (!res.frozen) {
       return { status: "stale_worker" };
@@ -1169,20 +1302,44 @@ async function runDeploymentCycleInternal(
     }
   }
 
+  // Distinguish deep historical backfill (more than maxAnchorWalk blocks behind live safe head,
+  // e.g. cold-start of megaeth-6343-v1 millions of blocks behind safe head) from near-head
+  // publication: deep backfill verifies dual-source linkage between pSafe/sSafe at minSafe and
+  // commits strictly parent-linked batches into scanned_block WITHOUT advancing served_block
+  // until the contiguous scanned chain reaches within maxAnchorWalk of minSafe (PR2-R3 #1, Neon-R3 #1).
+  const isDeepBackfill = minSafe - pinnedSafeNum > BigInt(maxAnchorWalk);
+
   let pinnedSafe: RpcBlockHeader;
   try {
-    const hdrRes = await fetchHeaderChecked(sources, pinnedSafeNum);
-    if (hdrRes.usedFailover) usedArchiveFailover = true;
-    pinnedSafe = hdrRes.header;
-    const linkRes = await verifySafeAnchorLinkageDual(sources, pSafe, sSafe, pinnedSafe, maxAnchorWalk);
-    if (linkRes.usedFailover) usedArchiveFailover = true;
+    if (isDeepBackfill) {
+      const minSafeHdrRes = await fetchHeaderChecked(sources, minSafe);
+      if (minSafeHdrRes.usedFailover) usedArchiveFailover = true;
+      const anchorLinkRes = await verifySafeAnchorLinkageDual(
+        sources,
+        pSafe,
+        sSafe,
+        minSafeHdrRes.header,
+        maxAnchorWalk,
+      );
+      if (anchorLinkRes.usedFailover) usedArchiveFailover = true;
+      const hdrRes = await fetchHeaderChecked(sources, pinnedSafeNum);
+      if (hdrRes.usedFailover) usedArchiveFailover = true;
+      pinnedSafe = hdrRes.header;
+    } else {
+      const hdrRes = await fetchHeaderChecked(sources, pinnedSafeNum);
+      if (hdrRes.usedFailover) usedArchiveFailover = true;
+      pinnedSafe = hdrRes.header;
+      const linkRes = await verifySafeAnchorLinkageDual(sources, pSafe, sSafe, pinnedSafe, maxAnchorWalk);
+      if (linkRes.usedFailover) usedArchiveFailover = true;
+    }
   } catch (error) {
     const reason = error instanceof AggregateError ? error.code : "dual_source_header_mismatch";
     return await freezeAndReturn(reason);
   }
 
   // 2. Await full immutable deployment pin verification (ABI SHA-256, chainId, genesis,
-  //    pre-start empty code, start code, safe code, Posts.directory()) BEFORE any writes (Finding 1).
+  //    pre-start empty code, start code, safe code, Posts.directory(), and live minSafe code
+  //    during deep backfill) BEFORE any writes (Finding 1, PR2-R3 #1).
   try {
     const pinRes = await verifyDeploymentPinsWithDualSources(
       config,
@@ -1191,6 +1348,7 @@ async function runDeploymentCycleInternal(
       pChainId,
       genesisHash,
       directoryCompactAbiJson,
+      isDeepBackfill ? minSafe : undefined,
     );
     if (pinRes.usedFailover) usedArchiveFailover = true;
   } catch (error) {
@@ -1336,56 +1494,22 @@ async function runDeploymentCycleInternal(
     }
   }
 
-  // 4. Verify baseline provenance on EVERY cycle before reuse (catching replaced dirStart after
-  //    a crash between baseline init and first scan) and ensure BOTH proof_authority_baselines
-  //    AND live proof_authorities exist at dirStart (Finding 10, PR2-R2 #6).
+  // 4a. Verify existing proof_authority_baselines provenance BEFORE scanning so a replaced
+  //     dirStart after a crash between baseline init and first scan is caught immediately (PR2-R2 #6).
+  let cachedDirStartHash: Hex | null = null;
   if (pinnedSafe.number >= dirStart) {
     try {
       const existingBaseRes = await pool.query<{ proof_type: "web2" | "hns"; block_hash: string | null }>(
         `SELECT proof_type, block_hash FROM proof_authority_baselines WHERE deployment_id = $1`,
         [config.deploymentId],
       );
-      const existingLiveRes = await pool.query<{ proof_type: "web2" | "hns" }>(
-        `SELECT proof_type FROM proof_authorities WHERE deployment_id = $1`,
-        [config.deploymentId],
-      );
-      const baseMap = new Map(existingBaseRes.rows.map((r) => [r.proof_type, r.block_hash]));
-      const liveSet = new Set(existingLiveRes.rows.map((r) => r.proof_type));
-
       const dirStartHdrRes = await fetchHeaderChecked(sources, dirStart);
       if (dirStartHdrRes.usedFailover) usedArchiveFailover = true;
-      const dirStartHash = dirStartHdrRes.header.hash;
+      cachedDirStartHash = dirStartHdrRes.header.hash;
 
-      for (const pt of ["web2", "hns"] as const) {
-        const recordedHash = baseMap.get(pt);
-        if (recordedHash !== undefined && recordedHash !== null && recordedHash !== dirStartHash) {
+      for (const row of existingBaseRes.rows) {
+        if (row.block_hash !== null && row.block_hash !== cachedDirStartHash) {
           return await freezeAndReturn("conflicting_proof_baseline");
-        }
-      }
-
-      const needsAnyBaseline =
-        !baseMap.has("web2") || !baseMap.has("hns") || !liveSet.has("web2") || !liveSet.has("hns");
-      if (needsAnyBaseline) {
-        for (const pt of ["web2", "hns"] as const) {
-          if (!baseMap.has(pt) || !liveSet.has(pt)) {
-            const authRes = await readDualChecked(
-              sources,
-              (s) => s.getProofAuthority(config.directory.address, pt, dirStart),
-              sameAuthority,
-              "dual_source_authority_mismatch",
-              true,
-            );
-            if (authRes.usedFailover) usedArchiveFailover = true;
-            await initializeProofAuthorityBaseline(pool, {
-              deploymentId: config.deploymentId,
-              proofType: pt,
-              verifier: authRes.value.verifier,
-              generation: authRes.value.generation,
-              invalidatedAtSec: authRes.value.invalidatedAtSec,
-              blockNumber: dirStart,
-              blockHash: dirStartHash,
-            });
-          }
         }
       }
     } catch (error) {
@@ -1603,7 +1727,9 @@ async function runDeploymentCycleInternal(
       }
     }
 
-    // Build atomic pending worker jobs staged alongside block_headers, raw_logs, scan_ranges (SPEC.md:801).
+    // Decode EVERY tracked Directory and Posts log BEFORE committing the scan batch so a malformed
+    // known event (such as ListingChanged) freezes cleanly BEFORE advancing scanned_block (PR2-R3 #4),
+    // while building atomic pending worker jobs staged alongside block_headers, raw_logs, scan_ranges.
     const zeroBytes32 = "0x0000000000000000000000000000000000000000000000000000000000000000" as Hex;
     const pendingJobs: PendingWorkerJobInput[] = [
       {
@@ -1619,12 +1745,12 @@ async function runDeploymentCycleInternal(
     ];
     try {
       for (const log of allVerifiedLogs) {
-        if (
-          log.contractAddress === config.directory.address &&
-          log.topic0 === DIRECTORY_EVENT_TOPICS.ConfigurationPublished
-        ) {
+        if (log.contractAddress === config.directory.address) {
           const decoded = decodeDirectoryRawLog({ topics: log.topics, data: log.dataHex });
-          if (decoded?.eventName === "ConfigurationPublished") {
+          if (
+            log.topic0 === DIRECTORY_EVENT_TOPICS.ConfigurationPublished &&
+            decoded?.eventName === "ConfigurationPublished"
+          ) {
             pendingJobs.push({
               jobKind: "config_hydrate",
               communityId: decoded.communityId,
@@ -1636,12 +1762,9 @@ async function runDeploymentCycleInternal(
               logIndex: log.logIndex,
             });
           }
-        } else if (
-          log.contractAddress === config.posts.address &&
-          log.topic0 === POSTS_EVENT_TOPICS.PostRevisionPublished
-        ) {
+        } else if (log.contractAddress === config.posts.address) {
           const decoded = decodePostsRawLog({ topics: log.topics, data: log.dataHex });
-          if (decoded !== null) {
+          if (log.topic0 === POSTS_EVENT_TOPICS.PostRevisionPublished && decoded !== null) {
             pendingJobs.push({
               jobKind: "post_hydrate",
               communityId: decoded.communityId,
@@ -1685,9 +1808,159 @@ async function runDeploymentCycleInternal(
         return { status: "stale_worker" };
       }
       const reason = error instanceof AggregateError ? error.code : "scan_batch_commit_failed";
-      // Conditioned on initialScannedBlock: if a concurrent cycle already advanced scanned_block,
-      // freezeAndReturn detects the change and returns stale_worker without freezing (PR2-R2 #6)!
-      return await freezeAndReturn(reason, true);
+      return await freezeAndReturn(reason);
+    }
+    // Advance tracked scanned_block immediately after Step 5 commits so any subsequent freeze
+    // checks the post-scan cursor AND initial projection_version/served_block (PR2-R3 #4, Neon-R3 #2).
+    currentScannedBlock = pinnedSafe.number;
+    if (options?.onAfterScanCommit) {
+      await options.onAfterScanCommit();
+    }
+  }
+
+  // 4b. Initialize missing proof_authority_baselines + live proof_authorities at dirStart AFTER
+  //     dirStart raw_logs are durably committed, deriving exact pre-event constructor state when
+  //     same-block Web2ProofsInvalidated/HnsProofsInvalidated occur in dirStart (PR2-R3 #6, #14).
+  if (pinnedSafe.number >= dirStart) {
+    try {
+      const existingBaseRes = await pool.query<{ proof_type: "web2" | "hns"; block_hash: string | null }>(
+        `SELECT proof_type, block_hash FROM proof_authority_baselines WHERE deployment_id = $1`,
+        [config.deploymentId],
+      );
+      const existingLiveRes = await pool.query<{ proof_type: "web2" | "hns" }>(
+        `SELECT proof_type FROM proof_authorities WHERE deployment_id = $1`,
+        [config.deploymentId],
+      );
+      const baseMap = new Map(existingBaseRes.rows.map((r) => [r.proof_type, r.block_hash]));
+      const liveSet = new Set(existingLiveRes.rows.map((r) => r.proof_type));
+      const needsAnyBaseline =
+        !baseMap.has("web2") || !baseMap.has("hns") || !liveSet.has("web2") || !liveSet.has("hns");
+
+      if (needsAnyBaseline) {
+        const dirStartHash = cachedDirStartHash ?? (await fetchHeaderChecked(sources, dirStart)).header.hash;
+        const startLogsRes = await pool.query<{ topics_json: Hex[]; data_hex: Hex }>(
+          `SELECT topics_json, data_hex FROM raw_logs
+            WHERE deployment_id = $1
+              AND contract_address = $2
+              AND block_number = $3
+              AND canonical = TRUE
+            ORDER BY tx_index ASC, log_index ASC`,
+          [config.deploymentId, config.directory.address, dirStart.toString()],
+        );
+        const startEvents: DecodedDirectoryEvent[] = [];
+        for (const r of startLogsRes.rows) {
+          const decoded = decodeDirectoryRawLog({ topics: r.topics_json, data: r.data_hex });
+          if (decoded !== null) startEvents.push(decoded);
+        }
+
+        for (const pt of ["web2", "hns"] as const) {
+          if (!baseMap.has(pt) || !liveSet.has(pt)) {
+            const authRes = await readDualChecked(
+              sources,
+              (s) => s.getProofAuthority(config.directory.address, pt, dirStart),
+              sameAuthority,
+              "dual_source_authority_mismatch",
+              true,
+            );
+            if (authRes.usedFailover) usedArchiveFailover = true;
+            const endState = authRes.value;
+
+            const invEventName = pt === "web2" ? "Web2ProofsInvalidated" : "HnsProofsInvalidated";
+            const startInvs = startEvents.filter(
+              (ev): ev is Extract<DecodedDirectoryEvent, { readonly eventName: "Web2ProofsInvalidated" | "HnsProofsInvalidated" }> =>
+                ev.eventName === invEventName,
+            );
+
+            let initVerifier: Address;
+            let initGeneration: bigint;
+            let initInvalidatedAtSec: number;
+            if (startInvs.length === 0) {
+              insist(
+                endState.generation === 1n && endState.invalidatedAtSec === 0,
+                "conflicting_proof_baseline",
+                `End-of-start-block ${pt} authority has generation=${endState.generation} without same-block invalidation logs`,
+                409,
+              );
+              initVerifier = endState.verifier;
+              initGeneration = 1n;
+              initInvalidatedAtSec = 0;
+            } else {
+              // CommunityDirectoryV3.sol constructor always initializes generation = 1, invalidatedAt = 0;
+              // first invalidation carries the exact pre-invalidation verifier. Verify simulated replay
+              // across dirStart reproduces the live end-of-dirStart on-chain authority verbatim!
+              initVerifier = startInvs[0]!.previousVerifier;
+              initGeneration = 1n;
+              initInvalidatedAtSec = 0;
+              let simVerifier = initVerifier.toLowerCase();
+              let simGen = initGeneration;
+              let simInvAt = initInvalidatedAtSec;
+              for (const ev of startEvents) {
+                if (ev.eventName === invEventName) {
+                  insist(ev.generation === simGen + 1n, "conflicting_proof_baseline", `Non-contiguous same-block ${pt} generation`, 409);
+                  simVerifier = ev.newVerifier.toLowerCase();
+                  simGen = ev.generation;
+                  simInvAt = ev.invalidatedAtSec;
+                } else if (ev.eventName === "VerificationRolesChanged") {
+                  simVerifier = (pt === "web2" ? ev.web2Verifier : ev.namespaceVerifier).toLowerCase();
+                }
+              }
+              insist(
+                simVerifier === endState.verifier.toLowerCase() &&
+                  simGen === endState.generation &&
+                  simInvAt === endState.invalidatedAtSec,
+                "conflicting_proof_baseline",
+                `Simulated ${pt} replay at dirStart disagrees with on-chain authority state`,
+                409,
+              );
+            }
+
+            await initializeProofAuthorityBaseline(pool, {
+              deploymentId: config.deploymentId,
+              proofType: pt,
+              verifier: initVerifier,
+              generation: initGeneration,
+              invalidatedAtSec: initInvalidatedAtSec,
+              blockNumber: dirStart,
+              blockHash: dirStartHash,
+              expectedReconciliationVersion: expectedVersion,
+              allowWhileFrozen: recoveryMode,
+            });
+          }
+        }
+      }
+    } catch (error) {
+      if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
+        return { status: "stale_worker" };
+      }
+      const reason = error instanceof AggregateError ? error.code : "history_source_unavailable";
+      return await freezeAndReturn(reason);
+    }
+  }
+
+  // Deep backfill stops cleanly after committing verified parent-linked history into scanned_block,
+  // keeping unproved history out of served_block until the chain connects within maxAnchorWalk of
+  // BOTH live safe anchors (PR2-R3 #1, Neon-R3 #1).
+  if (isDeepBackfill) {
+    return {
+      status: "backfilling",
+      scannedBlock: pinnedSafe.number,
+      scannedBlockHash: pinnedSafe.hash,
+      safeAnchorBlock: minSafe,
+      remainingBlocks: minSafe - pinnedSafe.number,
+      usedArchiveFailover,
+    };
+  }
+
+  // Renew scanner lease before Step 6 reconciliation & publication if held.
+  if (options?.lease !== undefined) {
+    const renewed = await renewWorkerLease(pool, {
+      leaseKey: options.lease.leaseKey,
+      ownerId: options.lease.ownerId,
+      nowMs: options.lease.clock(),
+      ttlMs: options.lease.ttlMs,
+    });
+    if (!renewed) {
+      return { status: "stale_worker" };
     }
   }
 
@@ -1780,7 +2053,7 @@ async function runDeploymentCycleInternal(
 
   // Verify HNS registry code hashes at pinnedSafe across primary & secondary (SPEC.md:817, Finding 9).
   const registryValidity = new Map<string, boolean>();
-  const postScanFreeze = (reason: string) => freezeAndReturn(reason, false);
+  const postScanFreeze = (reason: string) => freezeAndReturn(reason);
   try {
     for (const [registryAddr, expectedCodeHash] of admittedRegistriesMap.entries()) {
       const codeRes = await readDualChecked(
@@ -1868,6 +2141,18 @@ async function runDeploymentCycleInternal(
     }
   }
 
+  // Final pinned safe-head recheck across BOTH sources BEFORE BOTH idle unfreeze/return AND
+  // non-idle publication so a same-height replacement during registry or state reads can never
+  // reopen or return synced on a replaced hash (PR2-R3 #5).
+  try {
+    const finalRecheck = await fetchHeaderChecked(sources, pinnedSafe.number);
+    if (!sameHeader(finalRecheck.header, pinnedSafe)) {
+      return await postScanFreeze("safe_head_changed_during_publish");
+    }
+  } catch {
+    return await postScanFreeze("safe_head_changed_during_publish");
+  }
+
   // Idle check: ALWAYS verify persisted coverage integrity even when already at pinnedSafe (Finding 9).
   let registryValidityChanged = false;
   if (registryValidity.size > 0) {
@@ -1904,6 +2189,8 @@ async function runDeploymentCycleInternal(
       await unfreezeDeploymentAfterRecovery(pool, {
         deploymentId: config.deploymentId,
         expectedReconciliationVersion: expectedVersion,
+        expectedServedBlock: pinnedSafe.number,
+        expectedServedBlockHash: pinnedSafe.hash,
         registryValidity,
       });
     }
@@ -1915,16 +2202,6 @@ async function runDeploymentCycleInternal(
       resolvedHolds: 0,
       usedArchiveFailover,
     };
-  }
-
-  // Final pinned safe-head recheck across BOTH sources before publishing.
-  try {
-    const finalRecheck = await fetchHeaderChecked(sources, pinnedSafe.number);
-    if (!sameHeader(finalRecheck.header, pinnedSafe)) {
-      return await postScanFreeze("safe_head_changed_during_publish");
-    }
-  } catch {
-    return await postScanFreeze("safe_head_changed_during_publish");
   }
 
   try {
@@ -2223,14 +2500,19 @@ async function runDeploymentCycleInternal(
 }
 
 /**
- * Fenced post-freeze recovery step (PR2-R2 #1, Finding 10):
- * Keeps the deployment FROZEN while:
- * 1) Verifying live anchors at served_block (rolling back if served_block itself was orphaned);
- * 2) Discarding any suspect unserved scanned suffix (served_block, scanned_block] and bumping
- *    reconciliation_version so missing same-hash logs are refetched rather than skipped;
- * 3) Running a complete recovery scan + dual-source pin check + HNS registry check + full
- *    on-chain state reconciliation through one qualified live safe head;
- * 4) Atomically publishing and clearing freeze_reason = NULL ONLY once reconciliation passes.
+ * Fenced post-freeze recovery step (PR2-R2 #1, PR2-R3 #1/#3/#5/#6, Finding 10):
+ * Requires a FROZEN deployment, acquires the per-deployment scanner lease, and keeps
+ * the deployment FROZEN while:
+ * 0) Qualifying BOTH sources against this exact deployment (chainId, genesis, safe anchors,
+ *    ABI/runtime/Posts.directory pins) BEFORE any rollback or suffix reset;
+ * 1) Verifying live anchors at served_block (revalidating ancestor & heads before rolling back
+ *    if served_block itself was orphaned);
+ * 2) Discarding any suspect unserved scanned suffix (served_block, scanned_block] OR orphaned
+ *    pre-first-scan baselines (when served_block IS NULL), marking freeze_reason =
+ *    'recovery_backfilling' so subsequent bounded backfill restarts reuse verified progress;
+ * 3) Running a complete recovery scan/backfill + pin check + HNS registry check + full on-chain
+ *    state reconciliation through one qualified live safe head;
+ * 4) Atomically publishing and clearing freeze_reason = NULL ONLY once fully connected & reconciled.
  */
 export async function reopenFrozenDeploymentAfterRecovery(
   pool: PgPool,
@@ -2243,146 +2525,294 @@ export async function reopenFrozenDeploymentAfterRecovery(
     readonly maxAnchorWalkBlocks?: number;
     readonly scanOptions?: AdaptiveScanOptions;
     readonly ancestorWalkPageSize?: number;
+    readonly maxBackfillCycles?: number;
+    readonly clock?: () => number;
+    readonly leaseTtlMs?: number;
   },
-): Promise<{ readonly unfrozen: boolean; readonly reconciliationVersion: bigint }> {
+): Promise<{
+  readonly unfrozen: boolean;
+  readonly backfilling?: boolean;
+  readonly scannedBlock?: bigint;
+  readonly remainingBlocks?: bigint;
+  readonly reconciliationVersion: bigint;
+}> {
   assertIndependentSources(sources);
   const directoryCompactAbiJson = options?.directoryCompactAbiJson ?? COMMUNITY_DIRECTORY_V3_COMPACT_ABI_JSON;
   const ancestorPageSize = options?.ancestorWalkPageSize ?? 128;
+  const maxAnchorWalk = options?.maxAnchorWalkBlocks ?? DEFAULT_MAX_ANCHOR_WALK_BLOCKS;
+  const maxBackfillCycles = Math.max(1, options?.maxBackfillCycles ?? 1);
+  const clock = options?.clock ?? (() => Date.now());
+  const leaseKey = `scanner:${config.deploymentId}`;
+  const ownerId = `recovery:${randomUUID()}`;
+  const leaseTtlMs = options?.leaseTtlMs ?? DEFAULT_SCANNER_LEASE_TTL_MS;
   const dirStart = config.directory.deploymentBlock;
   const postsStart = config.posts.deploymentBlock;
   const admittedStart = dirStart < postsStart ? dirStart : postsStart;
 
-  const depRes = await pool.query<{
-    reconciliation_version: string;
-    scanned_block: string | null;
-    scanned_block_hash: Hex | null;
-    served_block: string | null;
-    served_block_hash: Hex | null;
-    freeze_reason: string | null;
-  }>(
-    `SELECT reconciliation_version, scanned_block, scanned_block_hash,
-            served_block, served_block_hash, freeze_reason
-       FROM deployments
-      WHERE deployment_id = $1`,
-    [config.deploymentId],
-  );
-  insist(depRes.rowCount === 1, "deployment_not_found", `Unknown deployment ${config.deploymentId}`, 404);
-  let dep = depRes.rows[0]!;
-  let currentVersion = BigInt(dep.reconciliation_version);
-  if (
-    options?.expectedReconciliationVersion !== undefined &&
-    options.expectedReconciliationVersion !== currentVersion
-  ) {
-    throw new AggregateError("reconciliation_version_mismatch", "Expected reconciliation_version changed before recovery", 409);
+  const acquired = await tryAcquireWorkerLease(pool, {
+    leaseKey,
+    ownerId,
+    nowMs: clock(),
+    ttlMs: leaseTtlMs,
+  });
+  if (!acquired) {
+    throw new AggregateError("reconciliation_version_mismatch", "Scanner lease is held by another worker", 409);
   }
 
-  // Step 1: Verify retained served_block against live chain (if set). If served_block itself was
-  // replaced on live chain, roll back cleanly to the live common ancestor while remaining frozen.
-  if (dep.served_block !== null && dep.served_block_hash !== null) {
-    const servedNum = BigInt(dep.served_block);
-    const liveServed = (await fetchHeaderChecked(sources, servedNum)).header;
-    if (liveServed.hash !== dep.served_block_hash) {
-      let ancestor: { readonly number: bigint; readonly hash: Hex } | null = null;
-      let preStartAncestorHeader: ScannedBlockHeaderInput | undefined;
-      let pageCursor = servedNum;
-      for (;;) {
-        const persistedPage = await pool.query<{ block_number: string; block_hash: string }>(
-          `SELECT bh.block_number::text AS block_number, bh.block_hash
-             FROM block_headers bh
-            WHERE bh.deployment_id = $1 AND bh.canonical = TRUE AND bh.block_number < $2
-            ORDER BY bh.block_number DESC
-            LIMIT $3`,
-          [config.deploymentId, pageCursor.toString(), ancestorPageSize],
+  try {
+    const depRes = await pool.query<{
+      reconciliation_version: string;
+      scanned_block: string | null;
+      scanned_block_hash: Hex | null;
+      served_block: string | null;
+      served_block_hash: Hex | null;
+      freeze_reason: string | null;
+    }>(
+      `SELECT reconciliation_version, scanned_block, scanned_block_hash,
+              served_block, served_block_hash, freeze_reason
+         FROM deployments
+        WHERE deployment_id = $1`,
+      [config.deploymentId],
+    );
+    insist(depRes.rowCount === 1, "deployment_not_found", `Unknown deployment ${config.deploymentId}`, 404);
+    let dep = depRes.rows[0]!;
+    insist(dep.freeze_reason !== null, "deployment_not_frozen", "Recovery requires a frozen deployment", 409);
+    let currentVersion = BigInt(dep.reconciliation_version);
+    if (
+      options?.expectedReconciliationVersion !== undefined &&
+      options.expectedReconciliationVersion !== currentVersion
+    ) {
+      throw new AggregateError("reconciliation_version_mismatch", "Expected reconciliation_version changed before recovery", 409);
+    }
+
+    // Step 0: Qualify BOTH sources against this admitted deployment BEFORE any rollback or suffix
+    // reset so agreeing wrong-network sources can NEVER rewind history or clear projections (PR2-R3 #3).
+    let pc: number;
+    let sc: number;
+    let pg: RpcBlockHeader | null;
+    let sg: RpcBlockHeader | null;
+    let pSafe: RpcBlockHeader;
+    let sSafe: RpcBlockHeader;
+    let pLatest: RpcBlockHeader;
+    let sLatest: RpcBlockHeader;
+    try {
+      [pc, sc, pg, sg, pSafe, sSafe, pLatest, sLatest] = await Promise.all([
+        sources.primary.getChainId(),
+        sources.secondary.getChainId(),
+        sources.primary.getBlockByNumber(0n),
+        sources.secondary.getBlockByNumber(0n),
+        sources.primary.getSafeBlock(),
+        sources.secondary.getSafeBlock(),
+        sources.primary.getLatestBlock(),
+        sources.secondary.getLatestBlock(),
+      ]);
+    } catch (error) {
+      const reason = error instanceof AggregateError ? error.code : "history_source_unavailable";
+      throw new AggregateError(reason, `Recovery source qualification failed (${reason})`, 503);
+    }
+    insist(
+      pc === config.chainId &&
+        sc === config.chainId &&
+        pg !== null &&
+        sg !== null &&
+        pg.hash === config.genesisHash &&
+        sg.hash === config.genesisHash,
+      "deployment_pin_mismatch",
+      "Recovery sources do not match admitted chainId and genesisHash",
+      503,
+    );
+
+    const minLatest = pLatest.number < sLatest.number ? pLatest.number : sLatest.number;
+    const minSafe = pSafe.number < sSafe.number ? pSafe.number : sSafe.number;
+    if (minSafe < admittedStart) {
+      if (dep.served_block === null && dep.scanned_block === null) {
+        const baseExists = await pool.query(
+          `SELECT 1 FROM proof_authority_baselines WHERE deployment_id = $1 LIMIT 1`,
+          [config.deploymentId],
         );
-        if (persistedPage.rowCount === 0) break;
-        for (const row of persistedPage.rows) {
-          const hNum = BigInt(row.block_number);
-          pageCursor = hNum;
-          const live = (await fetchHeaderChecked(sources, hNum)).header;
-          if (live.hash === row.block_hash) {
-            ancestor = { number: hNum, hash: live.hash };
-            break;
-          }
+        if ((baseExists.rowCount ?? 0) > 0) {
+          const resetRes = await resetUnservedScannedSuffixFenced(pool, {
+            deploymentId: config.deploymentId,
+            expectedReconciliationVersion: currentVersion,
+          });
+          currentVersion = resetRes.reconciliationVersion;
         }
-        if (ancestor !== null) break;
+        return unfreezeDeploymentAfterRecovery(pool, {
+          deploymentId: config.deploymentId,
+          expectedReconciliationVersion: currentVersion,
+          expectedServedBlock: null,
+          expectedServedBlockHash: null,
+        });
       }
-      if (ancestor === null) {
-        const preStartNum = admittedStart > 0n ? admittedStart - 1n : 0n;
-        const preHdr = (await fetchHeaderChecked(sources, preStartNum)).header;
-        preStartAncestorHeader = {
-          blockNumber: preHdr.number,
-          blockHash: preHdr.hash,
-          parentHash: preHdr.parentHash,
-          blockTimestampSec: preHdr.timestampSec,
-        };
-        ancestor = { number: preHdr.number, hash: preHdr.hash };
+      throw new AggregateError(
+        "recovery_incomplete_before_start",
+        "Recovery sources report safe head below deployment start while state already exists",
+        409,
+      );
+    }
+    insist(
+      minSafe < minLatest && pSafe.number < pLatest.number && sSafe.number < sLatest.number,
+      "recovery_incomplete_waiting_for_confirmations",
+      "Recovery requires safe head strictly below both observed tips",
+      409,
+    );
+
+    const minSafeHdr = (await fetchHeaderChecked(sources, minSafe)).header;
+    await verifySafeAnchorLinkageDual(sources, pSafe, sSafe, minSafeHdr, maxAnchorWalk);
+    await verifyDeploymentPinsWithDualSources(
+      config,
+      sources,
+      minSafeHdr,
+      pc,
+      pg.hash,
+      directoryCompactAbiJson,
+    );
+
+    // Step 1: Verify retained served_block against qualified live chain (if set). If served_block
+    // itself was replaced on live chain, find common ancestor, revalidate heads & ancestor, and
+    // roll back cleanly while remaining frozen.
+    if (dep.served_block !== null && dep.served_block_hash !== null) {
+      const servedNum = BigInt(dep.served_block);
+      const liveServed = (await fetchHeaderChecked(sources, servedNum)).header;
+      if (liveServed.hash !== dep.served_block_hash) {
+        let ancestor: { readonly number: bigint; readonly hash: Hex } | null = null;
+        let preStartAncestorHeader: ScannedBlockHeaderInput | undefined;
+        let pageCursor = servedNum;
+        for (;;) {
+          const persistedPage = await pool.query<{ block_number: string; block_hash: string }>(
+            `SELECT bh.block_number::text AS block_number, bh.block_hash
+               FROM block_headers bh
+              WHERE bh.deployment_id = $1 AND bh.canonical = TRUE AND bh.block_number < $2
+              ORDER BY bh.block_number DESC
+              LIMIT $3`,
+            [config.deploymentId, pageCursor.toString(), ancestorPageSize],
+          );
+          if (persistedPage.rowCount === 0) break;
+          for (const row of persistedPage.rows) {
+            const hNum = BigInt(row.block_number);
+            pageCursor = hNum;
+            const live = (await fetchHeaderChecked(sources, hNum)).header;
+            if (live.hash === row.block_hash) {
+              ancestor = { number: hNum, hash: live.hash };
+              break;
+            }
+          }
+          if (ancestor !== null) break;
+        }
+        if (ancestor === null) {
+          const preStartNum = admittedStart > 0n ? admittedStart - 1n : 0n;
+          const preHdr = (await fetchHeaderChecked(sources, preStartNum)).header;
+          preStartAncestorHeader = {
+            blockNumber: preHdr.number,
+            blockHash: preHdr.hash,
+            parentHash: preHdr.parentHash,
+            blockTimestampSec: preHdr.timestampSec,
+          };
+          ancestor = { number: preHdr.number, hash: preHdr.hash };
+        }
+        // Revalidate live served head, ancestor, and safe anchor immediately before committing rollback (PR2-R3 #3).
+        const recheckServed = (await fetchHeaderChecked(sources, servedNum)).header;
+        insist(recheckServed.hash === liveServed.hash, "safe_head_changed_during_recovery", "Served-height live hash changed during ancestor walk", 409);
+        const recheckAnc = (await fetchHeaderChecked(sources, ancestor.number)).header;
+        insist(recheckAnc.hash === ancestor.hash, "safe_head_changed_during_recovery", "Ancestor hash changed before rollback commit", 409);
+        const recheckMinSafe = (await fetchHeaderChecked(sources, minSafe)).header;
+        insist(sameHeader(recheckMinSafe, minSafeHdr), "safe_head_changed_during_recovery", "Safe anchor changed before rollback commit", 409);
+
+        const fenced = await beginFencedReorgFreeze(pool, {
+          deploymentId: config.deploymentId,
+          expectedReconciliationVersion: currentVersion,
+          freezeReason: "recovery_served_head_rollback",
+        });
+        const rolled = await rollbackDeploymentToAncestor(pool, {
+          deploymentId: config.deploymentId,
+          ancestorBlockNumber: ancestor.number,
+          ancestorBlockHash: ancestor.hash,
+          freezeReason: "recovery_served_head_rollback",
+          expectedFencedVersion: fenced.fencedVersion,
+          ...(preStartAncestorHeader !== undefined ? { preStartAncestorHeader } : {}),
+        });
+        currentVersion = rolled.reconciliationVersion;
+        const refreshed = await pool.query<typeof dep>(
+          `SELECT reconciliation_version, scanned_block, scanned_block_hash,
+                  served_block, served_block_hash, freeze_reason
+             FROM deployments WHERE deployment_id = $1`,
+          [config.deploymentId],
+        );
+        dep = refreshed.rows[0]!;
       }
-      const fenced = await beginFencedReorgFreeze(pool, {
+    }
+
+    // Step 2: While still frozen (and not already resuming clean recovery backfill), discard any
+    // suspect unserved scanned/reconciled suffix OR pre-first-scan orphaned baselines so missing
+    // same-hash logs and replaced dirStart baselines are rebuilt cleanly without manual SQL
+    // (PR2-R2 #1, PR2-R3 #6/#11, Neon-R3 #3).
+    const hasUnservedSuffix =
+      dep.scanned_block !== null &&
+      (dep.served_block === null || BigInt(dep.scanned_block) > BigInt(dep.served_block));
+    const needsInitialCleanup =
+      dep.freeze_reason !== "recovery_backfilling" &&
+      (hasUnservedSuffix || dep.served_block === null);
+    if (needsInitialCleanup) {
+      const resetRes = await resetUnservedScannedSuffixFenced(pool, {
         deploymentId: config.deploymentId,
         expectedReconciliationVersion: currentVersion,
-        freezeReason: "recovery_served_head_rollback",
+        nextFreezeReason: "recovery_backfilling",
       });
-      const rolled = await rollbackDeploymentToAncestor(pool, {
-        deploymentId: config.deploymentId,
-        ancestorBlockNumber: ancestor.number,
-        ancestorBlockHash: ancestor.hash,
-        freezeReason: "recovery_served_head_rollback",
-        expectedFencedVersion: fenced.fencedVersion,
-        ...(preStartAncestorHeader !== undefined ? { preStartAncestorHeader } : {}),
-      });
-      currentVersion = rolled.reconciliationVersion;
-      const refreshed = await pool.query<typeof dep>(
-        `SELECT reconciliation_version, scanned_block, scanned_block_hash,
-                served_block, served_block_hash, freeze_reason
-           FROM deployments WHERE deployment_id = $1`,
-        [config.deploymentId],
-      );
-      dep = refreshed.rows[0]!;
+      currentVersion = resetRes.reconciliationVersion;
     }
-  }
 
-  // Step 2: While still frozen, discard any suspect unserved scanned suffix (served_block, scanned_block]
-  // so recovery refetches missing same-hash logs instead of skipping past them (PR2-R2 #1).
-  const hasUnservedSuffix =
-    dep.scanned_block !== null &&
-    (dep.served_block === null || BigInt(dep.scanned_block) > BigInt(dep.served_block));
-  if (hasUnservedSuffix && dep.freeze_reason !== null) {
-    const resetRes = await resetUnservedScannedSuffixFenced(pool, {
-      deploymentId: config.deploymentId,
-      expectedReconciliationVersion: currentVersion,
-    });
-    currentVersion = resetRes.reconciliationVersion;
-  }
+    // Step 3: Run bounded recovery scan/backfill + pin verification + HNS registry check + full
+    // on-chain state reconciliation through one qualified live safe head, clearing freeze_reason
+    // atomically ONLY once connected and reconciled!
+    for (let cycle = 0; cycle < maxBackfillCycles; cycle++) {
+      const renewed = await renewWorkerLease(pool, {
+        leaseKey,
+        ownerId,
+        nowMs: clock(),
+        ttlMs: leaseTtlMs,
+      });
+      if (!renewed) {
+        throw new AggregateError("reconciliation_version_mismatch", "Lost scanner lease during recovery", 409);
+      }
+      const outcome = await runDeploymentCycleInternal(
+        pool,
+        config,
+        sources,
+        {
+          ...options,
+          directoryCompactAbiJson,
+          expectedReconciliationVersion: currentVersion,
+          lease: { leaseKey, ownerId, ttlMs: leaseTtlMs, clock },
+        },
+        true,
+      );
+      if (outcome.status === "synced") {
+        return { unfrozen: true, reconciliationVersion: currentVersion };
+      }
+      if (outcome.status === "backfilling") {
+        if (cycle + 1 >= maxBackfillCycles) {
+          return {
+            unfrozen: false,
+            backfilling: true,
+            scannedBlock: outcome.scannedBlock,
+            remainingBlocks: outcome.remainingBlocks,
+            reconciliationVersion: currentVersion,
+          };
+        }
+        continue;
+      }
+      if (outcome.status === "stale_worker") {
+        throw new AggregateError("reconciliation_version_mismatch", "Deployment fence changed during recovery", 409);
+      }
+      const failCode =
+        outcome.status === "frozen"
+          ? outcome.freezeReason
+          : `recovery_incomplete_${outcome.status}`;
+      throw new AggregateError(failCode, `Recovery could not authorize a qualified safe head (${failCode})`, 409);
+    }
 
-  // Step 3: Run the full fenced recovery scan + pin verification + HNS registry check + full
-  // on-chain state reconciliation through one qualified live safe head, clearing freeze_reason
-  // atomically ONLY upon success!
-  const outcome = await runDeploymentCycleInternal(
-    pool,
-    config,
-    sources,
-    {
-      ...options,
-      directoryCompactAbiJson,
-      expectedReconciliationVersion: currentVersion,
-    },
-    true,
-  );
-  if (outcome.status === "synced") {
-    return { unfrozen: true, reconciliationVersion: currentVersion };
+    throw new AggregateError("recovery_incomplete_backfill", "Recovery backfill did not complete", 409);
+  } finally {
+    await releaseWorkerLease(pool, leaseKey, ownerId).catch(() => {});
   }
-  if (outcome.status === "stale_worker") {
-    throw new AggregateError("reconciliation_version_mismatch", "Deployment fence changed during recovery", 409);
-  }
-  if (outcome.status === "before_start" && dep.served_block === null && dep.scanned_block === null) {
-    return unfreezeDeploymentAfterRecovery(pool, {
-      deploymentId: config.deploymentId,
-      expectedReconciliationVersion: currentVersion,
-    });
-  }
-  const failCode =
-    outcome.status === "frozen"
-      ? outcome.freezeReason
-      : `recovery_incomplete_${outcome.status}`;
-  throw new AggregateError(failCode, `Recovery could not authorize a qualified safe head (${failCode})`, 409);
 }

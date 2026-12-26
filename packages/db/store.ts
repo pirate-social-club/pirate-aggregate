@@ -919,7 +919,11 @@ async function applyImmediateDynamicClears(
 export async function stageDiscoverySnapshotPage(
   pool: PgPool,
   page: ValidatedSnapshotResponse,
-  options?: { readonly enforceEligibilityAtMs?: number; readonly clock?: () => number },
+  options?: {
+    readonly enforceEligibilityAtMs?: number;
+    readonly clock?: () => number;
+    readonly expectedLease?: { readonly leaseKey: string; readonly ownerId: string };
+  },
 ): Promise<{ readonly attemptId: string }> {
   const { verifiedBinding } = page;
 
@@ -941,9 +945,23 @@ export async function stageDiscoverySnapshotPage(
       }
       return { ok: false, error: new AggregateError("binding_changed", "Live community binding changed before staging", 409) };
     }
+    const baseNowMs = Math.max(page.receivedAtMs, options?.enforceEligibilityAtMs ?? page.receivedAtMs);
+    const lockedNowMs = options?.clock ? options.clock() : baseNowMs;
+    insist(
+      lockedNowMs >= page.receivedAtMs && lockedNowMs >= baseNowMs,
+      "discovery_clock_regressed",
+      "Clock regressed while awaiting snapshot lock",
+      409,
+    );
+    if (options?.expectedLease !== undefined) {
+      await assertWorkerLeaseOwnedInTx(
+        client,
+        options.expectedLease.leaseKey,
+        options.expectedLease.ownerId,
+        lockedNowMs,
+      );
+    }
     if (options?.enforceEligibilityAtMs !== undefined || options?.clock !== undefined) {
-      const lockedNowMs = options.clock ? options.clock() : options.enforceEligibilityAtMs!;
-      insist(lockedNowMs >= page.receivedAtMs, "discovery_clock_regressed", "Clock regressed while awaiting snapshot lock", 409);
       await assertCommunityEligibleForHttpsInTx(
         client,
         verifiedBinding.deploymentId,
@@ -1401,12 +1419,21 @@ export async function stageDiscoveryDeltaPage(
     readonly chainId?: string;
     readonly attemptId?: string;
     readonly nowMs: number;
+    readonly receivedAtMs?: number;
     readonly clock?: () => number;
     readonly enforceEligibility?: boolean;
+    readonly expectedLease?: { readonly leaseKey: string; readonly ownerId: string };
   },
 ): Promise<{ readonly chainId: string; readonly committed: boolean }> {
   const { page } = input;
   const binding = page.verifiedBinding;
+  const receiptFloorMs = Math.max(page.receivedAtMs, input.receivedAtMs ?? page.receivedAtMs);
+  insist(
+    input.nowMs >= receiptFloorMs,
+    "discovery_clock_regressed",
+    "Discovery commit clock regressed relative to response receipt time",
+    409,
+  );
 
   const outcome = await withTransaction(
     pool,
@@ -1418,10 +1445,23 @@ export async function stageDiscoveryDeltaPage(
     > => {
     const { matches, live } = await lockAndCheckLiveBinding(client, binding);
     const active = await fetchActiveDiscovery(client, binding.deploymentId, binding.communityId);
-    // Resample trusted clock AFTER acquiring deployments/communities locks so a lock wait
-    // cannot promote an expired proof, watcher heartbeat, snapshot window, or grant (PR2-R2 #9).
+    // Resample trusted clock AFTER acquiring deployments/communities locks and enforce strict
+    // monotonicity from response receipt time through lock acquisition (PR2-R2 #9, PR2-R3 #9).
     const nowMs = input.clock ? input.clock() : input.nowMs;
-    insist(nowMs >= input.nowMs, "discovery_clock_regressed", "Clock regressed while awaiting discovery lock", 409);
+    insist(
+      nowMs >= input.nowMs && nowMs >= receiptFloorMs,
+      "discovery_clock_regressed",
+      "Clock regressed while awaiting discovery lock",
+      409,
+    );
+    if (input.expectedLease !== undefined) {
+      await assertWorkerLeaseOwnedInTx(
+        client,
+        input.expectedLease.leaseKey,
+        input.expectedLease.ownerId,
+        nowMs,
+      );
+    }
 
     if (input.enforceEligibility === true) {
       await assertCommunityEligibleForHttpsInTx(
@@ -2401,6 +2441,48 @@ export async function stageDiscoveryDeltaPage(
         [retiredChains.rows.map((r) => r.chain_id)],
       );
     }
+
+    // Final pre-commit authorization, lease ownership, snapshot-window, and grant-expiry check
+    // AFTER all replay/overlay/live/draw writes so delays during promotion roll back the entire
+    // transaction if any deadline expired (PR2-R3 #7, PR2-R3 #9).
+    const finalNowMs = input.clock ? input.clock() : promoteNowMs;
+    insist(
+      finalNowMs >= promoteNowMs,
+      "discovery_clock_regressed",
+      "Clock regressed before discovery promotion commit",
+      409,
+    );
+    insist(
+      page.effectiveGrantExpiresAtMs > finalNowMs,
+      "discovery_already_expired",
+      "Discovery grant expired during promotion replay",
+      409,
+    );
+    if (preloadedAttempt !== null) {
+      insist(
+        finalNowMs <= Number(preloadedAttempt.expires_at_ms),
+        "snapshot_expired",
+        "Snapshot window expired during promotion replay",
+        409,
+      );
+    }
+    if (input.expectedLease !== undefined) {
+      await assertWorkerLeaseOwnedInTx(
+        client,
+        input.expectedLease.leaseKey,
+        input.expectedLease.ownerId,
+        finalNowMs,
+      );
+    }
+    if (input.enforceEligibility === true) {
+      await assertCommunityEligibleForHttpsInTx(
+        client,
+        binding.deploymentId,
+        binding.communityId,
+        finalNowMs,
+      );
+    }
+
     return { ok: true, chainId: input.chainId ?? "", committed: true };
   });
 
@@ -3175,8 +3257,8 @@ async function recomputePostEditionSelectionInTx(
     backing_song_rev: string | null;
     backing_song_manifest_sha256: string | null;
     backing_audio_sha256: string | null;
-    backing_start_sample: number | null;
-    backing_duration_samples: number | null;
+    backing_start_sample: string | null;
+    backing_duration_samples: string | null;
   }>(
     `SELECT pr.revision,
             pr.hydration_state,
@@ -3201,8 +3283,8 @@ async function recomputePostEditionSelectionInTx(
             pr.backing_song_rev::text AS backing_song_rev,
             pr.backing_song_manifest_sha256,
             pr.backing_audio_sha256,
-            pr.backing_start_sample,
-            pr.backing_duration_samples
+            pr.backing_start_sample::text AS backing_start_sample,
+            pr.backing_duration_samples::text AS backing_duration_samples
        FROM post_revisions pr
        JOIN config_revisions cr
          ON cr.deployment_id = pr.deployment_id
@@ -3394,12 +3476,20 @@ async function recomputePostEditionSelectionInTx(
         const bs = backingRes.rows[0]!;
         const songDur =
           bs.audio_duration_samples_48k !== null ? Number(bs.audio_duration_samples_48k) : null;
+        const backingStart =
+          latestRow.backing_start_sample !== null ? Number(latestRow.backing_start_sample) : null;
+        const backingDur =
+          latestRow.backing_duration_samples !== null ? Number(latestRow.backing_duration_samples) : null;
         const clipBoundsOk =
-          latestRow.backing_start_sample !== null &&
-          latestRow.backing_duration_samples !== null &&
+          backingStart !== null &&
+          backingDur !== null &&
           songDur !== null &&
+          Number.isSafeInteger(backingStart) &&
+          Number.isSafeInteger(backingDur) &&
           Number.isSafeInteger(songDur) &&
-          latestRow.backing_start_sample <= songDur - latestRow.backing_duration_samples;
+          backingStart >= 0 &&
+          backingDur > 0 &&
+          backingStart <= songDur - backingDur;
         backingSongOk =
           bs.displayed_rev === latestRow.backing_song_rev &&
           bs.hydration_state === "ok" &&
@@ -3565,6 +3655,8 @@ export async function initializeProofAuthorityBaseline(
     readonly invalidatedAtSec: number;
     readonly blockNumber: bigint;
     readonly blockHash?: Hex;
+    readonly expectedReconciliationVersion?: bigint;
+    readonly allowWhileFrozen?: boolean;
   },
 ): Promise<void> {
   insist(input.generation >= 1n, "invalid_generation", "Baseline proof authority generation must be >= 1", 400);
@@ -3587,12 +3679,37 @@ export async function initializeProofAuthorityBaseline(
   const blockStr = input.blockNumber.toString();
 
   await withTransaction(pool, async (client) => {
-    const depRes = await client.query<{ served_block: string | null }>(
-      `SELECT served_block FROM deployments WHERE deployment_id = $1 FOR UPDATE`,
+    const depRes = await client.query<{
+      served_block: string | null;
+      reconciliation_version: string;
+      freeze_reason: string | null;
+    }>(
+      `SELECT served_block, reconciliation_version::text AS reconciliation_version, freeze_reason
+         FROM deployments
+        WHERE deployment_id = $1
+        FOR UPDATE`,
       [input.deploymentId],
     );
     insist(depRes.rowCount === 1, "deployment_not_found", "Unknown deployment for proof authority baseline", 404);
-    const servedBlock = depRes.rows[0]!.served_block;
+    const depRow = depRes.rows[0]!;
+    if (
+      input.expectedReconciliationVersion !== undefined &&
+      BigInt(depRow.reconciliation_version) !== input.expectedReconciliationVersion
+    ) {
+      throw new AggregateError(
+        "reconciliation_version_mismatch",
+        "Deployment reconciliation_version changed before proof baseline initialization",
+        409,
+      );
+    }
+    if (depRow.freeze_reason !== null && input.allowWhileFrozen !== true) {
+      throw new AggregateError(
+        "deployment_frozen",
+        "Cannot initialize proof authority baseline while deployment is frozen",
+        409,
+      );
+    }
+    const servedBlock = depRow.served_block;
 
     const existingBase = await client.query<{
       verifier: string;
@@ -4478,7 +4595,11 @@ export async function commitFencedConfigHydration(
     }[];
     readonly blob?: VerifiedBlobRefInput;
   },
-): Promise<{ readonly applied: boolean; readonly policyState: "ok" | "pending" | null }> {
+): Promise<{
+  readonly applied: boolean;
+  readonly validationState: "ok" | "invalid" | null;
+  readonly policyState: "ok" | "pending" | null;
+}> {
   const normRevocations = input.revocations.map((r) => ({
     publisher: requireHexAddress(r.publisher.toLowerCase(), "revokedPublisher"),
     fromBlock: r.fromBlock.toString(),
@@ -4499,13 +4620,13 @@ export async function commitFencedConfigHydration(
       [input.deploymentId],
     );
     if (dep.rowCount !== 1 || BigInt(dep.rows[0]!.reconciliation_version) !== input.expectedReconciliationVersion) {
-      return { applied: false, policyState: null };
+      return { applied: false, validationState: null, policyState: null };
     }
     const depRow = dep.rows[0]!;
     // Defer config repair while the deployment is frozen or has no published safe head so
     // config_revisions, communities.policy_state, and post editions always update atomically.
     if (depRow.freeze_reason !== null || depRow.served_block === null) {
-      return { applied: false, policyState: null };
+      return { applied: false, validationState: null, policyState: null };
     }
 
     const canonicalHeader = await client.query<{ block_number: string }>(
@@ -4513,10 +4634,10 @@ export async function commitFencedConfigHydration(
         WHERE deployment_id = $1 AND block_hash = $2 AND canonical = TRUE`,
       [input.deploymentId, input.expectedBlockHash],
     );
-    if (canonicalHeader.rowCount !== 1) return { applied: false, policyState: null };
+    if (canonicalHeader.rowCount !== 1) return { applied: false, validationState: null, policyState: null };
     const blockNumber = canonicalHeader.rows[0]!.block_number;
     if (BigInt(blockNumber) > BigInt(depRow.served_block)) {
-      return { applied: false, policyState: null };
+      return { applied: false, validationState: null, policyState: null };
     }
 
     const canonicalLog = await client.query<{
@@ -4538,7 +4659,7 @@ export async function commitFencedConfigHydration(
         DIRECTORY_TOPIC_CONFIGURATION_PUBLISHED,
       ],
     );
-    if (canonicalLog.rowCount !== 1) return { applied: false, policyState: null };
+    if (canonicalLog.rowCount !== 1) return { applied: false, validationState: null, policyState: null };
     const decodedRepairLog = decodeDirectoryConfigurationPublishedLog({
       topic0: canonicalLog.rows[0]!.topic0,
       topicsJson: canonicalLog.rows[0]!.topics_json,
@@ -4548,7 +4669,7 @@ export async function commitFencedConfigHydration(
       decodedRepairLog.communityId !== input.communityId.toLowerCase() ||
       decodedRepairLog.configRevision !== input.configRevision
     ) {
-      return { applied: false, policyState: null };
+      return { applied: false, validationState: null, policyState: null };
     }
 
     const commLock = await client.query<{
@@ -4563,11 +4684,11 @@ export async function commitFencedConfigHydration(
         FOR UPDATE`,
       [input.deploymentId, input.communityId],
     );
-    if (commLock.rowCount !== 1) return { applied: false, policyState: null };
+    if (commLock.rowCount !== 1) return { applied: false, validationState: null, policyState: null };
     const commRow = commLock.rows[0]!;
     const currentCfgRev = BigInt(commRow.config_revision);
     if (input.configRevision > currentCfgRev) {
-      return { applied: false, policyState: null };
+      return { applied: false, validationState: null, policyState: null };
     }
 
     const cfgRow = await client.query<{
@@ -4595,14 +4716,18 @@ export async function commitFencedConfigHydration(
         input.expectedLogIndex,
       ],
     );
-    if (cfgRow.rowCount !== 1) return { applied: false, policyState: null };
+    if (cfgRow.rowCount !== 1) return { applied: false, validationState: null, policyState: null };
     const cfg = cfgRow.rows[0]!;
     if (decodedRepairLog.manifestSha256 !== cfg.manifest_sha256.toLowerCase()) {
-      return { applied: false, policyState: null };
+      return { applied: false, validationState: null, policyState: null };
     }
     // Never allow a stale or transient invalid completion to downgrade an already-verified config row!
     if (cfg.validation_state === "ok" && input.validationState === "invalid") {
-      return { applied: false, policyState: commRow.policy_state === "ok" ? "ok" : "pending" };
+      return {
+        applied: false,
+        validationState: "ok",
+        policyState: commRow.policy_state === "ok" ? "ok" : "pending",
+      };
     }
 
     const storedSameRevRes = await client.query<{ publisher: string; from_block: string }>(
@@ -4919,7 +5044,7 @@ export async function commitFencedConfigHydration(
       );
     }
 
-    return { applied: true, policyState: nextPolicyState };
+    return { applied: true, validationState: effectiveValidation, policyState: nextPolicyState };
   });
 }
 
@@ -6730,6 +6855,70 @@ export async function rollbackDeploymentToAncestor(
       );
     }
 
+    // 2b. Align ALL canonical coverage (scan_ranges, block_headers, raw_logs, pending jobs,
+    //     baselines) strictly to the final common cursor nextScanned so asymmetric Directory vs
+    //     Posts range splits never leave surviving trailing ranges above nextScanned (PR2-R3 #2).
+    if (nextScanned === null) {
+      await client.query(
+        `UPDATE scan_ranges
+            SET canonical = FALSE
+          WHERE deployment_id = $1 AND canonical = TRUE`,
+        [input.deploymentId],
+      );
+      await client.query(
+        `UPDATE raw_logs
+            SET canonical = FALSE
+          WHERE deployment_id = $1 AND canonical = TRUE`,
+        [input.deploymentId],
+      );
+      await client.query(
+        `UPDATE block_headers
+            SET canonical = FALSE
+          WHERE deployment_id = $1 AND canonical = TRUE AND block_number >= $2`,
+        [input.deploymentId, earliestStart.toString()],
+      );
+      await client.query(
+        `UPDATE worker_pending_jobs
+            SET status = 'orphaned', last_error = $2, updated_at = now()
+          WHERE deployment_id = $1 AND status <> 'orphaned'`,
+        [input.deploymentId, input.freezeReason],
+      );
+      await client.query(
+        `DELETE FROM proof_authority_baselines WHERE deployment_id = $1`,
+        [input.deploymentId],
+      );
+    } else if (nextScanned < input.ancestorBlockNumber) {
+      await alignCanonicalCoverageToCutoffInTx(
+        client,
+        input.deploymentId,
+        nextScanned,
+        scannedMeta.hash!,
+        input.freezeReason,
+      );
+      for (const [contractAddr, contractStart] of [
+        [dep.directory_address, dirStart],
+        [dep.posts_address, postsStart],
+      ] as const) {
+        const aligned = await inspectCanonicalScanRangesInTx(
+          client,
+          input.deploymentId,
+          contractAddr,
+          contractStart,
+        );
+        if (!aligned.ok) {
+          throw new AggregateError(aligned.code, aligned.message, 409);
+        }
+        if (nextScanned >= contractStart) {
+          insist(
+            aligned.covered === nextScanned,
+            "scan_range_coverage_gap",
+            `Aligned rollback coverage for ${contractAddr} (${aligned.covered ?? "none"}) does not match common cursor ${nextScanned}`,
+            409,
+          );
+        }
+      }
+    }
+
     // 3. Clear feed snapshots and invalidate local discovery joins across the frozen deployment.
     await client.query(`DELETE FROM feed_snapshots WHERE deployment_id = $1`, [input.deploymentId]);
     await client.query(`DELETE FROM community_open_draws WHERE deployment_id = $1`, [input.deploymentId]);
@@ -7878,8 +8067,9 @@ export async function commitFencedHydration(
 /**
  * Durably freezes a deployment under deployments FOR UPDATE, clears tip_watcher_state,
  * and increments reconciliation_version to fence in-flight workers.
- * When expectedReconciliationVersion or expectedScannedBlock are supplied, refuses to
- * clobber a deployment that has already advanced or recovered concurrently (PR2-R2 #6).
+ * When expectedReconciliationVersion, expectedProjectionVersion, expectedScannedBlock, or
+ * expectedServedBlock are supplied, refuses to clobber a deployment that has already advanced
+ * or recovered concurrently (PR2-R2 #6, PR2-R3 #4, Neon-R3 #2).
  */
 export async function freezeDeployment(
   pool: PgPool,
@@ -7887,16 +8077,22 @@ export async function freezeDeployment(
   reason: string,
   options?: {
     readonly expectedReconciliationVersion?: bigint;
+    readonly expectedProjectionVersion?: bigint;
     readonly expectedScannedBlock?: bigint | null;
+    readonly expectedServedBlock?: bigint | null;
   },
 ): Promise<{ readonly frozen: boolean; readonly reconciliationVersion: bigint }> {
   return withTransaction(pool, async (client) => {
     const curRes = await client.query<{
       reconciliation_version: string;
+      projection_version: string;
       scanned_block: string | null;
+      served_block: string | null;
     }>(
       `SELECT reconciliation_version::text AS reconciliation_version,
-              scanned_block::text AS scanned_block
+              projection_version::text AS projection_version,
+              scanned_block::text AS scanned_block,
+              served_block::text AS served_block
          FROM deployments
         WHERE deployment_id = $1
         FOR UPDATE`,
@@ -7905,7 +8101,9 @@ export async function freezeDeployment(
     insist(curRes.rowCount === 1, "deployment_not_found", "Unknown deployment", 404);
     const cur = curRes.rows[0]!;
     const curVer = BigInt(cur.reconciliation_version);
+    const curProjVer = BigInt(cur.projection_version);
     const curScanned = cur.scanned_block === null ? null : BigInt(cur.scanned_block);
+    const curServed = cur.served_block === null ? null : BigInt(cur.served_block);
     if (
       options?.expectedReconciliationVersion !== undefined &&
       curVer !== options.expectedReconciliationVersion
@@ -7913,8 +8111,20 @@ export async function freezeDeployment(
       return { frozen: false, reconciliationVersion: curVer };
     }
     if (
+      options?.expectedProjectionVersion !== undefined &&
+      curProjVer !== options.expectedProjectionVersion
+    ) {
+      return { frozen: false, reconciliationVersion: curVer };
+    }
+    if (
       options?.expectedScannedBlock !== undefined &&
       curScanned !== options.expectedScannedBlock
+    ) {
+      return { frozen: false, reconciliationVersion: curVer };
+    }
+    if (
+      options?.expectedServedBlock !== undefined &&
+      curServed !== options.expectedServedBlock
     ) {
       return { frozen: false, reconciliationVersion: curVer };
     }
@@ -8429,15 +8639,135 @@ export async function verifyPersistedCoverageIntegrity(
 }
 
 /**
+ * Shared transactional helper aligning all canonical scan_ranges, block_headers, raw_logs,
+ * pending worker jobs, and proof authority baselines cleanly to a common cutoff block,
+ * preserving superseded evidence rows (canonical = FALSE) and splitting any crossing
+ * scan_range into its exact verified [from_block .. cutoffBlock] prefix (PR2-R3 #2, #11).
+ */
+async function alignCanonicalCoverageToCutoffInTx(
+  client: PgClient,
+  deploymentId: string,
+  cutoffBlock: bigint,
+  cutoffBlockHash: string,
+  jobReason: string,
+): Promise<void> {
+  const cutoffStr = cutoffBlock.toString();
+
+  // First trim any canonical scan_ranges that cross cutoffBlock into their verified retained
+  // prefix [from_block .. cutoffBlock] using canonical raw_logs counts, while marking the
+  // original crossing range non-canonical to preserve evidence.
+  const crossingRanges = await client.query<{
+    contract_address: string;
+    from_block: string;
+    to_block: string;
+    from_block_hash: string;
+    to_block_hash: string;
+  }>(
+    `SELECT contract_address, from_block::text AS from_block, to_block::text AS to_block,
+            from_block_hash, to_block_hash
+       FROM scan_ranges
+      WHERE deployment_id = $1
+        AND canonical = TRUE
+        AND to_block > $2
+      ORDER BY contract_address ASC, from_block ASC`,
+    [deploymentId, cutoffStr],
+  );
+  for (const r of crossingRanges.rows) {
+    await client.query(
+      `UPDATE scan_ranges
+          SET canonical = FALSE
+        WHERE deployment_id = $1
+          AND contract_address = $2
+          AND from_block = $3
+          AND to_block = $4
+          AND to_block_hash = $5`,
+      [deploymentId, r.contract_address, r.from_block, r.to_block, r.to_block_hash],
+    );
+    if (BigInt(r.from_block) <= cutoffBlock) {
+      const cntRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt
+           FROM raw_logs
+          WHERE deployment_id = $1
+            AND contract_address = $2
+            AND canonical = TRUE
+            AND block_number >= $3
+            AND block_number <= $4`,
+        [deploymentId, r.contract_address, r.from_block, cutoffStr],
+      );
+      const exactCount = Number(cntRes.rows[0]!.cnt);
+      await client.query(
+        `INSERT INTO scan_ranges (
+           deployment_id, contract_address, from_block, to_block,
+           from_block_hash, to_block_hash, log_count, canonical
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,TRUE)
+         ON CONFLICT (deployment_id, contract_address, from_block, to_block, to_block_hash)
+         DO UPDATE SET from_block_hash = EXCLUDED.from_block_hash,
+                       log_count = EXCLUDED.log_count,
+                       canonical = TRUE`,
+        [
+          deploymentId,
+          r.contract_address,
+          r.from_block,
+          cutoffStr,
+          r.from_block_hash,
+          cutoffBlockHash,
+          exactCount,
+        ],
+      );
+    }
+  }
+
+  await client.query(
+    `UPDATE block_headers
+        SET canonical = FALSE
+      WHERE deployment_id = $1 AND block_number > $2 AND canonical = TRUE`,
+    [deploymentId, cutoffStr],
+  );
+  await client.query(
+    `UPDATE raw_logs
+        SET canonical = FALSE
+      WHERE deployment_id = $1 AND block_number > $2 AND canonical = TRUE`,
+    [deploymentId, cutoffStr],
+  );
+  await client.query(
+    `UPDATE worker_pending_jobs
+        SET status = 'orphaned', last_error = $3, updated_at = now()
+      WHERE deployment_id = $1 AND block_number > $2 AND status <> 'orphaned'`,
+    [deploymentId, cutoffStr, jobReason],
+  );
+  await client.query(
+    `DELETE FROM proof_authority_baselines pab
+      WHERE pab.deployment_id = $1
+        AND (
+          pab.block_number > $2
+          OR (
+            pab.block_hash IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM block_headers bh
+               WHERE bh.deployment_id = pab.deployment_id
+                 AND bh.block_number = pab.block_number
+                 AND bh.block_hash = pab.block_hash
+                 AND bh.canonical = TRUE
+            )
+          )
+        )`,
+    [deploymentId, cutoffStr],
+  );
+}
+
+/**
  * Fenced recovery completion: atomically refreshes HNS registry validity and clears
- * freeze_reason = NULL strictly under deployments FOR UPDATE when reconciliation_version matches
- * and persisted coverage integrity is intact (Finding 10).
+ * freeze_reason = NULL strictly under deployments FOR UPDATE when reconciliation_version,
+ * frozen state, expected authorized served head, and persisted coverage integrity all match
+ * (Finding 10, PR2-R3 #3, PR2-R3 #5).
  */
 export async function unfreezeDeploymentAfterRecovery(
   pool: PgPool,
   input: {
     readonly deploymentId: string;
     readonly expectedReconciliationVersion: bigint;
+    readonly expectedServedBlock?: bigint | null;
+    readonly expectedServedBlockHash?: Hex | null;
     readonly registryValidity?: ReadonlyMap<string, boolean>;
   },
 ): Promise<{ readonly unfrozen: boolean; readonly reconciliationVersion: bigint }> {
@@ -8464,12 +8794,30 @@ export async function unfreezeDeploymentAfterRecovery(
     );
     insist(depRes.rowCount === 1, "deployment_not_found", "Unknown deployment", 404);
     const dep = depRes.rows[0]!;
+    insist(dep.freeze_reason !== null, "deployment_not_frozen", "Deployment is not frozen", 409);
     insist(
       BigInt(dep.reconciliation_version) === input.expectedReconciliationVersion,
       "reconciliation_version_mismatch",
       "Expected reconciliation_version changed before unfreeze",
       409,
     );
+    if (input.expectedServedBlock !== undefined) {
+      const actualServed = dep.served_block === null ? null : BigInt(dep.served_block);
+      insist(
+        actualServed === input.expectedServedBlock,
+        "served_head_changed_during_recovery",
+        "Persisted served_block disagrees with authorized recovery head",
+        409,
+      );
+    }
+    if (input.expectedServedBlockHash !== undefined) {
+      insist(
+        dep.served_block_hash === input.expectedServedBlockHash,
+        "served_head_changed_during_recovery",
+        "Persisted served_block_hash disagrees with authorized recovery head",
+        409,
+      );
+    }
     const dirStart = BigInt(dep.directory_start_block);
     const postsStart = BigInt(dep.posts_start_block);
     const earliestStart = dirStart < postsStart ? dirStart : postsStart;
@@ -8529,17 +8877,19 @@ export async function unfreezeDeploymentAfterRecovery(
 }
 
 /**
- * Recovery-only helper (PR2-R2 #1): while a deployment remains frozen, discards suspect
- * unserved scanned coverage, headers, raw logs, staged unserved revisions, and pending jobs
- * strictly above served_block (or all scanned state if served_block IS NULL), resetting
- * scanned_block back to served_block and bumping reconciliation_version so recovery can
- * refetch and reconcile the unserved suffix cleanly from restored providers before unfreezing.
+ * Recovery-only helper (PR2-R2 #1, PR2-R3 #6, PR2-R3 #11): while a deployment remains frozen,
+ * discards suspect unserved scanned/reconciled coverage, headers, raw logs, staged unserved
+ * revisions, and pending jobs strictly above served_block (preserving any crossing range's
+ * verified prefix up to served_block and clearing orphaned baselines when served_block IS NULL),
+ * clamping BOTH reconciled_block and scanned_block back to served_block and bumping
+ * reconciliation_version so recovery can refetch and reconcile cleanly before unfreezing.
  */
 export async function resetUnservedScannedSuffixFenced(
   pool: PgPool,
   input: {
     readonly deploymentId: string;
     readonly expectedReconciliationVersion: bigint;
+    readonly nextFreezeReason?: string;
   },
 ): Promise<{
   readonly reconciliationVersion: bigint;
@@ -8551,12 +8901,14 @@ export async function resetUnservedScannedSuffixFenced(
       reconciliation_version: string;
       served_block: string | null;
       served_block_hash: Hex | null;
+      served_block_ts: string | null;
       scanned_block: string | null;
       freeze_reason: string | null;
     }>(
       `SELECT reconciliation_version::text AS reconciliation_version,
               served_block::text AS served_block,
               served_block_hash,
+              served_block_ts::text AS served_block_ts,
               scanned_block::text AS scanned_block,
               freeze_reason
          FROM deployments
@@ -8576,31 +8928,49 @@ export async function resetUnservedScannedSuffixFenced(
 
     const cutoffStr = dep.served_block ?? "-1";
 
-    // Mark unserved headers, raw_logs, scan_ranges, and pending jobs non-canonical/orphaned.
+    // Clean any unserved projection checkpoints above served_block (e.g. if reconciled_block > served_block).
     await client.query(
-      `UPDATE block_headers
-          SET canonical = FALSE
-        WHERE deployment_id = $1 AND block_number > $2 AND canonical = TRUE`,
+      `DELETE FROM projection_applied_events
+        WHERE deployment_id = $1 AND block_number > $2`,
       [input.deploymentId, cutoffStr],
     );
-    await client.query(
-      `UPDATE raw_logs
-          SET canonical = FALSE
-        WHERE deployment_id = $1 AND block_number > $2 AND canonical = TRUE`,
-      [input.deploymentId, cutoffStr],
-    );
-    await client.query(
-      `UPDATE scan_ranges
-          SET canonical = FALSE
-        WHERE deployment_id = $1 AND to_block > $2 AND canonical = TRUE`,
-      [input.deploymentId, cutoffStr],
-    );
-    await client.query(
-      `UPDATE worker_pending_jobs
-          SET status = 'orphaned', last_error = 'recovery_suffix_reset', updated_at = now()
-        WHERE deployment_id = $1 AND block_number > $2 AND status <> 'orphaned'`,
-      [input.deploymentId, cutoffStr],
-    );
+
+    // Align headers, raw_logs, scan_ranges (preserving crossing prefixes up to served_block!),
+    // pending jobs, and baselines cleanly to served_block.
+    if (dep.served_block !== null && dep.served_block_hash !== null) {
+      await alignCanonicalCoverageToCutoffInTx(
+        client,
+        input.deploymentId,
+        BigInt(dep.served_block),
+        dep.served_block_hash,
+        "recovery_suffix_reset",
+      );
+    } else {
+      await client.query(
+        `UPDATE block_headers
+            SET canonical = FALSE
+          WHERE deployment_id = $1 AND canonical = TRUE`,
+        [input.deploymentId],
+      );
+      await client.query(
+        `UPDATE raw_logs
+            SET canonical = FALSE
+          WHERE deployment_id = $1 AND canonical = TRUE`,
+        [input.deploymentId],
+      );
+      await client.query(
+        `UPDATE scan_ranges
+            SET canonical = FALSE
+          WHERE deployment_id = $1 AND canonical = TRUE`,
+        [input.deploymentId],
+      );
+      await client.query(
+        `UPDATE worker_pending_jobs
+            SET status = 'orphaned', last_error = 'recovery_suffix_reset', updated_at = now()
+          WHERE deployment_id = $1 AND status <> 'orphaned'`,
+        [input.deploymentId],
+      );
+    }
 
     // Clean any unserved post_revisions/posts and config_revisions strictly above served_block.
     const unservedPosts = await client.query<{ community_id: Hex; post_id: Hex }>(
@@ -8683,10 +9053,14 @@ export async function resetUnservedScannedSuffixFenced(
       `UPDATE deployments
           SET scanned_block = served_block,
               scanned_block_hash = served_block_hash,
+              reconciled_block = served_block,
+              reconciled_block_hash = served_block_hash,
+              reconciled_block_ts = served_block_ts,
+              freeze_reason = COALESCE($3::text, freeze_reason),
               reconciliation_version = reconciliation_version + 1
         WHERE deployment_id = $1 AND reconciliation_version = $2
         RETURNING reconciliation_version`,
-      [input.deploymentId, input.expectedReconciliationVersion.toString()],
+      [input.deploymentId, input.expectedReconciliationVersion.toString(), input.nextFreezeReason ?? null],
     );
     insist(upd.rowCount === 1, "reconciliation_version_mismatch", "Lost fence during unserved suffix reset", 409);
     return {
@@ -9620,6 +9994,44 @@ export async function tryAcquireWorkerLease(
   return (res.rowCount ?? 0) === 1;
 }
 
+export async function renewWorkerLease(
+  pool: PgPool,
+  input: {
+    readonly leaseKey: string;
+    readonly ownerId: string;
+    readonly nowMs: number;
+    readonly ttlMs: number;
+  },
+): Promise<boolean> {
+  const expiresAtMs = Math.floor(input.nowMs + input.ttlMs);
+  const res = await pool.query(
+    `UPDATE worker_leases
+        SET expires_at_ms = $4
+      WHERE lease_key = $1
+        AND owner_id = $2
+        AND expires_at_ms > $3`,
+    [input.leaseKey, input.ownerId, Math.floor(input.nowMs), expiresAtMs],
+  );
+  return (res.rowCount ?? 0) === 1;
+}
+
+async function assertWorkerLeaseOwnedInTx(
+  client: PgClient,
+  leaseKey: string,
+  ownerId: string,
+  nowMs: number,
+): Promise<void> {
+  const res = await client.query(
+    `SELECT 1 FROM worker_leases
+      WHERE lease_key = $1
+        AND owner_id = $2
+        AND expires_at_ms > $3
+      FOR SHARE`,
+    [leaseKey, ownerId, Math.floor(nowMs)],
+  );
+  insist(res.rowCount === 1, "worker_lease_lost", `Worker lease ${leaseKey} expired or superseded`, 409);
+}
+
 export async function releaseWorkerLease(
   pool: PgPool,
   leaseKey: string,
@@ -9633,8 +10045,9 @@ export async function releaseWorkerLease(
 
 /**
  * Allocates a monotonically increasing per-community author poll sequence under
- * deployments FOR SHARE -> communities FOR UPDATE so overlapping/out-of-order
- * author fetches can never delete newer profiles or resurrect deleted profiles (PR2-R2 #11).
+ * deployments FOR SHARE -> communities FOR UPDATE, verifying live HTTPS eligibility
+ * under the lock so proof loss, holds, or expiry during lock wait blocks allocation
+ * before any HTTP request is issued (PR2-R2 #11, PR2-R3 #9).
  */
 export async function allocateAuthorPollSeq(
   pool: PgPool,
@@ -9643,6 +10056,8 @@ export async function allocateAuthorPollSeq(
     readonly communityId: Hex;
     readonly expectedReconciliationVersion: bigint;
     readonly expectedGeneration: string;
+    readonly nowMs?: number;
+    readonly clock?: () => number;
   },
 ): Promise<bigint | null> {
   return withTransaction(pool, async (client) => {
@@ -9662,6 +10077,14 @@ export async function allocateAuthorPollSeq(
       [input.deploymentId, input.communityId],
     );
     if (comm.rowCount !== 1) return null;
+    if (input.nowMs !== undefined || input.clock !== undefined) {
+      const lockedNowMs = input.clock ? input.clock() : input.nowMs!;
+      try {
+        await assertCommunityEligibleForHttpsInTx(client, input.deploymentId, input.communityId, lockedNowMs);
+      } catch {
+        return null;
+      }
+    }
     const upd = await client.query<{ author_poll_seq: string }>(
       `UPDATE community_discovery_state
           SET author_poll_seq = author_poll_seq + 1

@@ -46,6 +46,8 @@ export const DEFAULT_IPFS_GATEWAY_ORIGINS = [
   "https://gateway.pinata.cloud",
 ] as const;
 
+let singleSlotPreferVideo = false;
+
 export interface BlobStorageAdapter {
   pathOf(storageKey: string): string;
   get(storageKey: string): Promise<Uint8Array | null>;
@@ -481,8 +483,13 @@ export async function hydratePendingConfigRevisions(
           pinnedPermanent: true,
         },
       });
-      if (commitRes.applied) hydrated++;
-      else await deferCfg("config_commit_fenced");
+      if (commitRes.applied && commitRes.validationState === "ok") {
+        hydrated++;
+      } else if (commitRes.applied && commitRes.validationState === "invalid") {
+        invalid++;
+      } else {
+        await deferCfg("config_commit_fenced");
+      }
     } catch (error) {
       const errCode = error instanceof AggregateError ? error.code : "config_commit_transient_error";
       await deferCfg(errCode);
@@ -600,6 +607,7 @@ export async function hydratePendingPostRevisions(
     log_index: number;
     manifest_uri: string;
     manifest_sha256: Hex;
+    attempt_ms: string | null;
     cfg_validation_state: string;
     cfg_parsed_json: unknown;
   }
@@ -618,6 +626,7 @@ export async function hydratePendingPostRevisions(
                 pr.manifest_uri,
                 pr.manifest_sha256,
                 pr.last_hydration_attempt_at,
+                (EXTRACT(EPOCH FROM pr.last_hydration_attempt_at) * 1000)::bigint::text AS attempt_ms,
                 cr.validation_state AS cfg_validation_state,
                 cr.parsed_manifest_json AS cfg_parsed_json,
                 ROW_NUMBER() OVER (
@@ -646,7 +655,7 @@ export async function hydratePendingPostRevisions(
        )
        SELECT community_id, post_id, author_id, kind, revision, config_revision,
               block_hash, tx_hash, log_index, manifest_uri, manifest_sha256,
-              cfg_validation_state, cfg_parsed_json
+              attempt_ms, cfg_validation_state, cfg_parsed_json
          FROM ranked
         WHERE rn <= $2
         ORDER BY last_hydration_attempt_at ASC NULLS FIRST, rn ASC, community_id ASC, revision::numeric ASC
@@ -656,14 +665,67 @@ export async function hydratePendingPostRevisions(
     return res.rows;
   };
   const [dueSongs, dueVideos] = await Promise.all([selectKindDue("song"), selectKindDue("video")]);
-  const reservedVideoQuota = dueVideos.length > 0 && limit >= 2 ? Math.max(1, Math.floor(limit / 4)) : 0;
-  const songTarget = Math.min(dueSongs.length, Math.max(0, limit - Math.min(dueVideos.length, reservedVideoQuota)));
-  const videoTarget = Math.min(dueVideos.length, limit - songTarget);
-  const extraSongs = Math.min(dueSongs.length - songTarget, limit - songTarget - videoTarget);
-  const selectedRows: PendingPostRow[] = [
-    ...dueSongs.slice(0, songTarget + extraSongs),
-    ...dueVideos.slice(0, videoTarget),
-  ];
+
+  // Enforce a strict COMBINED per-community cap (songs + videos <= maxPerCommunity) AND
+  // fair cross-kind progress even when limit = 1 (rotating single-slot preference when both
+  // kinds have ready work, and reserving >= 25% of slots for due videos when limit >= 2) (PR2-R3 #12).
+  const perCommCount = new Map<string, number>();
+  const selectedIds = new Set<string>();
+  const selectedRows: PendingPostRow[] = [];
+  const trySelect = (row: PendingPostRow): boolean => {
+    if (selectedRows.length >= limit) return false;
+    const key = `${row.community_id}:${row.post_id}:${row.revision}`;
+    if (selectedIds.has(key)) return false;
+    const cur = perCommCount.get(row.community_id) ?? 0;
+    if (cur >= maxPerCommunity) return false;
+    selectedIds.add(key);
+    perCommCount.set(row.community_id, cur + 1);
+    selectedRows.push(row);
+    return true;
+  };
+
+  if (limit === 1) {
+    const firstSong = dueSongs[0];
+    const firstVideo = dueVideos[0];
+    if (firstSong && firstVideo) {
+      const songMs = firstSong.attempt_ms === null ? null : Number(firstSong.attempt_ms);
+      const videoMs = firstVideo.attempt_ms === null ? null : Number(firstVideo.attempt_ms);
+      let pickVideo = false;
+      if (songMs === null && videoMs === null) {
+        pickVideo = singleSlotPreferVideo;
+        singleSlotPreferVideo = !singleSlotPreferVideo;
+      } else if (videoMs === null) {
+        pickVideo = true;
+      } else if (songMs === null) {
+        pickVideo = false;
+      } else if (videoMs !== songMs) {
+        pickVideo = videoMs < songMs;
+      } else {
+        pickVideo = singleSlotPreferVideo;
+        singleSlotPreferVideo = !singleSlotPreferVideo;
+      }
+      trySelect(pickVideo ? firstVideo : firstSong);
+    } else if (firstSong) {
+      trySelect(firstSong);
+    } else if (firstVideo) {
+      trySelect(firstVideo);
+    }
+  } else {
+    const reservedVideoQuota = dueVideos.length > 0 ? Math.max(1, Math.floor(limit / 4)) : 0;
+    let pickedVideos = 0;
+    for (const v of dueVideos) {
+      if (pickedVideos >= reservedVideoQuota) break;
+      if (trySelect(v)) pickedVideos++;
+    }
+    for (const s of dueSongs) {
+      if (selectedRows.length >= limit) break;
+      trySelect(s);
+    }
+    for (const v of dueVideos) {
+      if (selectedRows.length >= limit) break;
+      trySelect(v);
+    }
+  }
 
   let hydrated = 0;
   let hidden = 0;

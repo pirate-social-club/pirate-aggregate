@@ -39,6 +39,7 @@ import {
   commitSongArtworkBlob,
   invalidateCommunityDiscovery,
   releaseWorkerLease,
+  renewWorkerLease,
   stageDiscoveryDeltaPage,
   stageDiscoverySnapshotPage,
   tryAcquireWorkerLease,
@@ -432,7 +433,15 @@ export function createDiscoveryPoller(options: {
     pool: PgPool,
     expectedBinding: ExpectedDiscoveryBinding,
     nowMs: number,
+    lease: { readonly leaseKey: string; readonly ownerId: string; readonly ttlMs: number },
   ): Promise<void> {
+    const renewed = await renewWorkerLease(pool, {
+      leaseKey: lease.leaseKey,
+      ownerId: lease.ownerId,
+      nowMs,
+      ttlMs: lease.ttlMs,
+    });
+    insist(renewed, "worker_lease_lost", "Discovery poll lease expired or superseded", 409);
     const check = await loadEligibleCommunityPollContext(
       pool,
       expectedBinding.deploymentId,
@@ -455,6 +464,7 @@ export function createDiscoveryPoller(options: {
     timeoutMs: number,
     maxSnapshotPages: number,
     maxDeltaPages: number,
+    lease: { readonly leaseKey: string; readonly ownerId: string; readonly ttlMs: number },
   ): Promise<{ readonly generation: string; readonly seq: bigint }> {
     let startedAtMs: number | null = null;
     let attemptId: string | undefined;
@@ -469,7 +479,7 @@ export function createDiscoveryPoller(options: {
     while (true) {
       pages++;
       insist(pages <= maxSnapshotPages, "snapshot_page_limit_exceeded", "Snapshot exceeded max page cap", 502);
-      await assertStillAuthorizedBeforePage(pool, binding, nowFn());
+      await assertStillAuthorizedBeforePage(pool, binding, nowFn(), lease);
 
       const url =
         cursor === null
@@ -506,9 +516,12 @@ export function createDiscoveryPoller(options: {
         insist(validated.baseSeq === expectedBaseSeq, "snapshot_base_seq_changed", "Snapshot baseSeq changed across pages", 409);
       }
 
+      const stageNowMs = nowFn();
+      insist(stageNowMs >= recvMs, "discovery_clock_regressed", "Clock regressed before staging snapshot page", 409);
       const staged = await stageDiscoverySnapshotPage(pool, validated, {
-        enforceEligibilityAtMs: nowFn(),
+        enforceEligibilityAtMs: stageNowMs,
         clock: nowFn,
+        expectedLease: { leaseKey: lease.leaseKey, ownerId: lease.ownerId },
       });
       attemptId = staged.attemptId;
       expectedGeneration = validated.generation;
@@ -532,7 +545,7 @@ export function createDiscoveryPoller(options: {
     while (true) {
       deltaPages++;
       insist(deltaPages <= maxDeltaPages, "delta_page_limit_exceeded", "Catch-up delta exceeded max page cap", 502);
-      await assertStillAuthorizedBeforePage(pool, binding, nowFn());
+      await assertStillAuthorizedBeforePage(pool, binding, nowFn(), lease);
 
       const url = `${binding.canonicalOrigin}/api/public/discovery/v1?mode=delta&generation=${encodeURIComponent(expectedGeneration!)}&since=${since.toString()}&limit=200`;
       const res = await options.egress.fetch({
@@ -565,8 +578,9 @@ export function createDiscoveryPoller(options: {
       insist(validated.mode === "delta", "unexpected_discovery_mode", "Expected delta response", 400);
 
       const promoteNowMs = nowFn();
+      insist(promoteNowMs >= recvMs, "discovery_clock_regressed", "Clock regressed before snapshot promotion", 409);
       insist(
-        promoteNowMs >= recvMs && promoteNowMs - startedAtMs <= SNAPSHOT_LIFETIME_MS,
+        promoteNowMs - startedAtMs <= SNAPSHOT_LIFETIME_MS,
         "snapshot_window_expired",
         "Snapshot expired before promotion",
         409,
@@ -576,8 +590,10 @@ export function createDiscoveryPoller(options: {
         ...(chainId !== undefined ? { chainId } : {}),
         attemptId: attemptId!,
         nowMs: promoteNowMs,
+        receivedAtMs: recvMs,
         clock: nowFn,
         enforceEligibility: true,
+        expectedLease: { leaseKey: lease.leaseKey, ownerId: lease.ownerId },
       });
       chainId = staged.chainId;
       since = validated.seq;
@@ -596,6 +612,7 @@ export function createDiscoveryPoller(options: {
     nowFn: () => number,
     timeoutMs: number,
     maxDeltaPages: number,
+    lease: { readonly leaseKey: string; readonly ownerId: string; readonly ttlMs: number },
   ): Promise<
     | { readonly resyncNeeded: true }
     | { readonly resyncNeeded: false; readonly generation: string; readonly seq: bigint }
@@ -608,7 +625,7 @@ export function createDiscoveryPoller(options: {
     while (true) {
       deltaPages++;
       insist(deltaPages <= maxDeltaPages, "delta_page_limit_exceeded", "Steady delta exceeded max page cap", 502);
-      await assertStillAuthorizedBeforePage(pool, binding, nowFn());
+      await assertStillAuthorizedBeforePage(pool, binding, nowFn(), lease);
 
       const url = `${binding.canonicalOrigin}/api/public/discovery/v1?mode=delta&generation=${encodeURIComponent(existing.generation)}&since=${since.toString()}&limit=200`;
       const res = await options.egress.fetch({
@@ -646,8 +663,6 @@ export function createDiscoveryPoller(options: {
       } catch (error) {
         if (shouldInvalidateOnHttp200Error(error)) {
           const reason = error instanceof AggregateError ? error.code : "binding_malformed";
-          // Immediately invalidate the affected generation on HTTP 200 binding/generation drift or
-          // malformation, fenced by maxResponseVersion so older replies cannot revoke newer state (PR2-R2 #10).
           await invalidateCommunityDiscovery(pool, {
             deploymentId: binding.deploymentId,
             communityId: binding.communityId,
@@ -662,12 +677,16 @@ export function createDiscoveryPoller(options: {
       }
 
       try {
+        const commitNowMs = nowFn();
+        insist(commitNowMs >= recvMs, "discovery_clock_regressed", "Clock regressed before steady delta commit", 409);
         const staged = await stageDiscoveryDeltaPage(pool, {
           page: validated,
           ...(chainId !== undefined ? { chainId } : {}),
-          nowMs: nowFn(),
+          nowMs: commitNowMs,
+          receivedAtMs: recvMs,
           clock: nowFn,
           enforceEligibility: true,
+          expectedLease: { leaseKey: lease.leaseKey, ownerId: lease.ownerId },
         });
         chainId = staged.chainId;
         since = validated.seq;
@@ -697,23 +716,30 @@ export function createDiscoveryPoller(options: {
   return {
     async pollCommunity(input) {
       const lockKey = `${input.deploymentId}:${input.communityId}`;
+      // Reserve the local in-flight key SYNCHRONOUSLY before ANY await so two simultaneous
+      // calls on the same poller instance can never both enter (PR2-R3 #7).
       if (inFlight.has(lockKey)) {
         return { status: "skipped_in_flight" };
       }
+      inFlight.add(lockKey);
       const nowFn = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : defaultClock);
       const timeoutMs = input.timeoutMs ?? 8_000;
       const leaseKey = `discovery_poll:${lockKey}`;
-      const leased = await tryAcquireWorkerLease(input.pool, {
-        leaseKey,
-        ownerId,
-        nowMs: nowFn(),
-        ttlMs: Math.max(timeoutMs * 2, 30_000),
-      });
-      if (!leased) {
-        return { status: "skipped_in_flight" };
-      }
-      inFlight.add(lockKey);
+      // Unique token per attempt + TTL covering the full 60s snapshot window + renewal per page (PR2-R3 #7, Neon-R3 #5).
+      const attemptOwner = `${ownerId}:${randomUUID()}`;
+      const leaseTtlMs = Math.max(timeoutMs * 2, SNAPSHOT_LIFETIME_MS + timeoutMs);
+      let acquiredLease = false;
       try {
+        acquiredLease = await tryAcquireWorkerLease(input.pool, {
+          leaseKey,
+          ownerId: attemptOwner,
+          nowMs: nowFn(),
+          ttlMs: leaseTtlMs,
+        });
+        if (!acquiredLease) {
+          return { status: "skipped_in_flight" };
+        }
+        const lease = { leaseKey, ownerId: attemptOwner, ttlMs: leaseTtlMs };
         const maxSnapshotPages = input.maxSnapshotPages ?? 100;
         const maxDeltaPages = input.maxDeltaPages ?? 50;
 
@@ -741,6 +767,7 @@ export function createDiscoveryPoller(options: {
             nowFn,
             timeoutMs,
             maxDeltaPages,
+            lease,
           );
           if (!deltaRes.resyncNeeded) {
             return { status: "ok", mode: "delta", generation: deltaRes.generation, seq: deltaRes.seq };
@@ -754,6 +781,7 @@ export function createDiscoveryPoller(options: {
           timeoutMs,
           maxSnapshotPages,
           maxDeltaPages,
+          lease,
         );
         return { status: "ok", mode: "snapshot", generation: snapRes.generation, seq: snapRes.seq };
       } catch (error) {
@@ -763,7 +791,9 @@ export function createDiscoveryPoller(options: {
         return { status: "error", code, message };
       } finally {
         inFlight.delete(lockKey);
-        await releaseWorkerLease(input.pool, leaseKey, ownerId).catch(() => {});
+        if (acquiredLease) {
+          await releaseWorkerLease(input.pool, leaseKey, attemptOwner).catch(() => {});
+        }
       }
     },
   };
@@ -843,15 +873,33 @@ export async function pollCommunityAuthors(
       return { updated: totalUpdated, deleted: totalDeleted, skippedReason: "eligibility_lost" };
     }
 
-    // Allocate monotonic pollSeq BEFORE the HTTP fetch to strictly order overlapping completions.
+    // Allocate monotonic pollSeq BEFORE the HTTP fetch (checking live eligibility under lock),
+    // then reauthorize with fresh time and exact same binding AFTER allocation before issuing HTTP (PR2-R3 #9).
     const pollSeq = await allocateAuthorPollSeq(pool, {
       deploymentId: input.deploymentId,
       communityId: input.communityId,
       expectedReconciliationVersion: binding.reconciliationVersion,
       expectedGeneration: existingState.generation,
+      clock: nowFn,
     });
     if (pollSeq === null) {
       return { updated: totalUpdated, deleted: totalDeleted, skippedReason: "discovery_not_ready" };
+    }
+    const postAllocCheck = await loadEligibleCommunityPollContext(
+      pool,
+      input.deploymentId,
+      input.communityId,
+      nowFn(),
+    );
+    if (
+      !postAllocCheck.ok ||
+      !sameExpectedBinding(postAllocCheck.ctx.binding, binding) ||
+      postAllocCheck.ctx.existingState === null ||
+      postAllocCheck.ctx.existingState.resyncRequired ||
+      postAllocCheck.ctx.existingState.generation !== existingState.generation ||
+      postAllocCheck.ctx.existingState.grantExpiresAtMs <= nowFn()
+    ) {
+      return { updated: totalUpdated, deleted: totalDeleted, skippedReason: "eligibility_lost" };
     }
 
     const url = `${binding.canonicalOrigin}/api/public/authors?ids=${batch.join(",")}`;
@@ -899,7 +947,7 @@ export async function pollCommunityAuthors(
       );
       const authorId = prof.authorId as Hex;
       seenIds.add(authorId);
-      const profileRevision = requireFiniteInt(prof.revision, 0, Number.MAX_SAFE_INTEGER - 1, "profile.revision");
+      const profileRevision = requireFiniteInt(prof.revision, 0, Number.MAX_SAFE_INTEGER, "profile.revision");
 
       const displayName = validateProfileTextField(prof.displayName, 80, "invalid_author_display_name");
       const bio = validateProfileTextField(prof.bio, 2000, "invalid_author_bio");
@@ -924,7 +972,7 @@ export async function pollCommunityAuthors(
         bio,
         avatarRef,
         coverRef,
-        expiresAtMs: Math.min(preCheck.ctx.existingState.grantExpiresAtMs, recvMs + 30_000),
+        expiresAtMs: Math.min(postAllocCheck.ctx.existingState.grantExpiresAtMs, recvMs + 30_000),
       });
     }
 

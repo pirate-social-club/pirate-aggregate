@@ -6355,13 +6355,17 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
       [dep6343.deploymentId, String(baseB + 6), h6Replacement, hb(5)],
     );
     await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
+    // Asymmetric splits across Directory ([baseB+3..baseB+6]) vs Posts ([baseB+3..baseB+4], [baseB+5..baseB+6]):
+    // Fork at ancestor baseB+4 clamps common cursor to baseB+2 AND aligns Posts' surviving [baseB+3..baseB+4]
+    // cleanly so reopening with a brand-new unsplit Posts [baseB+3..baseB+4] never overlaps (PR2-R3 #2)!
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
        VALUES
          ($1,$2,$3,$4,$5,$6,0),
          ($1,$2,$7,$8,$9,$10,3),
          ($1,$11,$12,$4,$13,$6,0),
-         ($1,$11,$7,$8,$9,$10,2)`,
+         ($1,$11,$7,$14,$9,$15,1),
+         ($1,$11,$16,$8,$17,$10,1)`,
       [
         dep6343.deploymentId,
         dep6343.directory.address,
@@ -6376,6 +6380,10 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         dep6343.posts.address,
         String(baseB),
         hb(0),
+        String(baseB + 4),
+        hb(4),
+        String(baseB + 5),
+        hb(5),
       ],
     );
     const rolledCrossing = await rollbackDeploymentToAncestor(pool, {
@@ -6387,6 +6395,50 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     assert.equal(rolledCrossing.scannedBlock, BigInt(baseB + 2));
     assert.equal(rolledCrossing.reconciledBlock, BigInt(baseB + 2));
     assert.equal(rolledCrossing.servedBlock, BigInt(baseB + 2));
+    const survivingAboveClamped = await pool.query(
+      `SELECT 1 FROM scan_ranges
+        WHERE deployment_id = $1 AND canonical = TRUE AND to_block > $2`,
+      [dep6343.deploymentId, String(baseB + 2)],
+    );
+    assert.equal(survivingAboveClamped.rowCount, 0, "Rollback must align all contracts' canonical scan_ranges to common cursor");
+
+    // Reopen through a complete replacement scan + publication with DIFFERENT splits after the fork!
+    const h3ForkB = `0x${"3".repeat(62)}fb` as Hex;
+    const h4ForkB = `0x${"4".repeat(62)}fb` as Hex;
+    await commitScannedBlockBatch(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: rolledCrossing.reconciliationVersion,
+      allowWhileFrozen: true,
+      headers: [
+        { blockNumber: BigInt(baseB + 3), blockHash: h3ForkB, parentHash: hb(2), blockTimestampSec: 1766660003 },
+        { blockNumber: BigInt(baseB + 4), blockHash: h4ForkB, parentHash: h3ForkB, blockTimestampSec: 1766660004 },
+      ],
+      rawLogs: [],
+      scanRanges: [
+        // Directory split into 2 single-block ranges while Posts uses 1 unsplit 2-block range!
+        { contractAddress: dep6343.directory.address, fromBlock: BigInt(baseB + 3), toBlock: BigInt(baseB + 3), fromBlockHash: h3ForkB, toBlockHash: h3ForkB, logCount: 0 },
+        { contractAddress: dep6343.directory.address, fromBlock: BigInt(baseB + 4), toBlock: BigInt(baseB + 4), fromBlockHash: h4ForkB, toBlockHash: h4ForkB, logCount: 0 },
+        { contractAddress: dep6343.posts.address, fromBlock: BigInt(baseB + 3), toBlock: BigInt(baseB + 4), fromBlockHash: h3ForkB, toBlockHash: h4ForkB, logCount: 0 },
+      ],
+    });
+    await publishSafeStateAndResolveHolds(pool, {
+      deploymentId: dep6343.deploymentId,
+      expectedReconciliationVersion: rolledCrossing.reconciliationVersion,
+      safeBlockNumber: BigInt(baseB + 4),
+      safeBlockHash: h4ForkB,
+      allowWhileFrozen: true,
+      clearFreezeOnPublish: true,
+      applyReduction: async () => {},
+      resolutions: [],
+    });
+    const afterAsymReopen = (
+      await pool.query<{ served_block: string | null; freeze_reason: string | null }>(
+        `SELECT served_block::text AS served_block, freeze_reason FROM deployments WHERE deployment_id = $1`,
+        [dep6343.deploymentId],
+      )
+    ).rows[0]!;
+    assert.equal(afterAsymReopen.served_block, String(baseB + 4));
+    assert.equal(afterAsymReopen.freeze_reason, null, "Asymmetric split recovery must publish and unfreeze cleanly");
 
     // R7 Blocking 1 + Blocking 3 + High 4 + High 5 + High 6:
     // Dedicated end-to-end rollback recovery checks on dep6343 at heights baseB..baseB+6:
@@ -6419,7 +6471,12 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     const txR7Lag3 = `0x${"a".repeat(63)}f` as Hex;
 
     // Reset clean canonical chain baseB..baseB+6 for R7 rollback suite.
-    await pool.query(`UPDATE block_headers SET canonical = FALSE WHERE deployment_id = $1 AND block_number > $2`, [dep6343.deploymentId, String(baseB + 4)]);
+    await pool.query(`UPDATE block_headers SET canonical = FALSE WHERE deployment_id = $1 AND block_number > $2`, [dep6343.deploymentId, String(baseB + 2)]);
+    await pool.query(
+      `UPDATE block_headers SET canonical = TRUE
+        WHERE deployment_id = $1 AND block_hash IN ($2, $3)`,
+      [dep6343.deploymentId, hb(3), hb(4)],
+    );
     await pool.query(
       `INSERT INTO block_headers (deployment_id, block_number, block_hash, parent_hash, block_timestamp, canonical)
        VALUES
