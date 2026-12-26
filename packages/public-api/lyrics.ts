@@ -72,7 +72,7 @@ export async function lyrics(client: PgClient, blobs: BlobReader, song: Song) {
     const [ref] = refs;
     if (refs.length !== 1 || ref.uri !== "ipfs://" + r.cid || ref.sha256 !== r.sha256 ||
       ref.mediaType !== "application/json" || ref.byteLength !== Number(r.byte_length)) return null;
-    const bytes = await blobs.get(r.sha256);
+    const bytes = await blobs.get(r.sha256, MAX_AUX_MEDIA_BYTES, ref.byteLength);
     if (!bytes) return null;
     await verifyIpfsBytes({ bytes, uri: ref.uri, expectedSha256: r.sha256,
       expectedByteLength: ref.byteLength, maxBytes: MAX_AUX_MEDIA_BYTES });

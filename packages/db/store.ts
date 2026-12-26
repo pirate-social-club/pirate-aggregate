@@ -40,6 +40,7 @@ import {
   AggregateError,
   canonicalJson,
   HEX_ADDRESS_RE,
+  LOWER_UUID_V4_RE,
   hashJson,
   insist,
   requireBytes32,
@@ -404,7 +405,8 @@ async function assertCommunityEligibleForHttpsInTx(
   deploymentId: string,
   communityId: Hex,
   nowMs: number,
-): Promise<CommunityEligibilityResult> {
+  lockAuthority = false,
+): Promise<CommunityEligibilityResult & { web2Generation: bigint }> {
   const depRes = await client.query<{
     enabled: boolean;
     freeze_reason: string | null;
@@ -476,7 +478,8 @@ async function assertCommunityEligibleForHttpsInTx(
   }>(
     `SELECT proof_type, generation::text AS generation, invalidated_at::text AS invalidated_at
        FROM proof_authorities
-      WHERE deployment_id = $1`,
+      WHERE deployment_id = $1
+      ${lockAuthority ? "FOR SHARE" : ""}`,
     [deploymentId],
   );
   const authMap = new Map(authRes.rows.map((r) => [r.proof_type, r]));
@@ -565,7 +568,7 @@ async function assertCommunityEligibleForHttpsInTx(
     `Community is not eligible for HTTPS discovery (${elig.status})`,
     409,
   );
-  return elig;
+  return { ...elig, web2Generation: BigInt(web2Auth.generation) };
 }
 
 // Finish all blocking context reads before renewing the attempt. Dispatch
@@ -921,34 +924,178 @@ function isNegativePost(post: StagedPostPayload): boolean {
   );
 }
 
+interface OverlayEdition {
+  readonly chain_revision: string;
+  readonly manifest_sha256: Hex;
+}
+
+async function clearStagedArtwork(client: PgClient, deploymentId: string, communityId: Hex,
+  postId: Hex, edition: OverlayEdition) {
+  // Worker-only schemas predate picture_manifest. Never remove another edition.
+  await client.query(
+    `DELETE FROM blob_refs b WHERE deployment_id=$1 AND community_id=$2
+       AND owner_kind='artwork' AND owner_id=$3 AND owner_rev=$4
+       AND COALESCE(to_jsonb(b)->>'picture_manifest', $5::text)=$5`,
+    [deploymentId, communityId, postId, edition.chain_revision, edition.manifest_sha256],
+  );
+}
+
 async function applyImmediateNegativePostSuppression(
   client: PgClient,
   deploymentId: string,
   communityId: Hex,
+  generation: string,
   post: StagedPostPayload,
 ): Promise<void> {
-  if (isNegativePost(post)) {
+  const scope = [deploymentId, communityId, post.postId, generation];
+  let hide = isNegativePost(post);
+  if (post.kind === "song") {
+    const { rows: [current] } = await client.query<OverlayEdition & {
+      catalog_state: StagedPostPayload["catalogState"];
+      activities_json: StagedPostPayload["activities"];
+      has_artwork: boolean;
+      artwork_sha256: Hex | null;
+      item_expires_at_ms: string | null;
+    }>(
+      `SELECT chain_revision, manifest_sha256, catalog_state, activities_json,
+              has_artwork, artwork_sha256, item_expires_at_ms
+         FROM community_post_overlays WHERE deployment_id=$1 AND community_id=$2
+          AND post_id=$3 AND bound_generation=$4 AND kind='song' FOR UPDATE`,
+      scope,
+    );
+    if (!current) return;
+
+    // A different edition withdraws approval for the active one. Never
+    // install the incoming edition, digest or a later deadline during staging.
+    const sameEdition = current.chain_revision === post.chainRevision && current.manifest_sha256 === post.manifestSha256;
+    hide ||= !sameEdition;
+    const clear = hide || (current.has_artwork &&
+      (!post.hasArtwork || current.artwork_sha256 !== post.artworkSha256));
+    const shorten = sameEdition && post.expiresAtMs !== null &&
+      (current.item_expires_at_ms === null || post.expiresAtMs < Number(current.item_expires_at_ms));
+    // A later partial page cannot restore publication or a disabled activity.
+    const waiting = sameEdition && current.catalog_state === "published" && post.catalogState === "waiting";
+    const active = current.activities_json;
+    const allowed = sameEdition && active && post.activities ? {
+      study: active.study && post.activities.study,
+      karaoke: active.karaoke && post.activities.karaoke,
+      dance: active.dance && post.activities.dance,
+    } : null;
+    const restrict = active && allowed && (active.study !== allowed.study ||
+      active.karaoke !== allowed.karaoke || active.dance !== allowed.dance);
+    if (clear || shorten || waiting || restrict) {
+      await client.query(
+        `UPDATE community_post_overlays
+            SET has_artwork = has_artwork AND NOT $5,
+                artwork_sha256 = CASE WHEN $5 THEN NULL ELSE artwork_sha256 END,
+                item_expires_at_ms = LEAST(item_expires_at_ms, $6::bigint),
+                catalog_state = CASE WHEN $7 THEN 'waiting' ELSE catalog_state END,
+                activities_json = COALESCE($8::jsonb, activities_json),
+                updated_at = now()
+          WHERE deployment_id=$1 AND community_id=$2 AND post_id=$3 AND bound_generation=$4`,
+        [...scope, clear, shorten ? post.expiresAtMs : null, waiting, restrict ? allowed : null],
+      );
+      if (clear) await clearStagedArtwork(client, deploymentId, communityId, post.postId, current);
+    }
+  }
+  if (hide) {
     await client.query(
       `UPDATE community_post_overlays
           SET visible = FALSE,
-              withdrawn = $4,
-              lost_files = $5,
+              withdrawn = withdrawn OR $5,
+              lost_files = lost_files OR $6,
               approved_for_display = FALSE,
-              catalog_state = COALESCE($6, catalog_state),
+              catalog_state = CASE WHEN $7::text = 'unavailable' THEN $7 ELSE catalog_state END,
               updated_at = now()
-        WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
-      [deploymentId, communityId, post.postId, post.withdrawn, post.lostFiles, post.catalogState],
-    );
-    await client.query(
-      `DELETE FROM community_open_draws WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
-      [deploymentId, communityId, post.postId],
-    );
-  } else if (post.kind === "song" && (post.catalogState !== "published" || !post.activities?.karaoke)) {
-    await client.query(
-      `DELETE FROM community_open_draws WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
-      [deploymentId, communityId, post.postId],
+        WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND bound_generation = $4`,
+      [...scope, post.withdrawn, post.lostFiles, post.catalogState],
     );
   }
+  if (hide || (post.kind === "song" && (post.catalogState !== "published" || !post.activities?.karaoke))) {
+    await client.query(
+      `DELETE FROM community_open_draws
+        WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND bound_generation = $4`,
+      scope,
+    );
+  }
+}
+
+// Promotion keeps only the last state of each post. Before collapsing the
+// events, revoke artwork that lost approval anywhere along the way. An
+// omitted snapshot song starts with no approval, even if the tail adds it.
+async function applyArtworkRemovals(
+  client: PgClient,
+  binding: ExpectedDiscoveryBinding,
+  generation: string,
+  events: readonly StagedDeltaEventPayload[],
+  snapshot?: ReadonlyMap<Hex, StagedPostPayload>,
+) {
+  const seen = new Map<Hex, StagedPostPayload>();
+  const revoked = new Set<Hex>();
+  for (const event of events) {
+    // A removal withdraws the post ID just as it does during partial staging.
+    if (event.type === "post_removed") revoked.add(event.postId);
+    if (event.type !== "post_upsert" || event.post.kind !== "song") continue;
+    const post = event.post;
+    const previous = seen.get(post.postId) ?? (snapshot ? snapshot.get(post.postId) : post);
+    if (!previous || previous.kind !== "song" || isNegativePost(previous) || !previous.hasArtwork ||
+        isNegativePost(post) || !post.hasArtwork || previous.artworkSha256 !== post.artworkSha256 ||
+        previous.chainRevision !== post.chainRevision || previous.manifestSha256 !== post.manifestSha256) {
+      revoked.add(post.postId);
+    }
+    seen.set(post.postId, post);
+  }
+  if (!snapshot && !seen.size && !revoked.size) return;
+
+  // A retained reference must also match the previously active edition.
+  // The final upsert checks the new edition. Neither check needs migration 0004.
+  await client.query(
+    `DELETE FROM blob_refs b
+      WHERE b.deployment_id=$1 AND b.community_id=$2 AND b.owner_kind='artwork'
+        AND (b.owner_id=ANY($5::text[]) OR (
+          ($4::text[] IS NULL OR b.owner_id=ANY($4)) AND NOT EXISTS (
+          SELECT 1 FROM community_post_overlays o
+           WHERE o.deployment_id=b.deployment_id AND o.community_id=b.community_id
+             AND o.post_id=b.owner_id AND o.kind='song' AND o.bound_generation=$3
+             AND o.visible AND NOT o.withdrawn AND NOT o.lost_files AND o.approved_for_display
+             AND o.catalog_state IN ('published','waiting') AND o.has_artwork AND o.artwork_sha256=b.sha256
+             AND o.chain_revision=b.owner_rev
+             AND o.manifest_sha256=COALESCE(to_jsonb(b)->>'picture_manifest', o.manifest_sha256)
+        )))`,
+    [binding.deploymentId, binding.communityId, generation, snapshot ? null : [...seen.keys()], [...revoked]],
+  );
+}
+
+// A canonical path can disappear and return before the next display is
+// published. Apply the negative evidence first so the binding trigger also
+// invalidates any outstanding poll, even when the final path is identical.
+async function applyPictureRemovals(
+  client: PgClient,
+  binding: ExpectedDiscoveryBinding,
+  events: readonly StagedDeltaEventPayload[],
+  display: DiscoveryCommunityDisplay | null,
+  snapshot: DiscoveryCommunityDisplay | null = null,
+) {
+  const removed: Record<string, null> = {};
+  const kinds: string[] = [];
+  for (const slot of ["avatar", "cover"] as const) {
+    const key = slot === "avatar" ? "avatarUrl" : "coverUrl";
+    if (display?.[key] === null || snapshot?.[key] === null ||
+        events.some(evt => evt.type === "meta_replaced" && evt.communityDisplay[key] === null)) {
+      removed[key] = null;
+      kinds.push("community_" + slot);
+    }
+  }
+  if (kinds.length === 0) return;
+  await client.query(
+    `UPDATE community_discovery_state SET display_json = display_json || $3::jsonb
+      WHERE deployment_id=$1 AND community_id=$2 AND NOT (display_json @> $3::jsonb)`,
+    [binding.deploymentId, binding.communityId, removed],
+  );
+  await client.query(
+    `DELETE FROM blob_refs WHERE deployment_id=$1 AND community_id=$2 AND owner_kind=ANY($3::text[])`,
+    [binding.deploymentId, binding.communityId, kinds],
+  );
 }
 
 async function applyImmediateDynamicClears(
@@ -1415,6 +1562,7 @@ export async function stageDiscoverySnapshotPage(
           client,
           verifiedBinding.deploymentId,
           verifiedBinding.communityId,
+          page.generation,
           serialized,
         );
       }
@@ -1423,6 +1571,7 @@ export async function stageDiscoverySnapshotPage(
     // Apply immediate dynamic-set clears (empty or incomplete Live/openDraws and disabled features)
     // on fresh matching snapshot pages while keeping positive replacement strictly behind catch-up.
     if (canApplyImmediateNegatives && active !== null) {
+      await applyPictureRemovals(client, verifiedBinding, [], page.communityDisplay);
       await applyImmediateDynamicClears(
         client,
         verifiedBinding.deploymentId,
@@ -1960,17 +2109,22 @@ export async function stageDiscoveryDeltaPage(
 
       // Immediately apply negative evidence to matching active state without extending grant or publishing positives.
       if (active !== null && !active.resync_required && active.generation === page.generation && activeMatchesLive(active, live)) {
-        let curFeatures: DiscoveryFeatures = { ...active.features_json };
-        let featuresRestricted = false;
+        await applyPictureRemovals(client, binding, serializedEvents, page.communityDisplay);
+        let curFeatures = page.features ?? active.features_json;
+        let featuresRestricted = page.features !== null;
         for (const evt of serializedEvents) {
           if (evt.type === "post_removed") {
-            await client.query(
+            const { rows: [removed] } = await client.query<OverlayEdition & { kind: string }>(
               `DELETE FROM community_post_overlays
-                WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
-              [binding.deploymentId, binding.communityId, evt.postId],
+                WHERE deployment_id=$1 AND community_id=$2 AND post_id=$3 AND bound_generation=$4
+                RETURNING kind, chain_revision, manifest_sha256`,
+              [binding.deploymentId, binding.communityId, evt.postId, page.generation],
             );
+            if (removed?.kind === "song") {
+              await clearStagedArtwork(client, binding.deploymentId, binding.communityId, evt.postId, removed);
+            }
           } else if (evt.type === "post_upsert") {
-            await applyImmediateNegativePostSuppression(client, binding.deploymentId, binding.communityId, evt.post);
+            await applyImmediateNegativePostSuppression(client, binding.deploymentId, binding.communityId, page.generation, evt.post);
           } else if (evt.type === "meta_replaced") {
             curFeatures = {
               study: curFeatures.study && evt.features.study,
@@ -2103,6 +2257,7 @@ export async function stageDiscoveryDeltaPage(
       for (const row of stagedRes.rows) {
         effectivePosts.set(row.post_id, row.payload_json);
       }
+      await applyArtworkRemovals(client, binding, page.generation, allEvents, effectivePosts);
       for (const evt of allEvents) {
         if (evt.type === "post_removed") {
           effectivePosts.delete(evt.postId);
@@ -2176,18 +2331,7 @@ export async function stageDiscoveryDeltaPage(
           [binding.deploymentId, binding.communityId],
         );
       }
-      if (display.avatarUrl === null) {
-        await client.query(
-          `DELETE FROM blob_refs WHERE deployment_id = $1 AND community_id = $2 AND owner_kind = 'community_avatar'`,
-          [binding.deploymentId, binding.communityId],
-        );
-      }
-      if (display.coverUrl === null) {
-        await client.query(
-          `DELETE FROM blob_refs WHERE deployment_id = $1 AND community_id = $2 AND owner_kind = 'community_cover'`,
-          [binding.deploymentId, binding.communityId],
-        );
-      }
+      await applyPictureRemovals(client, binding, allEvents, display, attemptRow.display_json);
       const survivingArtworkIds = [...effectivePosts.values()]
         .filter((p) => p.kind === "song" && p.hasArtwork && p.artworkSha256 !== null)
         .map((p) => p.postId);
@@ -2341,6 +2485,7 @@ export async function stageDiscoveryDeltaPage(
         );
       }
     } else {
+      await applyArtworkRemovals(client, binding, page.generation, allEvents);
       // Reduce allEvents per postId into final resulting disposition so historical edit-then-remove
       // replays resolve cleanly to removal, while verifying resulting positive states against tombstones.
       const finalPostState = new Map<
@@ -2452,18 +2597,7 @@ export async function stageDiscoveryDeltaPage(
         await replaceOpenDraws(client, binding.deploymentId, binding.communityId, page.generation, page.effectiveGrantExpiresAtMs, map, page.openDraws, promoteNowMs);
       }
 
-      if (display.avatarUrl === null) {
-        await client.query(
-          `DELETE FROM blob_refs WHERE deployment_id = $1 AND community_id = $2 AND owner_kind = 'community_avatar'`,
-          [binding.deploymentId, binding.communityId],
-        );
-      }
-      if (display.coverUrl === null) {
-        await client.query(
-          `DELETE FROM blob_refs WHERE deployment_id = $1 AND community_id = $2 AND owner_kind = 'community_cover'`,
-          [binding.deploymentId, binding.communityId],
-        );
-      }
+      await applyPictureRemovals(client, binding, allEvents, display);
 
       await client.query(
         `UPDATE community_discovery_state
@@ -2683,26 +2817,14 @@ async function upsertOverlayRow(
     ],
   );
   if (post.kind === "song") {
-    if (!post.hasArtwork || post.artworkSha256 === null) {
-      await client.query(
-        `DELETE FROM blob_refs
-          WHERE deployment_id = $1
-            AND community_id = $2
-            AND owner_kind = 'artwork'
-            AND owner_id = $3`,
-        [deploymentId, communityId, post.postId],
-      );
-    } else {
-      await client.query(
-        `DELETE FROM blob_refs
-          WHERE deployment_id = $1
-            AND community_id = $2
-            AND owner_kind = 'artwork'
-            AND owner_id = $3
-            AND sha256 <> $4`,
-        [deploymentId, communityId, post.postId, post.artworkSha256],
-      );
-    }
+    const digest = !isNegativePost(post) && post.hasArtwork ? post.artworkSha256 : null;
+    await client.query(
+      `DELETE FROM blob_refs b
+        WHERE deployment_id=$1 AND community_id=$2 AND owner_kind='artwork' AND owner_id=$3
+          AND (sha256 IS DISTINCT FROM $4::text OR owner_rev <> $5
+            OR COALESCE(to_jsonb(b)->>'picture_manifest', $6::text) <> $6)`,
+      [deploymentId, communityId, post.postId, digest, post.chainRevision, post.manifestSha256],
+    );
   }
 }
 
@@ -7801,11 +7923,11 @@ export async function upsertVerifiedBlobInTx(
   communityId: Hex,
   blob: VerifiedBlobRefInput,
 ): Promise<void> {
-  // Race-free atomic idempotent insert followed by post-conflict metadata verification (Finding 21).
+  // Either unique index can detect a concurrent insert. Check the stored digest and length below.
   await client.query(
     `INSERT INTO blob_objects (storage_key, sha256, cid, media_type, byte_length, storage_path)
      VALUES ($1,$2,$3,$4,$5,$6)
-     ON CONFLICT (storage_key) DO NOTHING`,
+     ON CONFLICT DO NOTHING`,
     [blob.storageKey, blob.sha256, blob.cid, blob.mediaType, blob.byteLength, blob.storagePath],
   );
   const storedObj = await client.query<{ sha256: string; byte_length: string }>(
@@ -7829,7 +7951,12 @@ export async function upsertVerifiedBlobInTx(
      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
      ON CONFLICT (deployment_id, community_id, owner_kind, owner_id, owner_rev, sha256)
      DO UPDATE SET
-       cid = COALESCE(EXCLUDED.cid, blob_refs.cid),
+       -- A late IPFS hydration can share a locally verified artwork row.
+       -- Older schemas have no picture binding and keep the usual CID update.
+       cid = CASE WHEN blob_refs.owner_kind = 'artwork' AND blob_refs.cid IS NULL
+                    AND blob_refs.storage_key = EXCLUDED.storage_key
+                    AND to_jsonb(blob_refs)->>'picture_binding' IS NOT NULL
+                  THEN NULL ELSE COALESCE(EXCLUDED.cid, blob_refs.cid) END,
        storage_key = EXCLUDED.storage_key,
        pinned_permanent = blob_refs.pinned_permanent OR EXCLUDED.pinned_permanent,
        last_accessed_at = now()`,
@@ -10425,196 +10552,175 @@ export async function upsertCommunityAuthors(
   });
 }
 
-/**
- * Fenced persistence of verified community avatar/cover JPEG blobs into blob_objects + blob_refs:
- * acquires deployments FOR SHARE -> communities FOR UPDATE -> community_discovery_state FOR SHARE,
- * resamples post-lock clock, checks live eligibility/binding/grant/display_json URL, and atomically
- * replaces any prior ref so at most one hash exists per (community, ownerKind) (Neon #3, Finding 19).
- */
-export async function commitCommunityImageBlob(
-  pool: PgPool,
-  input: {
-    readonly deploymentId: string;
-    readonly communityId: Hex;
-    readonly expectedReconciliationVersion: bigint;
-    readonly expectedGeneration: string;
-    readonly expectedResponseVersion: bigint;
-    readonly expectedDisplayUrl: "/api/public/community/avatar.jpg" | "/api/public/community/cover.jpg";
-    readonly nowMs: number;
-    readonly clock?: () => number;
-    readonly ownerKind: "community_avatar" | "community_cover";
-    readonly configRevision: bigint;
-    readonly storageKey: string;
-    readonly sha256: Hex;
-    readonly byteLength: number;
-    readonly storagePath: string;
-  },
-): Promise<{ readonly applied: boolean }> {
-  return withTransaction(pool, async (client) => {
-    const dep = await client.query<{ reconciliation_version: string; freeze_reason: string | null }>(
-      `SELECT reconciliation_version, freeze_reason FROM deployments WHERE deployment_id = $1 FOR SHARE`,
-      [input.deploymentId],
-    );
-    if (
-      dep.rowCount !== 1 ||
-      dep.rows[0]!.freeze_reason !== null ||
-      BigInt(dep.rows[0]!.reconciliation_version) !== input.expectedReconciliationVersion
-    ) {
-      return { applied: false };
-    }
-    const comm = await client.query<{
-      config_revision: string;
-      config_sha256: string | null;
-      origin_revision: string;
-      controller_revision: string;
-    }>(
-      `SELECT config_revision::text AS config_revision, config_sha256,
-              origin_revision::text AS origin_revision, controller_revision::text AS controller_revision
-         FROM communities
-        WHERE deployment_id = $1 AND community_id = $2
-        FOR UPDATE`,
-      [input.deploymentId, input.communityId],
-    );
-    if (comm.rowCount !== 1 || BigInt(comm.rows[0]!.config_revision) !== input.configRevision) {
-      return { applied: false };
-    }
-    const lockedNowMs = input.clock ? input.clock() : input.nowMs;
-    try {
-      await assertCommunityEligibleForHttpsInTx(client, input.deploymentId, input.communityId, lockedNowMs);
-    } catch {
-      return { applied: false };
-    }
-    const c = comm.rows[0]!;
-    const state = await client.query<{
-      generation: string;
-      response_version: string;
-      grant_expires_at_ms: string;
-      resync_required: boolean;
-      bound_config_rev: string;
-      bound_config_sha256: string;
-      bound_origin_rev: string;
-      bound_controller_rev: string;
-      display_json: { avatarUrl?: string | null; coverUrl?: string | null };
-    }>(
-      `SELECT generation, response_version::text AS response_version,
-              grant_expires_at_ms::text AS grant_expires_at_ms, resync_required,
-              bound_config_rev::text AS bound_config_rev, bound_config_sha256,
-              bound_origin_rev::text AS bound_origin_rev, bound_controller_rev::text AS bound_controller_rev,
-              display_json
-         FROM community_discovery_state
-        WHERE deployment_id = $1 AND community_id = $2
-        FOR SHARE`,
-      [input.deploymentId, input.communityId],
-    );
-    if (state.rowCount !== 1) return { applied: false };
-    const s = state.rows[0]!;
-    const currentUrl = input.ownerKind === "community_avatar" ? s.display_json.avatarUrl : s.display_json.coverUrl;
-    if (
-      s.resync_required ||
-      s.generation !== input.expectedGeneration ||
-      BigInt(s.response_version) !== input.expectedResponseVersion ||
-      Number(s.grant_expires_at_ms) <= lockedNowMs ||
-      s.bound_config_rev !== c.config_revision ||
-      s.bound_config_sha256 !== c.config_sha256 ||
-      s.bound_origin_rev !== c.origin_revision ||
-      s.bound_controller_rev !== c.controller_revision ||
-      currentUrl !== input.expectedDisplayUrl
-    ) {
-      return { applied: false };
-    }
+interface PollDiscoveryRow extends ActiveDiscoveryRow {
+  readonly bound_config_sha256: Hex;
+  readonly installation_id: Hex;
+  readonly grant_expires_at_ms: string;
+  readonly max_local_grant_seconds: number;
+  readonly receipt_ms: string;
+  readonly needs_snapshot: boolean;
+  readonly picture_binding: string | null;
+  readonly avatar_binding: string | null;
+  readonly cover_binding: string | null;
+  readonly avatar_poll: string | null;
+  readonly cover_poll: string | null;
+}
 
-    await client.query(
-      `DELETE FROM blob_refs
-        WHERE deployment_id = $1
-          AND community_id = $2
-          AND owner_kind = $3
-          AND owner_id = $4`,
-      [input.deploymentId, input.communityId, input.ownerKind, input.communityId],
-    );
-    await upsertVerifiedBlobInTx(client, input.deploymentId, input.communityId, {
-      ownerKind: input.ownerKind,
-      ownerId: input.communityId,
-      ownerRev: input.configRevision,
-      storageKey: input.storageKey,
-      sha256: input.sha256,
-      cid: null,
-      mediaType: "image/jpeg",
-      byteLength: input.byteLength,
-      storagePath: input.storagePath,
-    });
-    return { applied: true };
+// Keep the old state visible to discovery so it can replace an unusable grant.
+export async function readDiscoveryPollState(
+  client: PgPool | PgClient, deploymentId: string, communityId: Hex, lock?: "share" | "update",
+): Promise<PollDiscoveryRow | undefined> {
+  const result = await client.query<PollDiscoveryRow>(
+    `SELECT s.*, d.max_local_grant_seconds, floor(extract(epoch FROM s.last_ok_at)*1000) AS receipt_ms,
+            (s.resync_required OR s.pending_generation IS NOT NULL
+             OR s.bound_reconciliation_version <> d.reconciliation_version
+             OR s.active_seq <> s.highest_head_seq OR s.compaction_floor_seq > s.active_seq
+             OR EXISTS (SELECT FROM community_generation_watermarks w
+               WHERE w.deployment_id=s.deployment_id AND w.community_id=s.community_id
+                 AND w.generation=s.generation AND w.retired)) AS needs_snapshot
+       FROM community_discovery_state s JOIN deployments d USING (deployment_id)
+      WHERE s.deployment_id=$1 AND s.community_id=$2
+      ${lock === "update" ? "FOR UPDATE OF s" : lock === "share" ? "FOR SHARE OF s" : ""}`,
+    [deploymentId, communityId],
+  );
+  const row = result.rows[0];
+  if (!row) return;
+  // Worker-only schemas before 0004 have no picture bindings or reservations.
+  return { ...row, picture_binding: row.picture_binding ?? null, avatar_binding: row.avatar_binding ?? null,
+    cover_binding: row.cover_binding ?? null, avatar_poll: row.avatar_poll ?? null, cover_poll: row.cover_poll ?? null };
+}
+
+export function pictureGrantDeadline(state: PollDiscoveryRow, nowMs: number): number {
+  const issued = Number(state.issued_at_ms), grant = Number(state.grant_expires_at_ms);
+  // Legacy workers rely on the receipt cap already applied by the wire validator.
+  const receipt = state.picture_binding === null ? issued : Number(state.receipt_ms);
+  const span = state.max_local_grant_seconds * 1000;
+  if (state.needs_snapshot || !LOWER_UUID_V4_RE.test(state.generation) ||
+      ![issued,receipt,grant].every(Number.isSafeInteger) || issued <= 0 || issued > nowMs ||
+      receipt <= 0 || receipt > nowMs || issued >= grant ||
+      span < 1000 || span > MAX_PRODUCTION_LOCAL_GRANT_SECONDS * 1000) return 0;
+  return Math.min(grant, issued + span, receipt + span);
+}
+
+interface ImageRequest {
+  readonly web2Generation: bigint;
+  readonly binding: ExpectedDiscoveryBinding;
+  readonly slot: "avatar" | "cover";
+  readonly generation: string;
+  readonly responseVersion: bigint;
+  readonly pictureBinding: string | null;
+  readonly checkedAtMs: number;
+  readonly deadlineMs: number;
+  readonly clock: () => number;
+}
+
+interface ImagePoll extends ImageRequest {
+  readonly token: string | null;
+}
+
+// Use the same lock order and authority checks at reservation and completion.
+// Older worker-only schemas have neither slot bindings nor poll columns.
+async function lockImageSlot(client: PgClient, input: ImageRequest) {
+  const { binding, slot } = input;
+  const { deploymentId, communityId } = binding;
+  const { matches, live } = await lockAndCheckLiveBinding(client, binding);
+  if (!matches) return;
+  const state = await readDiscoveryPollState(client, deploymentId, communityId, "update");
+  if (!state || !activeMatchesLive(state, live) || state.generation !== input.generation ||
+      BigInt(state.response_version) !== input.responseVersion ||
+      state[slot === "avatar" ? "avatar_binding" : "cover_binding"] !== input.pictureBinding) return;
+
+  const checkedAtMs = input.clock();
+  if (!(input.checkedAtMs <= checkedAtMs && checkedAtMs < input.deadlineMs)) return;
+  const { httpsDeadlineMs, web2Generation } = await assertCommunityEligibleForHttpsInTx(
+    client, deploymentId, communityId, checkedAtMs, true,
+  );
+  if (input.web2Generation !== web2Generation) return;
+  const deadlineMs = Math.min(input.deadlineMs, httpsDeadlineMs ?? 0, pictureGrantDeadline(state, checkedAtMs));
+  if (!(checkedAtMs < deadlineMs)) return;
+  const path = slot === "avatar" ? state.display_json.avatarUrl : state.display_json.coverUrl;
+  return { path, token: slot === "avatar" ? state.avatar_poll : state.cover_poll, checkedAtMs, deadlineMs };
+}
+
+async function deleteImageSlot(client: PgClient, input: ImageRequest) {
+  await client.query(
+    `DELETE FROM blob_refs WHERE deployment_id=$1 AND community_id=$2 AND owner_kind=$3 AND owner_id=$2`,
+    [input.binding.deploymentId, input.binding.communityId, "community_" + input.slot],
+  );
+}
+
+// Commit a new marker before any network I/O. Deleting a reference never
+// deletes this marker, so even a newer failed poll fences an older success.
+export async function reserveCommunityImagePoll(pool: PgPool, input: ImageRequest): Promise<ImagePoll | undefined> {
+  return withTransaction(pool, async client => {
+    const current = await lockImageSlot(client, input);
+    if (!current) return;
+    if (current.path === null) {
+      await deleteImageSlot(client, input);
+      const finished = input.clock();
+      insist(current.checkedAtMs <= finished && finished < current.deadlineMs, "image_clear_expired");
+      return;
+    }
+    if (current.path !== "/api/public/community/" + input.slot + ".jpg") return;
+    const token = input.pictureBinding === null ? null : randomUUID();
+    if (token !== null) {
+      const column = input.slot === "avatar" ? "avatar_poll" : "cover_poll";
+      await client.query(
+        `UPDATE community_discovery_state SET ${column}=$3 WHERE deployment_id=$1 AND community_id=$2`,
+        [input.binding.deploymentId, input.binding.communityId, token],
+      );
+    }
+    const checkedAtMs = input.clock();
+    insist(current.checkedAtMs <= checkedAtMs && checkedAtMs < current.deadlineMs, "image_reservation_expired");
+    return { ...input, token, checkedAtMs, deadlineMs: current.deadlineMs };
   });
 }
 
-/**
- * Clears active community avatar/cover blob_refs when display_json omits that image URL.
- * Acquires deployments FOR SHARE -> communities FOR UPDATE to prevent deadlocks with
- * concurrent discovery promotion/invalidation (Neon #3).
- */
-export async function clearCommunityImageBlob(
+// A null result is a failed fetch. Both outcomes must still own the slot.
+export async function commitCommunityImageBlob(
   pool: PgPool,
-  input: {
-    readonly deploymentId: string;
-    readonly communityId: Hex;
-    readonly expectedReconciliationVersion: bigint;
-    readonly expectedGeneration: string;
-    readonly expectedResponseVersion: bigint;
-    readonly ownerKind: "community_avatar" | "community_cover";
-  },
+  poll: ImagePoll,
+  blob: { readonly sha256: Hex; readonly byteLength: number; readonly storagePath: string } | null,
 ): Promise<boolean> {
-  return withTransaction(pool, async (client) => {
-    const dep = await client.query<{ reconciliation_version: string; freeze_reason: string | null }>(
-      `SELECT reconciliation_version, freeze_reason FROM deployments WHERE deployment_id = $1 FOR SHARE`,
-      [input.deploymentId],
-    );
-    if (
-      dep.rowCount !== 1 ||
-      dep.rows[0]!.freeze_reason !== null ||
-      BigInt(dep.rows[0]!.reconciliation_version) !== input.expectedReconciliationVersion
-    ) {
+  // Only legacy ingestion can write without a reservation. It never clears
+  // a still-advertised path on a failed fetch.
+  if (poll.token === null && (poll.pictureBinding !== null || blob === null)) return false;
+  return withTransaction(pool, async client => {
+    const current = await lockImageSlot(client, poll);
+    if (!current || current.token !== poll.token || current.path !== "/api/public/community/" + poll.slot + ".jpg")
       return false;
+    const { deploymentId, communityId, configurationRevision } = poll.binding;
+    const ownerKind = poll.slot === "avatar" ? "community_avatar" : "community_cover";
+    await deleteImageSlot(client, poll);
+    if (blob) {
+      await upsertVerifiedBlobInTx(client, deploymentId, communityId, {
+        ...blob, ownerKind, ownerId: communityId, ownerRev: configurationRevision,
+        storageKey: blob.sha256, cid: null, mediaType: "image/jpeg",
+      });
+      if (poll.pictureBinding !== null) {
+        await client.query(
+          `UPDATE blob_refs SET picture_binding=$5, picture_web2_generation=$7
+            WHERE deployment_id=$1 AND community_id=$2 AND owner_kind=$3 AND owner_id=$2
+              AND owner_rev=$4 AND sha256=$6`,
+          [deploymentId, communityId, ownerKind, configurationRevision.toString(), poll.pictureBinding, blob.sha256,
+            poll.web2Generation.toString()],
+        );
+      }
     }
-    const commLock = await client.query(
-      `SELECT 1 FROM communities WHERE deployment_id = $1 AND community_id = $2 FOR UPDATE`,
-      [input.deploymentId, input.communityId],
-    );
-    if (commLock.rowCount !== 1) return false;
-
-    const state = await client.query<{
-      generation: string;
-      response_version: string;
-      display_json: { avatarUrl?: string | null; coverUrl?: string | null };
-    }>(
-      `SELECT generation, response_version::text AS response_version, display_json
-         FROM community_discovery_state
-        WHERE deployment_id = $1 AND community_id = $2
-        FOR SHARE`,
-      [input.deploymentId, input.communityId],
-    );
-    if (state.rowCount !== 1) return false;
-    const s = state.rows[0]!;
-    const currentUrl = input.ownerKind === "community_avatar" ? s.display_json.avatarUrl : s.display_json.coverUrl;
-    if (
-      s.generation !== input.expectedGeneration ||
-      BigInt(s.response_version) !== input.expectedResponseVersion ||
-      currentUrl !== null
-    ) {
-      return false;
-    }
-    const del = await client.query(
-      `DELETE FROM blob_refs
-        WHERE deployment_id = $1 AND community_id = $2 AND owner_kind = $3 AND owner_id = $4`,
-      [input.deploymentId, input.communityId, input.ownerKind, input.communityId],
-    );
-    return (del.rowCount ?? 0) > 0;
+    const finished = poll.clock();
+    insist(current.checkedAtMs <= finished && finished < current.deadlineMs, "image_commit_expired");
+    return blob !== null;
   });
 }
 
 export interface SongArtworkEligibilitySnapshot {
   readonly eligible: boolean;
+  readonly web2Generation?: bigint;
   readonly deadlineMs?: number;
   readonly reason: string;
   readonly displayedRev?: bigint;
+  readonly pictureBinding?: string | null;
+  readonly pictureManifest?: Hex;
   readonly expectedArtworkSha256?: Hex;
   readonly expectedGeneration?: string;
   readonly expectedResponseVersion?: bigint;
@@ -10687,13 +10793,14 @@ async function evaluateSongArtworkEligibilityInTx(
   const canonicalOriginUrl = c.origin_url;
   const configSha256 = c.config_sha256;
 
-  let communityElig: CommunityEligibilityResult;
+  let communityElig: Awaited<ReturnType<typeof assertCommunityEligibleForHttpsInTx>>;
   try {
     communityElig = await assertCommunityEligibleForHttpsInTx(
       client,
       input.deploymentId,
       input.communityId,
       input.nowMs,
+      input.forCommit,
     );
   } catch {
     return { eligible: false, reason: "community_not_eligible" };
@@ -10742,32 +10849,12 @@ async function evaluateSongArtworkEligibilityInTx(
   }
   const pr = revRes.rows[0]!;
 
-  const stateRes = await client.query<{
-    verified_origin: string;
-    bound_config_rev: string;
-    bound_config_sha256: Hex;
-    bound_controller_rev: string;
-    bound_origin_rev: string;
-    installation_id: Hex;
-    generation: string;
-    response_version: string;
-    grant_expires_at_ms: string;
-    resync_required: boolean;
-    features_json: DiscoveryFeatures;
-  }>(
-    `SELECT verified_origin, bound_config_rev::text AS bound_config_rev, bound_config_sha256,
-            bound_controller_rev::text AS bound_controller_rev, bound_origin_rev::text AS bound_origin_rev,
-            installation_id, generation, response_version::text AS response_version,
-            grant_expires_at_ms::text AS grant_expires_at_ms, resync_required, features_json
-       FROM community_discovery_state
-      WHERE deployment_id = $1 AND community_id = $2
-      ${input.forCommit ? "FOR SHARE" : ""}`,
-    [input.deploymentId, input.communityId],
-  );
-  if (stateRes.rowCount !== 1 || stateRes.rows[0]!.resync_required) {
+  const s = await readDiscoveryPollState(client, input.deploymentId, input.communityId, input.forCommit ? "share" : undefined);
+  if (!s || BigInt(s.bound_reconciliation_version) !== liveRecVer) {
     return { eligible: false, reason: "discovery_not_ready" };
   }
-  const s = stateRes.rows[0]!;
+  const grantDeadline = pictureGrantDeadline(s, input.nowMs);
+  if (!(input.nowMs < grantDeadline)) return { eligible: false, reason: "discovery_not_ready" };
   if (input.expectedGeneration !== undefined && s.generation !== input.expectedGeneration) {
     return { eligible: false, reason: "generation_changed" };
   }
@@ -10861,7 +10948,7 @@ async function evaluateSongArtworkEligibilityInTx(
     overlayKind: ov.kind,
     overlayChainRev: BigInt(ov.chain_revision),
     overlayManifestSha256: ov.manifest_sha256,
-    discoveryGrantExpiresAtMs: Number(s.grant_expires_at_ms),
+    discoveryGrantExpiresAtMs: grantDeadline,
     features: s.features_json,
     kind: "song",
     rating: pr.rating,
@@ -10892,7 +10979,10 @@ async function evaluateSongArtworkEligibilityInTx(
     eligible: true,
     reason: "ok",
     deadlineMs: decision.deadlineMs,
+    web2Generation: communityElig.web2Generation,
     displayedRev,
+    pictureBinding: s.picture_binding,
+    pictureManifest: pr.manifest_sha256,
     expectedArtworkSha256: ov.artwork_sha256,
     expectedGeneration: s.generation,
     expectedResponseVersion: BigInt(s.response_version),
@@ -10930,12 +11020,16 @@ export async function commitSongArtworkBlob(
     readonly deploymentId: string;
     readonly communityId: Hex;
     readonly postId: Hex;
+    readonly originalDeadlineMs: number;
+    readonly web2Generation: bigint;
+    readonly pictureManifest: Hex;
+    readonly pictureBinding: string | null;
     readonly displayedRev: bigint;
     readonly expectedReconciliationVersion: bigint;
     readonly expectedGeneration: string;
     readonly expectedResponseVersion: bigint;
     readonly nowMs: number;
-    readonly clock?: () => number;
+    readonly clock: () => number;
     readonly storageKey: string;
     readonly sha256: Hex;
     readonly mediaType: "image/jpeg" | "image/png" | "image/webp";
@@ -10963,7 +11057,8 @@ export async function commitSongArtworkBlob(
     );
     if (commLock.rowCount !== 1) return { applied: false };
 
-    const lockedNowMs = input.clock ? input.clock() : input.nowMs;
+    const lockedNowMs = input.clock();
+    if (!(input.nowMs <= lockedNowMs && lockedNowMs < input.originalDeadlineMs)) return { applied: false };
     const snap = await evaluateSongArtworkEligibilityInTx(client, {
       deploymentId: input.deploymentId,
       communityId: input.communityId,
@@ -10976,7 +11071,9 @@ export async function commitSongArtworkBlob(
       expectedArtworkSha256: input.sha256,
       forCommit: true,
     });
-    if (!snap.eligible) return { applied: false };
+    if (!snap.eligible || snap.deadlineMs === undefined || input.web2Generation !== snap.web2Generation ||
+        input.pictureBinding !== snap.pictureBinding ||
+        input.pictureManifest !== snap.pictureManifest) return { applied: false };
 
     await client.query(
       `DELETE FROM blob_refs
@@ -10994,7 +11091,23 @@ export async function commitSongArtworkBlob(
       byteLength: input.byteLength,
       storagePath: input.storagePath,
     });
+    if (input.pictureBinding !== null) {
+      await client.query(
+        `UPDATE blob_refs SET picture_binding=$5, picture_manifest=$6, picture_web2_generation=$8
+          WHERE deployment_id=$1 AND community_id=$2 AND owner_kind='artwork' AND owner_id=$3
+            AND owner_rev=$4 AND sha256=$7`,
+        [input.deploymentId, input.communityId, input.postId, input.displayedRev.toString(),
+          input.pictureBinding, snap.pictureManifest, input.sha256, input.web2Generation.toString()],
+      );
+    }
+    const finished = input.clock();
+    insist(lockedNowMs <= finished && finished < Math.min(input.originalDeadlineMs, snap.deadlineMs),
+      "artwork_commit_fenced");
     return { applied: true };
+  }).catch(error => {
+    // withTransaction has rolled back the replacement before reporting a lost grant.
+    if (error instanceof AggregateError && error.code === "artwork_commit_fenced") return { applied: false };
+    throw error;
   });
 }
 

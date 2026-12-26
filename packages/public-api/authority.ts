@@ -138,6 +138,10 @@ export async function authority(client: PgClient, now: number): Promise<{health:
 const directorySql = `
   SELECT c.*, s.generation,s.issued_at_ms,s.grant_expires_at_ms,s.display_json,s.features_json,
     floor(extract(epoch FROM s.last_ok_at)*1000) AS receipt_ms,
+    (SELECT min(b.sha256) FROM public_media_refs b WHERE b.deployment_id=c.deployment_id
+      AND b.community_id=c.community_id AND b.owner_kind='community_avatar' HAVING count(*)=1) AS avatar,
+    (SELECT min(b.sha256) FROM public_media_refs b WHERE b.deployment_id=c.deployment_id
+      AND b.community_id=c.community_id AND b.owner_kind='community_cover' HAVING count(*)=1) AS cover,
     EXISTS (SELECT FROM adverse_holds h WHERE h.deployment_id=c.deployment_id
       AND h.cleared_at IS NULL AND h.scope_kind='community' AND h.community_id=c.community_id) AS held,
     ARRAY(SELECT h.proof_type FROM adverse_holds h WHERE h.deployment_id=c.deployment_id
@@ -216,9 +220,15 @@ function directoryEntry(r: QueryResultRow, head: Authority): Community | undefin
       const path = display[role + "Url"];
       if (path !== null && path !== "/api/public/community/" + role + ".jpg") return validate(base);
     }
+    const picture = (role: "avatar" | "cover") => {
+      if (!display[role + "Url"] || !r[role] || r.actions.includes("suppress_media")) return null;
+      const sha256 = requireNonZeroBytes32(r[role]);
+      const url = `/v1/${deploymentId}/communities/${communityId}/${role}/${sha256}.jpg`;
+      return { sha256, url };
+    };
     const fresh = { ...base, discoveryFresh: true, canonicalOrigin: r.origin_url, features: r.features_json,
       display: { name: display.name, description: display.description, lang: display.lang, dir: display.dir,
-        avatar: null, cover: null },
+        avatar: picture("avatar"), cover: picture("cover") },
       deadlineMs, countDeadlineMs: deadlineMs, openDrawCount: 0 };
     const communityUrl = fresh.httpsVerified && fresh.discoveryFresh ? buildCommunityUrl({
       ...scope, communityId, canonicalOrigin: fresh.canonicalOrigin, httpsVerified: true,

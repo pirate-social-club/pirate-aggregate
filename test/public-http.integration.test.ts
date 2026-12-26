@@ -11,6 +11,7 @@ import { pins } from "../packages/public-api/authority.ts";
 import { deploymentId, parseCommunities, parseCommunity, parseDeployments, parseHealth,
   parsePost, parseSongs } from "../packages/public-api/contract.ts";
 import { createReadHandler } from "../packages/public-api/http.ts";
+import { publicMedia } from "./public-media.ts";
 import { openIsolatedTestDatabase } from "./fixtures/isolated-deployments.ts";
 import { addCatalogRows, seed, start, north, south, east, west, post, second, block, anchor,
   sourceText, lines, author, publisher, generation } from "./fixtures/public-projection.ts";
@@ -49,6 +50,8 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
   });
   await withTransaction(pool, async client => { await client.query(ddl); });
   createdRoles = true;
+  const pictures = await readFile(new URL("../sql/0004_picture_bindings.sql", import.meta.url), "utf8");
+  await withTransaction(pool, async client => { await client.query(pictures); });
   for (const relation of ["feed_snapshots","feed_snapshot_items"]) {
     assert.equal((await pool.query("SELECT * FROM " + relation)).rowCount, 0);
   }
@@ -612,3 +615,6 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     await fetchPath("/communities",503);
   });
 });
+
+// Serial top-level tests share the reserved cluster role names.
+test("anonymous worker-backed media service", publicMedia);
