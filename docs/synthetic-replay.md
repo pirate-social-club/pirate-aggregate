@@ -86,7 +86,10 @@ what the hydrated feed actually shows.
 Each history-*.json binds to the raw input by digest. The requested and
 repaired arrays index the offered windows and clean responses respectively.
 Checkpoints include the call result, both observations and exact differences.
+They compare both range bounds and all reconciliation and hydration jobs.
+On a failed call the stage, request trace and available results are retained.
 The cases cover the stated one-block windows only. They do not establish
 completeness if both sources omit an entire transaction, or test arbitrary
-range splitting, archive failover, provider independence in deployment,
+range splitting or reordering across windows, archive failover, an already
+served deployment freezing, provider independence in deployment,
 reorgs or concurrent writers.

@@ -56,6 +56,22 @@ export function replayRanges(
   const hash = blocks.find(b => b.number === scanned)!.hash;
   const served = scanned === histories[0].safe;
   const committed = pairs.filter(p => p.block.number <= scanned);
+  // This fixture has a single configuration and song publication per
+  // community. reduceHistory verified their exact receipt slots and revisions.
+  const jobs: Coverage["jobs"] = [];
+  const zero = "0x" + "0".repeat(64);
+  for (const block of blocks.filter(b => b.number <= scanned && (b.number === 98n || b.number === 100n))) {
+    const height = String(block.number), hash = block.hash;
+    const config = block.number === 98n;
+    for (const receipt of block.receipts) {
+      const log = receipt.logs[config ? 3 : 0];
+      jobs.push({ height, hash, kind: config ? "config_hydrate" : "post_hydrate",
+        community: log.topics[1], target: log.topics[config ? 1 : 2], rev: "1",
+        tx: log.transactionHash, index: log.logIndex, status: "pending" });
+    }
+    jobs.push({ height, hash, kind: "reconcile_block", community: zero, target: height, rev: "0",
+      tx: zero, index: 0, status: served ? "done" : "pending" });
+  }
   return {
     scanned: String(scanned), scannedHash: hash, freeze,
     served: served ? String(scanned) : null, servedHash: served ? hash : null,
@@ -63,9 +79,13 @@ export function replayRanges(
       height: String(b.number), hash: b.hash, parent: b.parentHash,
     })),
     ranges: committed.map(({ block, address, left }) => ({
-      height: String(block.number), address, hash: block.hash, count: left.length,
+      height: String(block.number), endHeight: String(block.number), address,
+      hash: block.hash, endHash: block.hash, count: left.length,
     })),
-    logs: committed.flatMap(p => p.left).sort(order),
+    jobs,
+    logs: committed.flatMap(p => p.left.map(log => ({
+      ...log, parent: p.block.parentHash, topic0: log.topics[0],
+    }))).sort(order),
     feedStatus: served ? 200 : 503,
   };
 }

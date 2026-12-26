@@ -94,9 +94,11 @@ for (const name of cases) {
     const clean = responses();
     const requested: number[] = [], repaired: number[] = [];
     const checkpoints: object[] = [];
+    let stage = "input";
+    let failure: { stage: string; error: string } | undefined;
     const record = () => writeFile(join(output, "history-" + name + ".json"), JSON.stringify({
       tree: input.tree, sourcePath, sourceSha256: digest(raw), nowMs: clock(), windows, requested,
-      clean, repaired, checkpoints,
+      clean, repaired, checkpoints, failure,
     }, (_, v) => typeof v === "bigint" ? String(v) : v, 2) + "\n");
     await record();
     assert.equal(targets.length, name.startsWith("both-") ? 2 : 1);
@@ -110,6 +112,8 @@ for (const name of cases) {
     assert.equal(complete.served, "100");
     assert.equal(prefix.served, null);
     assert.equal(prefix.feedStatus, 503);
+    assert.deepEqual(differences(prefix, { ...prefix, feedStatus: 200, jobs: prefix.jobs.slice(0, -1) })
+      .map(d => d.path), ["/feedStatus", "/jobs/2"]);
     assert.equal(expected.freeze === null, name === "empty" || name === "reordered");
 
     await withDatabase(clock, async (pool, config, root) => {
@@ -119,42 +123,65 @@ for (const name of cases) {
       const service = create(config);
       try {
         const api = await listen(service.server);
-        async function compare(stage: string, cold: Coverage, result: unknown) {
-          const worker = await observeCoverage(pool, api, clock());
-          const diff = differences(cold, worker);
-          checkpoints.push({ stage, cold, worker, result, diff, requests: requested.length, repairs: repaired.length });
-          await record();
-          assert.deepEqual(diff, []);
-          console.log("history", name, stage, worker.scanned, worker.served, worker.freeze, worker.feedStatus);
-        }
         const sources = providers(windows, requested);
-        const first = await syncDeploymentCycle(pool, deployment, sources, { ...options, maxBlocksPerCycle: 1n });
-        await compare("prefix", prefix, first);
+        const fixed = providers(clean, repaired);
+
+        async function checkpoint<T extends { status: string } | { unfrozen: boolean }>(
+          label: string, cold: Coverage, call: () => Promise<T>,
+        ) {
+          stage = label;
+          const observation: Record<string, unknown> = {};
+          const entry: Record<string, unknown> = { stage, cold, observation };
+          checkpoints.push(entry);
+          try {
+            const result = await call();
+            entry.result = result;
+            // Only the actual scanner outcome drives the watcher.
+            const watch = "unfrozen" in result ? result.unfrozen : result.status === "synced";
+            const source = "unfrozen" in result ? fixed.primary : sources.primary;
+            const watcher = watch ? await runTipWatcherPass(pool, deployment, source, { clock }) : null;
+            entry.watcher = watcher;
+            const { worker, validate } = await observeCoverage(pool, api, clock(), observation);
+            entry.worker = worker;
+            const diff = differences(cold, worker);
+            entry.diff = diff;
+            assert.deepEqual(diff, []);
+            await validate();
+            if (watcher) assert.equal(watcher.status, "ok");
+            console.log("history", name, stage, worker.scanned, worker.served, worker.freeze, worker.feedStatus);
+            return result;
+          } finally {
+            entry.requests = requested.length;
+            entry.repairs = repaired.length;
+            await record();
+          }
+        }
+
+        const first = await checkpoint("prefix", prefix, () =>
+          syncDeploymentCycle(pool, deployment, sources, { ...options, maxBlocksPerCycle: 1n }));
         assert.equal(first.status, "backfilling");
-        const trial = await syncDeploymentCycle(pool, deployment, sources, options);
+        const accepts = expected.freeze === null;
+        const trial = await checkpoint(accepts ? "accepted" : "frozen", expected, () =>
+          syncDeploymentCycle(pool, deployment, sources, options));
         assert(targets.every(i => requested.includes(i)));
         if (trial.status === "frozen") {
-          await compare("frozen", expected, trial);
           assert.equal(expected.freeze, "recovery_resume:" + trial.freezeReason);
-          const fixed = providers(clean, repaired);
-          const retry = await syncDeploymentCycle(pool, deployment, fixed, options);
-          await compare("retry", expected, retry);
+          const retry = await checkpoint("retry", expected, () => syncDeploymentCycle(pool, deployment, fixed, options));
           assert.deepEqual(retry, trial);
           assert.deepEqual(repaired, []);
-          const recovery = await reopenFrozenDeploymentAfterRecovery(pool, deployment, fixed, options);
+          const recovery = await checkpoint("recovered", complete, () =>
+            reopenFrozenDeploymentAfterRecovery(pool, deployment, fixed, options));
           assert.equal(recovery.unfrozen, true);
-          const watcher = await runTipWatcherPass(pool, deployment, fixed.primary, { clock });
-          assert.equal(watcher.status, "ok");
-          await compare("recovered", complete, recovery);
-          assert.deepEqual([...new Set(repaired)].sort(), clean.flatMap((w, i) => w.height > 98n ? [i] : []));
+          assert.deepEqual([...repaired].sort(), clean.flatMap((w, i) => w.height > 98n ? [i] : []));
         } else {
           assert.equal(trial.status, "synced");
-          const watcher = await runTipWatcherPass(pool, deployment, sources.primary, { clock });
-          assert.equal(watcher.status, "ok");
-          await compare("accepted", expected, trial);
           assert.deepEqual(expected, complete);
           assert.equal(new Set(requested).size, windows.length);
         }
+      } catch (error) {
+        failure = { stage, error: error instanceof Error ? error.name : "Unknown failure" };
+        await record();
+        throw error;
       } finally {
         await service.close();
       }
