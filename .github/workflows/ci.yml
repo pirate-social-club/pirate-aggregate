@@ -117,6 +117,16 @@ jobs:
           npm run build:mirror -- "$source"
           npm run check:mirror -- "$source"
           mkdir "$archive" "$unpacked" "$unpacked/web"
+          # Record resolved versions without exporting environment or registry settings.
+          node - "$(npm --version)" "$(git rev-parse 'HEAD^{tree}')" > "$archive/build-inputs.json" <<'JS'
+          const { packages } = require("./package-lock.json");
+          const dependencies = Object.keys(packages).sort().map(path => {
+            const { version, integrity } = packages[path];
+            return { path, version, integrity };
+          });
+          const [, , npm, tree] = process.argv;
+          console.log(JSON.stringify({ tree, node: process.version, npm, dependencies }, null, 2));
+          JS
           tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=0644 \
             -cf "$archive/web.tar" -C "$source/web" app.js index.html styles.css
           sha256sum "$archive/web.tar"
@@ -138,6 +148,7 @@ jobs:
           path: |
             ${{ runner.temp }}/mirror-archive/web.tar
             ${{ runner.temp }}/mirror-archive/inventory.json
+            ${{ runner.temp }}/mirror-archive/build-inputs.json
           if-no-files-found: error
           retention-days: 14
       - name: Save synthetic desktop and mobile views

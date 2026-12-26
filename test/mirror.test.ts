@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -73,6 +74,22 @@ test("mirror bytes and CID depend on the explicit API origin alone", async t => 
   await assert.rejects(checkMirror(a, other));
   await assert.rejects(checkMirror(a, origin + "/"));
   assert.notEqual((await buildMirror(await output(t), other)).directoryCid, first.directoryCid);
+});
+
+test("the mirror command fails for a missing package and checks a real one", async t => {
+  const out = await output(t);
+  const command = (action: string) => spawnSync(process.execPath, [
+    join(import.meta.dirname, "../apps/web/mirror-cli.ts"), action, out,
+  ], { env: { ...process.env, AGGREGATE_API_ORIGIN: origin }, encoding: "utf8" });
+
+  assert.equal(command("check").status, 1);
+  const build = command("build");
+  assert.equal(build.status, 0, build.stderr);
+  const check = command("check");
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /MIRROR check https:\/\/aggregate\.invalid baf/);
+  await writeFile(join(out, "web/app.js"), "changed");
+  assert.equal(command("check").status, 1);
 });
 
 test("mirror requires a canonical public HTTPS origin and a new output directory", async t => {

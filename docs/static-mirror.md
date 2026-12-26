@@ -49,8 +49,13 @@ path on desktop and a separate HNS-like root on a phone-sized screen.
 The tests use a loopback HTTPS service and disposable PostgreSQL data to
 check anonymous requests, canonical copy, artwork, audio and expiry.
 
-Download `aggregate-static-mirror` for `web.tar` and `inventory.json`, or
-open `mirror-gateway.png` and `mirror-hns.png` in `aggregate-browser`.
+Download `aggregate-static-mirror` for `web.tar` and `inventory.json`.
+The separate `build-inputs.json` records the source tree, Node and npm
+versions, and the paths, versions and integrity values from the CI lock.
+Retain it for comparison and preserve the full resolved lock privately
+for a release build. Keep both files outside the web root.
+
+Open `mirror-gateway.png` and `mirror-hns.png` in `aggregate-browser`.
 These synthetic artifacts expire after 14 days. They establish no live
 name or gateway status. A real API choice requires a separate reviewed build.
 
@@ -62,8 +67,11 @@ path, redundant retention and a dedicated IPNS renewal monitor with alerts
 well before the 168-hour validity window ends. Use HTTPS with a dedicated
 origin and the correct trailing slash, MIME types and security headers.
 A shared path gateway cannot isolate unrelated scripts or service workers.
-Verify the served files against the approved inventory and test independent
-resolvers, hash navigation and the canonical share routes.
+Confirm the directory CID with a second implementation. Verify the served
+files against the approved inventory and test independent resolvers, hash
+navigation and canonical share routes. Resolve the reporting destination
+before launch. This mirror omits the optional report link even if the
+primary sets one. Adding it needs a reviewed build and a new CID.
 
 Consider `app.pirate` on Handshake only after the legacy app allocation is
 formally retired and its users are migrated. Check the full origin history,

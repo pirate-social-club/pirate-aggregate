@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { Browser, Page } from "playwright";
 import { deploymentId } from "../../packages/public-api/contract.ts";
+import { mirrorHosts } from "./journey-https.ts";
 import { installClock } from "./web-clicks.ts";
 import type { Site } from "./web-site.ts";
 
@@ -14,13 +15,15 @@ export type Size = keyof typeof screens;
 export const documents = new WeakMap<Page, string>();
 export const firstDetails = new WeakMap<Page, { url: string; body: unknown }>();
 
-type Target = Pick<Site, "web" | "api"> | { web: string; loopbackHttps: true };
+type Target = Pick<Site, "web" | "api"> | { web: string; loopbackHttps: true; staticOrigin?: string };
 
 export async function isolated(browser: Browser, site: Target, size: Size, run: (page: Page) => Promise<void>,
   afterHtml?: () => Promise<void>, mirrorEntry = false, destination?: string) {
   const { web } = site;
   const api = "api" in site ? site.api : undefined;
+  const staticOrigin = "staticOrigin" in site ? site.staticOrigin : undefined;
   assert.equal(web, "https://aggregate.invalid");
+  if (staticOrigin !== undefined) assert.ok(mirrorHosts.some(name => staticOrigin === "https://" + name));
   if (api !== undefined) assert.match(api, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/);
   const context = await browser.newContext({
     viewport: screens[size], isMobile: size === "phone", hasTouch: size === "phone",
@@ -37,7 +40,9 @@ export async function isolated(browser: Browser, site: Target, size: Size, run: 
     // The journey uses a native loopback HTTPS connection, including images
     // and ranges Chromium may cancel. Intercept only attempts to leave it.
     // The share suite still needs its relay for the mirror and held JSON.
-    await context.route(url => api !== undefined || url.origin !== web || !!url.username || !!url.password, async route => {
+    const intercept = (url: URL) => api !== undefined || (url.origin !== web && url.origin !== staticOrigin) ||
+      !!url.username || !!url.password;
+    await context.route(intercept, async route => {
       const req = route.request();
       const url = new URL(req.url());
       const headers = await req.allHeaders();

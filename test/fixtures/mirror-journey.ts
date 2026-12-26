@@ -12,7 +12,12 @@ export async function exerciseMirror(page: Page, entry: string, web: string, now
   const detail = web + "/v1/" + deploymentId + "/posts/" + north + "/" + post;
   const expiry = 4000;
   await observeJson(page, web);
-  await page.goto(entry + "?api=https://override.invalid");
+  const [feed, html] = await Promise.all([
+    page.waitForResponse(r => r.url().split("?")[0] === web + "/v1/" + deploymentId + "/feed"),
+    page.goto(entry + "?api=https://override.invalid"),
+  ]);
+  assert.equal(html?.status(), 200);
+  assert.equal(feed.status(), 200);
   assert.equal(await page.locator('meta[property^="og:"], link[rel="canonical"], [data-initial-route]').count(), 0);
   const link = page.getByTestId("feed-song").filter({ hasText: "Backing track" }).getByTestId("song-detail");
   await link.waitFor();
