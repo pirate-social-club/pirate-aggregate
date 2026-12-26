@@ -43,6 +43,8 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
   let request: AbortController | undefined;
   let capped: AbortController | undefined;
   const checks = new Map<AbortController, { communityId: string; done: Promise<void> }>();
+  const completed = new Map<string, number>();
+  const completedChecks = (communityId: string) => completed.get(communityId) ?? 0;
   const renewal = new Renewal();
   let expiry = Infinity;
   let attempt = 0;
@@ -129,6 +131,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
   function reset() {
     for (const controller of checks.keys()) controller.abort();
     checks.clear();
+    completed.clear();
     stop();
   }
 
@@ -254,6 +257,10 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
         changed(previous, time, error instanceof ApiError ? error.status : 0);
       }
     } finally {
+      // A missing post might also mean a delisted community. Count every
+      // outcome, including those with no grants to record, so an overlapping
+      // action must confirm its own target after this check settles.
+      if (!controller.signal.aborted) completed.set(communityId, completedChecks(communityId) + 1);
       checks.delete(controller);
       if (request === controller) request = undefined;
       if (!controller.signal.aborted) clock();
@@ -278,5 +285,5 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     return Math.min(expiry, request ? Infinity : renewal.wake(time));
   }
 
-  return { bar, play, stop, reset, tick, syncButtons, adopt, limit, pendingChecks, current: () => current };
+  return { bar, play, stop, reset, tick, syncButtons, adopt, limit, pendingChecks, completedChecks, current: () => current };
 }

@@ -29,10 +29,6 @@ export function communitiesOf(page: Page): Community[] {
   return "items" in page ? page.items : [page.item];
 }
 
-export function communityReadSince(communityId: string, sent: number) {
-  return (bindings.get(communityId)?.seen ?? 0) > sent;
-}
-
 export function canConfirm(before: Page, after: Page, sent: number, lottery: boolean) {
   const a = communitiesOf(before)[0];
   const b = communitiesOf(after)[0];

@@ -4,6 +4,7 @@ import { deploymentId, parsePost } from "../../packages/public-api/contract.ts";
 import { north, post, second, start } from "./public-projection.ts";
 import { sourceText, title } from "./web-catalog.ts";
 import { browserJson, type Site } from "./web-site.ts";
+import { gateReads } from "./web-checks.ts";
 
 type Scenario = (name: string, run: (page: Page) => Promise<void>) => Promise<void>;
 const context = { deploymentId, nowMs: start, communityId: north };
@@ -20,59 +21,14 @@ async function checks(page: Page, { web, api }: Site) {
   const base = api + "/v1/" + deploymentId + "/posts/" + north + "/";
   await page.goto(web);
   await row(page, title).waitFor();
-  const calls = await page.evaluateHandle(() => {
-    const send = window.fetch.bind(window);
-    const reads: {
-      url: string; dispatch: () => void; deliver: () => void; response?: Response;
-    }[] = [];
-    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = input instanceof Request ? input.url : String(input);
-      const dispatch = Promise.withResolvers<void>();
-      const deliver = Promise.withResolvers<void>();
-      const index = reads.push({ url, dispatch: () => dispatch.resolve(), deliver: () => deliver.resolve() }) - 1;
-      const signal = init?.signal;
-      signal?.throwIfAborted();
-      signal?.addEventListener("abort", () => {
-        dispatch.reject(signal.reason);
-        deliver.resolve();
-      }, { once: true });
-      await dispatch.promise;
-      window.observedJson.delete(url);
-      const response = await send(input, init);
-      await response.clone().arrayBuffer();
-      reads[index].response = response;
-      await deliver.promise;
-      return response;
-    };
-    return reads;
-  });
-
-  async function read(index: number, id: string) {
-    const url = base + id;
-    await page.waitForFunction(({ calls, index }) => calls.length > index, { calls, index });
-    assert.equal(await calls.evaluate((r, i) => r[i].url, index), url);
-    const [response] = await Promise.all([
-      page.waitForResponse(url), calls.evaluate((r, i) => r[i].dispatch(), index),
-    ]);
-    await page.waitForFunction(({ calls, index }) => !!calls[index].response, { calls, index });
-    return response;
-  }
+  const { read: request, release, count } = await gateReads(page);
+  const read = (index: number, id: string) => request(index, base + id);
 
   async function song(index: number, postId = post) {
     const response = await read(index, postId);
     const detail = parsePost(await browserJson(page, response), { ...context, postId });
     assert.ok(detail.item.kind === "song" && detail.item.mediaUrl);
     return { item: detail.item, community: detail.communities[0] };
-  }
-
-  async function release(index: number) {
-    await calls.evaluate((r, i) => r[i].deliver(), index);
-    // The client reads the original successful body and releases its lock.
-    // Merely receiving headers or finishing the observer clone is too early.
-    await page.waitForFunction(({ calls, index }) => {
-      const response = calls[index].response!;
-      return !response.ok || (response.bodyUsed && !response.body?.locked);
-    }, { calls, index });
   }
 
   async function play() {
@@ -90,7 +46,6 @@ async function checks(page: Page, { web, api }: Site) {
     return detail;
   }
 
-  const count = () => calls.evaluate(r => r.length);
   return { play, enter, read, song, release, count };
 }
 
