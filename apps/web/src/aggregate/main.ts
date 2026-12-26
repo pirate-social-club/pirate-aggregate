@@ -10,6 +10,7 @@ import {
 import { inlinePlayer } from "./inline.ts";
 import { WindowMembership } from "./window-membership.ts";
 import { makePlayer } from "./player.ts";
+import { practiceClick } from "./practice.ts";
 import { view } from "./views.ts";
 import { ApiError, ExpiredRead, now, post, reportUrl, suspend, type Options } from "./transport.ts";
 
@@ -40,7 +41,7 @@ let page: Page | undefined;
 let request: AbortController | undefined;
 let pending: Action | undefined;
 let readFinished = Promise.resolve();
-let cardCheck: { controller: AbortController; pin: string; eligible: (at: number) => boolean } | undefined;
+let cardCheck: ReturnType<typeof practiceClick>;
 const vetoed = new WeakSet<AbortController>();
 let previous: string[] = [];
 const renewal = new Renewal();
@@ -101,6 +102,7 @@ function applyLoss({ evidence, upper, sent, detached }: Loss, time: number) {
   // An expired or detached response can only remove or shorten accepted data.
   // Never install its content or adopt its track.
   upper = Math.max(time, upper);
+  cardCheck?.observe(evidence, time, upper);
   observe(evidence, sent, { time, upper, detached });
   const deadline = time + (evidence.snapshot.deadlineMs - upper);
   const missing = membership.removeMissing(evidence, page, player.current());
@@ -226,7 +228,7 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
     }
   }
   if (restricted) floor = Math.max(floor, detail?.snapshot.evaluatedAtMs ?? previousTrack.evaluated);
-});
+}, (value, time, upper) => cardCheck?.observe(value, time, upper));
 const clips = inlinePlayer(main, clock, () => player.pause());
 player.bar.addEventListener("play", () => clips.pause(), true);
 document.getElementById("root")!.replaceChildren(header, notice, main, footer, player.bar);
@@ -241,7 +243,7 @@ function status(text: string, retry = false, onRetry: () => void = start) {
 }
 
 function clearPage() {
-  if (cardCheck) vetoed.add(cardCheck.controller);
+  cardCheck?.interrupt();
   clips.stop();
   page = undefined;
   expiry = Infinity;
@@ -267,9 +269,7 @@ function clearForRenewal(time: number) {
 
 function paint(time: number) {
   if (!page) return;
-  // Record any interruption immediately. A later list can restore a pill
-  // for a new click, even when its edition, interval and host are identical.
-  if (cardCheck && !cardCheck.eligible(time)) vetoed.add(cardCheck.controller);
+  cardCheck?.observe(page, time);
   if (time >= pageDeadline(page)) {
     clearForRenewal(time);
     // A request can still be settling after its last deadline check.
@@ -372,55 +372,52 @@ function handoff(url: string) {
 // A card click retains the exact window and the offer the visitor saw.
 // A list or player answer can veto it. Only a fresh post can authorize it.
 async function practice(source: Page, song: Song, time: number) {
-  if (!("items" in source) || !song.openDraw || pending || cardCheck) return;
-  const pin = edition(song);
-  const shown = target(source, "lottery", time, pin);
-  if (!shown) return;
-  const { pageCursor, snapshotExpiresAtMs } = source;
-  const { key: approved } = shown;
-  let end = Math.min(pageDeadline(source), song.openDraw.deadlineMs, song.openDraw.cutoffAtMs);
-  const controller = new AbortController();
+  if (pending || cardCheck) return;
+  const intent = practiceClick(source, song, time);
+  if (!intent) return;
+  const { controller, key, url } = intent;
   const { signal } = controller;
   const scope = song.communityId;
   let sent = checkpoint();
   let refresh = false;
   let leaving = false;
   let busy = false;
-  function eligible(at: number) {
-    if (vetoed.has(controller) || !page || !("items" in page) || !("authors" in page) ||
-        page.pageCursor !== pageCursor || page.snapshotExpiresAtMs !== snapshotExpiresAtMs) return false;
-    const row = page.items.find(item => item.kind === "song" && edition(item) === pin);
-    if (row?.kind !== "song" || !row.openDraw) return false;
-    end = Math.min(end, pageDeadline(page), row.deadlineMs, row.openDraw.deadlineMs);
-    return at < end && target(page, "lottery", at, pin)?.key === approved;
-  }
-  cardCheck = { controller, pin, eligible };
+  cardCheck = intent;
   notice.textContent = "";
   paint(time);
   try {
     // Do not cancel a renewal that may already have observed a withdrawal.
-    while (request && !signal.aborted && !vetoed.has(controller)) await readFinished;
-    if (signal.aborted || request || vetoed.has(controller)) return;
+    while (request && !signal.aborted && !intent.interrupted) await readFinished;
+    if (signal.aborted || request || intent.interrupted) return;
     request = controller;
     pending = "lottery";
     for (let attempt = 0; attempt < 2; attempt++) {
       const checks = player.pendingChecks(scope);
       if (checks.length) await Promise.all(checks);
       const at = clock();
-      if (signal.aborted || at === null || !eligible(at)) return;
+      if (signal.aborted || at === null) return;
+      if (!intent.eligible(page, at)) {
+        // A host change can remove this community from the current window.
+        // Restore the list under its new binding, never the interrupted click.
+        refresh = !!page && "authors" in page && "items" in page &&
+          !page.items.some(row => row.kind === "song" && edition(row) === intent.pin);
+        return;
+      }
       const completed = player.completedChecks(scope);
       const playing = player.current();
       const minimum = playing && songPath(playing.song) === songPath(song) ? Math.max(floor, playing.evaluated) : floor;
       sent = checkpoint();
       const result = await post(scope, song.postId, { signal, minEvaluatedAtMs: minimum });
       const now = clock();
-      if (signal.aborted || now === null || !page) return;
-      if (readExpired(result, now, sent)) {
-        applyLoss({ evidence: result, upper: now, sent }, now);
+      if (signal.aborted || now === null) return;
+      // The view can expire while waiting. Its answer still limits playback,
+      // including a media withdrawal after the profile credit expired.
+      if (!page || readExpired(result, now, sent)) {
+        applyLoss({ evidence: result, upper: now, sent, detached: !page }, now);
         refresh = true;
         return;
       }
-      const confirmed = target(result, "lottery", now)?.key === shown.key;
+      intent.observe(result, now);
       observe(result, sent);
       player.limit(now, result.snapshot.deadlineMs);
       const valid = restrict(result, now, sent);
@@ -435,15 +432,15 @@ async function practice(source: Page, song: Song, time: number) {
       renewal.schedule(now, expiry, true);
       const click = clock();
       if (signal.aborted || click === null || !page) return;
-      if (!confirmed || !valid || !eligible(click) ||
-          target(result, "lottery", click)?.key !== shown.key ||
+      if (!valid || !intent.eligible(page, click) ||
+          target(result, "lottery", click)?.key !== key ||
           !canConfirm(page, result, sent, true)) {
         refresh = true;
         return;
       }
       if (player.pendingChecks(scope).length || completed !== player.completedChecks(scope)) continue;
       leaving = true;
-      handoff(shown.url);
+      handoff(url);
       return;
     }
   } catch (error) {
@@ -564,6 +561,7 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     const result = await read(options);
     let time = clock();
     if (controller.signal.aborted || time === null) return;
+    cardCheck?.observe(result, time);
     if ("items" in result && time >= result.snapshotExpiresAtMs) {
       applyLoss({ evidence: result, upper: time, sent }, time);
       throw new ApiError(409);

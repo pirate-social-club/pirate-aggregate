@@ -93,7 +93,7 @@ ul { list-style: none; padding: 0 }
 .pager:not(:empty) { margin-top: 32px; justify-content: center }
 .primary, .action { display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 44px; border-radius: 30px; padding: 10px 20px; font-size: .92rem; font-weight: 640 }
 .action { border: 1px solid #aea99c }
-.action:hover { color: var(--paper); background: var(--ink); border-color: var(--ink) }
+.action:where(:not([aria-disabled="true"], :disabled)):hover { color: var(--paper); background: var(--ink); border-color: var(--ink) }
 .primary:hover, .toggle:hover, .intro .play:hover { background: #ff7858 }
 .action .icon { width: 1em }
 

@@ -1,6 +1,6 @@
 import { art, button, el, icon, link, playIcon } from "./elements.ts";
 import { supersededPlayback } from "./edition-grants.ts";
-import { artist, edition, Renewal, title, track, trackDeadline, type Track } from "./library.ts";
+import { artist, edition, Renewal, title, track, trackDeadline, type Page, type Track } from "./library.ts";
 import { checkpoint, readExpired, limitTrack, observe, restrict, type Loss } from "./permissions.ts";
 import { ApiError, ExpiredRead, origin, post } from "./transport.ts";
 import type { PostDetail } from "../../../../packages/public-api/contract.ts";
@@ -9,7 +9,9 @@ function timestamp(seconds: number) {
   return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
 }
 
-export function makePlayer(clock: () => number | null, changed: (previous: Track, time: number, result: PostDetail | number | Loss) => void) {
+export function makePlayer(clock: () => number | null,
+  changed: (previous: Track, time: number, result: PostDetail | number | Loss) => void,
+  checkIntent: (value: Page, time: number, upper?: number) => void) {
   const bar = el("aside", "player");
   bar.hidden = true;
   bar.dataset.testid = "player";
@@ -231,6 +233,9 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
       if (controller.signal.aborted) return;
       const time = clock();
       if (time === null || controller.signal.aborted) return;
+      // An older answer may interrupt a pending click even when a newer
+      // list has already confirmed playback and restored the same offer.
+      checkIntent(detail, time);
       if (detail.item.kind !== "song") throw new ApiError(404);
       // A result for a stopped or replaced player can only restrict data.
       const expired = readExpired(detail, time, sent);
@@ -258,7 +263,10 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
       if (controller.signal.aborted) return;
       const time = clock();
       if (time !== null && !controller.signal.aborted) {
-        if (error instanceof ExpiredRead) return lost(time, error);
+        if (error instanceof ExpiredRead) {
+          checkIntent(error.evidence, time, Math.max(time, error.upper));
+          return lost(time, error);
+        }
         if (request === controller || (current?.song.communityId === communityId && current.song.postId === postId)) {
           stop("Playback stopped. Try the song again.");
         }

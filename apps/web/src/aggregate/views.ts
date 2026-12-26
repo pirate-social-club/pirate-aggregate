@@ -172,7 +172,7 @@ const closingDate = new Intl.DateTimeFormat("en", {
 
 function practiceClosing(song: Song, time: number, controls: Controls) {
   const offer = draw(song, time);
-  if (!offer || offer.cutoffAtMs > 8.64e15 || controls.checking) return null;
+  if (!offer || offer.cutoffAtMs > 8.64e15 || (controls.checking && !controls.checkingCard)) return null;
   const closing = el("time", "", "Closes " + closingDate.format(offer.cutoffAtMs));
   closing.dateTime = new Date(offer.cutoffAtMs).toISOString();
   return closing;
@@ -315,6 +315,7 @@ function feedCard(page: LibraryList, item: FeedItem, c: Community, time: number,
       footer.dataset.testid = "feed-offer";
       const host = new URL(c.canonicalOrigin).host;
       const lottery = button("action lottery", practiceLabel, () => controls.practice(item), "feed-lottery");
+      lottery.disabled = controls.checking;
       lottery.dataset.key = "practice-" + edition(item);
       lottery.setAttribute("aria-description", [label, c.display.name, host, closing.textContent].join(" · "));
       lottery.append(icon("away"));
