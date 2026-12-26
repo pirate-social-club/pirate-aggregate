@@ -68,16 +68,19 @@ async function playAndSeek(page: Page, publication: Publication, detail: string)
   return audio;
 }
 
-export async function exercise(browser: Browser, web: string, api: string, publications: Publication[],
+export async function exercise(browser: Browser, web: string, publications: Publication[],
   start: number, advance: (offsetMs: number) => void, withdraw: () => Promise<number>,
   checkWithdrawal: () => Promise<void>) {
   const [first, second] = publications;
   const detail = web + "/v1/" + deploymentId + "/posts/" + first.communityId + "/" + first.postId;
   const destination = first.origin + "/?sing=" + first.postId;
   const shared = web + song(first).slice(1);
-  await isolated(browser, { web, api }, "phone", async page => {
+  await isolated(browser, { web, loopbackHttps: true }, "phone", async page => {
     const response = await page.goto(shared);
-    assert.equal(response?.status(), 200);
+    assert.ok(response);
+    assert.equal((await response.serverAddr())?.ipAddress, "127.0.0.1");
+    assert.match((await response.securityDetails())?.protocol ?? "", /^TLS/);
+    assert.equal(response.status(), 200);
     assert.equal(await page.getByTestId("lyrics").textContent(), first.lyric);
     assert.equal(page.url(), web + "/" + song(first) + revision(first));
     await imagesReady(page);
@@ -104,9 +107,10 @@ export async function exercise(browser: Browser, web: string, api: string, publi
     await lottery.click();
     await page.waitForURL(destination);
     assert.deepEqual(events, ["200 " + detail, destination]);
+    console.log("JOURNEY secure share and practice handoff passed");
   }, undefined, false, destination);
 
-  await isolated(browser, { web, api }, "desktop", async page => {
+  await isolated(browser, { web, loopbackHttps: true }, "desktop", async page => {
     await page.addInitScript(() => {
       const play = HTMLMediaElement.prototype.play;
       HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
@@ -144,6 +148,7 @@ export async function exercise(browser: Browser, web: string, api: string, publi
     await page.waitForFunction(async url => await navigator.clipboard.readText() === url, shared);
     await imagesReady(page);
 
+    console.log("JOURNEY playback, seek and copy passed");
     advance(1000);
     await page.evaluate(() => window.clickClock.advance(1000));
     const accepted = await withdraw();
