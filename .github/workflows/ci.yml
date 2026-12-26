@@ -107,6 +107,39 @@ jobs:
           PIRATE_AGGREGATE_TEST_SCHEMA_ALLOWED: "1"
           WEB_SCREENSHOTS: ${{ runner.temp }}/aggregate-screens
         run: node --test test/journey.browser.ts
+      - name: Build and recheck the offline static archive
+        env:
+          AGGREGATE_API_ORIGIN: https://aggregate.invalid
+        run: |
+          source="$RUNNER_TEMP/mirror-build"
+          archive="$RUNNER_TEMP/mirror-archive"
+          unpacked="$RUNNER_TEMP/mirror-unpacked"
+          npm run build:mirror -- "$source"
+          npm run check:mirror -- "$source"
+          mkdir "$archive" "$unpacked" "$unpacked/web"
+          tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=0644 \
+            -cf "$archive/web.tar" -C "$source/web" app.js index.html styles.css
+          sha256sum "$archive/web.tar"
+          cp "$source/inventory.json" "$archive/"
+          cp "$archive/inventory.json" "$unpacked/"
+          tar -xf "$archive/web.tar" -C "$unpacked/web"
+          npm run check:mirror -- "$unpacked"
+      - name: Exercise the unpacked client on two isolated mirror origins
+        env:
+          DATABASE_URL: postgres://pirate:pirate_test_password@127.0.0.1:5432/pirate_aggregate_test
+          PIRATE_AGGREGATE_TEST_SCHEMA_ALLOWED: "1"
+          WEB_SCREENSHOTS: ${{ runner.temp }}/aggregate-screens
+          MIRROR_PACKAGE: ${{ runner.temp }}/mirror-unpacked
+        run: node --test test/mirror.browser.ts
+      - name: Save the offline synthetic package and its inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: aggregate-static-mirror
+          path: |
+            ${{ runner.temp }}/mirror-archive/web.tar
+            ${{ runner.temp }}/mirror-archive/inventory.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Save synthetic desktop and mobile views
         uses: actions/upload-artifact@v4
         with:
