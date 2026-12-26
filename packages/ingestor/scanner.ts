@@ -44,7 +44,8 @@ import {
   publishSafeStateAndResolveHolds,
   refreshHnsRegistryValidityInTx,
   releaseWorkerLease,
-  renewWorkerLease,
+  renewScannerLease,
+  type ScannerLease,
   resetUnservedScannedSuffixFenced,
   rollbackDeploymentToAncestor,
   stageAndApplyPostRevisionInTx,
@@ -1108,6 +1109,22 @@ export type SyncDeploymentOutcome =
       readonly usedArchiveFailover: boolean;
     };
 
+// Keep the lease alive during long RPC walks. A missed heartbeat cannot
+// authorize a write. Each transaction checks the locked lease independently.
+function startScannerHeartbeat(pool: PgPool, deploymentId: string, lease: ScannerLease): () => void {
+  let pending: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    if (pending) return;
+    pending = renewScannerLease(pool, deploymentId, lease)
+      .catch((error: unknown) => {
+        if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") clearInterval(timer);
+      })
+      .finally(() => { pending = undefined; });
+  }, Math.max(1, Math.floor(lease.ttlMs / 3)));
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 /**
  * Runs one complete dual-source ingestion + reduction cycle for one admitted deployment.
  * Serialized per deployment via a unique-owner worker_leases entry, AND every DB mutation
@@ -1143,15 +1160,23 @@ export async function syncDeploymentCycle(
   if (!acquired) {
     return { status: "stale_worker" };
   }
+  const scannerLease = { ownerId, ttlMs: leaseTtlMs, clock };
+  const stopHeartbeat = startScannerHeartbeat(pool, config.deploymentId, scannerLease);
   try {
     return await runDeploymentCycleInternal(
       pool,
       config,
       sources,
-      { ...options, lease: { leaseKey, ownerId, ttlMs: leaseTtlMs, clock } },
+      { ...options, scannerLease },
       false,
     );
+  } catch (error) {
+    if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
+      return { status: "stale_worker" };
+    }
+    throw error;
   } finally {
+    stopHeartbeat();
     await releaseWorkerLease(pool, leaseKey, ownerId).catch(() => {});
   }
 }
@@ -1160,25 +1185,19 @@ async function runDeploymentCycleInternal(
   pool: PgPool,
   config: AdmittedDeploymentConfig,
   sources: DualChainSources,
-  options:
-    | {
-        readonly scanOptions?: AdaptiveScanOptions;
-        readonly maxBlocksPerCycle?: bigint;
-        readonly maxAnchorWalkBlocks?: number;
-        readonly directoryCompactAbiJson?: string;
-        readonly ancestorWalkPageSize?: number;
-        readonly expectedReconciliationVersion?: bigint;
-        readonly onAfterScanCommit?: () => void | Promise<void>;
-        readonly lease?: {
-          readonly leaseKey: string;
-          readonly ownerId: string;
-          readonly ttlMs: number;
-          readonly clock: () => number;
-        };
-      }
-    | undefined,
+  options: {
+    readonly scanOptions?: AdaptiveScanOptions;
+    readonly maxBlocksPerCycle?: bigint;
+    readonly maxAnchorWalkBlocks?: number;
+    readonly directoryCompactAbiJson?: string;
+    readonly ancestorWalkPageSize?: number;
+    readonly expectedReconciliationVersion?: bigint;
+    readonly onAfterScanCommit?: () => void | Promise<void>;
+    readonly scannerLease: ScannerLease;
+  },
   recoveryMode: boolean,
 ): Promise<SyncDeploymentOutcome> {
+  const { scannerLease } = options;
   assertIndependentSources(sources);
   const directoryCompactAbiJson = options?.directoryCompactAbiJson ?? COMMUNITY_DIRECTORY_V3_COMPACT_ABI_JSON;
   const ancestorPageSize = options?.ancestorWalkPageSize ?? 128;
@@ -1226,10 +1245,13 @@ async function runDeploymentCycleInternal(
   // and served_block so a concurrent or paused cycle can NEVER freeze a winning cycle that
   // already committed or published ahead of it (PR2-R2 #6, PR2-R3 #4, Neon-R3 #2).
   const freezeAndReturn = async (reason: string): Promise<SyncDeploymentOutcome> => {
-    if (recoveryMode) {
+    // A failed validation invalidates the resumable suffix. Record the failure
+    // under the same fences so the next recovery refetches even same-hash logs.
+    if (recoveryMode && currentScannedBlock === initialServedBlock) {
       return { status: "frozen", freezeReason: reason };
     }
     const res = await freezeDeployment(pool, config.deploymentId, reason, {
+      scannerLease,
       expectedReconciliationVersion: expectedVersion,
       expectedProjectionVersion: initialProjectionVersion,
       expectedScannedBlock: currentScannedBlock,
@@ -1306,8 +1328,9 @@ async function runDeploymentCycleInternal(
   // e.g. cold-start of megaeth-6343-v1 millions of blocks behind safe head) from near-head
   // publication: deep backfill verifies dual-source linkage between pSafe/sSafe at minSafe and
   // commits strictly parent-linked batches into scanned_block WITHOUT advancing served_block
-  // until the contiguous scanned chain reaches within maxAnchorWalk of minSafe (PR2-R3 #1, Neon-R3 #1).
-  const isDeepBackfill = minSafe - pinnedSafeNum > BigInt(maxAnchorWalk);
+  // until the contiguous scanned chain reaches within maxAnchorWalk of both anchors.
+  const maxSafe = pSafe.number > sSafe.number ? pSafe.number : sSafe.number;
+  const isDeepBackfill = maxSafe - pinnedSafeNum > BigInt(maxAnchorWalk);
 
   let pinnedSafe: RpcBlockHeader;
   try {
@@ -1375,6 +1398,7 @@ async function runDeploymentCycleInternal(
       return await freezeAndReturn(reason);
     }
 
+    let conflict = liveAtCheck;
     let forkConfirmed =
       persistedAtCheck.rowCount !== 1 || persistedAtCheck.rows[0]!.block_hash !== liveAtCheck.hash;
 
@@ -1393,6 +1417,7 @@ async function runDeploymentCycleInternal(
           return await freezeAndReturn(reason);
         }
         if (liveScanned.hash !== dep.scanned_block_hash) {
+          conflict = liveScanned;
           forkConfirmed = true;
         }
       }
@@ -1407,9 +1432,11 @@ async function runDeploymentCycleInternal(
       try {
         fencedVersion = (
           await beginFencedReorgFreeze(pool, {
+            scannerLease,
             deploymentId: config.deploymentId,
             expectedReconciliationVersion: expectedVersion,
-            freezeReason: "chain_reorg_detected",
+            expectedHeads: dep,
+            freezeReason: "chain_reorg_pending",
           })
         ).fencedVersion;
       } catch (error) {
@@ -1470,7 +1497,16 @@ async function runDeploymentCycleInternal(
       }
 
       try {
+        const liveConflict = (await fetchHeaderChecked(sources, conflict.number)).header;
+        const liveAncestor = (await fetchHeaderChecked(sources, ancestor.number)).header;
+        insist(
+          sameHeader(liveConflict, conflict) && liveAncestor.hash === ancestor.hash,
+          "reorg_changed_during_walk",
+          "Conflict or common ancestor changed during the reorg walk",
+          409,
+        );
         const rolled = await rollbackDeploymentToAncestor(pool, {
+          scannerLease,
           deploymentId: config.deploymentId,
           ancestorBlockNumber: ancestor.number,
           ancestorBlockHash: ancestor.hash,
@@ -1789,14 +1825,17 @@ async function runDeploymentCycleInternal(
       if (!sameHeader(recheck.header, pinnedSafe)) {
         return await freezeAndReturn("safe_head_changed_during_scan");
       }
-    } catch {
-      return await freezeAndReturn("safe_head_changed_during_scan");
+    } catch (error) {
+      return await freezeAndReturn(error instanceof AggregateError && error.code === "history_source_unavailable"
+        ? error.code : "safe_head_changed_during_scan");
     }
 
     try {
       await commitScannedBlockBatch(pool, {
+        scannerLease,
         deploymentId: config.deploymentId,
         expectedReconciliationVersion: expectedVersion,
+        recoveryPhase: isDeepBackfill ? "recovery_backfilling" : "recovery_validating",
         headers,
         rawLogs: allVerifiedLogs,
         scanRanges,
@@ -1915,6 +1954,7 @@ async function runDeploymentCycleInternal(
             }
 
             await initializeProofAuthorityBaseline(pool, {
+              scannerLease,
               deploymentId: config.deploymentId,
               proofType: pt,
               verifier: initVerifier,
@@ -1937,6 +1977,8 @@ async function runDeploymentCycleInternal(
     }
   }
 
+  await renewScannerLease(pool, config.deploymentId, scannerLease);
+
   // Deep backfill stops cleanly after committing verified parent-linked history into scanned_block,
   // keeping unproved history out of served_block until the chain connects within maxAnchorWalk of
   // BOTH live safe anchors (PR2-R3 #1, Neon-R3 #1).
@@ -1949,19 +1991,6 @@ async function runDeploymentCycleInternal(
       remainingBlocks: minSafe - pinnedSafe.number,
       usedArchiveFailover,
     };
-  }
-
-  // Renew scanner lease before Step 6 reconciliation & publication if held.
-  if (options?.lease !== undefined) {
-    const renewed = await renewWorkerLease(pool, {
-      leaseKey: options.lease.leaseKey,
-      ownerId: options.lease.ownerId,
-      nowMs: options.lease.clock(),
-      ttlMs: options.lease.ttlMs,
-    });
-    if (!renewed) {
-      return { status: "stale_worker" };
-    }
   }
 
   // 6. Load all unreduced canonical logs <= pinnedSafe.number in strict canonical order,
@@ -2149,8 +2178,9 @@ async function runDeploymentCycleInternal(
     if (!sameHeader(finalRecheck.header, pinnedSafe)) {
       return await postScanFreeze("safe_head_changed_during_publish");
     }
-  } catch {
-    return await postScanFreeze("safe_head_changed_during_publish");
+  } catch (error) {
+    return await postScanFreeze(error instanceof AggregateError && error.code === "history_source_unavailable"
+      ? error.code : "safe_head_changed_during_publish");
   }
 
   // Idle check: ALWAYS verify persisted coverage integrity even when already at pinnedSafe (Finding 9).
@@ -2187,12 +2217,15 @@ async function runDeploymentCycleInternal(
     }
     if (recoveryMode) {
       await unfreezeDeploymentAfterRecovery(pool, {
+        scannerLease,
         deploymentId: config.deploymentId,
         expectedReconciliationVersion: expectedVersion,
         expectedServedBlock: pinnedSafe.number,
         expectedServedBlockHash: pinnedSafe.hash,
         registryValidity,
       });
+    } else {
+      await renewScannerLease(pool, config.deploymentId, scannerLease);
     }
     return {
       status: "synced",
@@ -2206,6 +2239,7 @@ async function runDeploymentCycleInternal(
 
   try {
     const pubResult = await publishSafeStateAndResolveHolds(pool, {
+      scannerLease,
       deploymentId: config.deploymentId,
       expectedReconciliationVersion: expectedVersion,
       safeBlockNumber: pinnedSafe.number,
@@ -2508,8 +2542,8 @@ async function runDeploymentCycleInternal(
  * 1) Verifying live anchors at served_block (revalidating ancestor & heads before rolling back
  *    if served_block itself was orphaned);
  * 2) Discarding any suspect unserved scanned suffix (served_block, scanned_block] OR orphaned
- *    pre-first-scan baselines (when served_block IS NULL), marking freeze_reason =
- *    'recovery_backfilling' so subsequent bounded backfill restarts reuse verified progress;
+ *    pre-first-scan baselines (when served_block IS NULL), reusing verified batches across bounded
+ *    restarts after checking the stored cursor against live history;
  * 3) Running a complete recovery scan/backfill + pin check + HNS registry check + full on-chain
  *    state reconciliation through one qualified live safe head;
  * 4) Atomically publishing and clearing freeze_reason = NULL ONLY once fully connected & reconciled.
@@ -2559,16 +2593,19 @@ export async function reopenFrozenDeploymentAfterRecovery(
     throw new AggregateError("reconciliation_version_mismatch", "Scanner lease is held by another worker", 409);
   }
 
+  const scannerLease = { ownerId, ttlMs: leaseTtlMs, clock };
+  const stopHeartbeat = startScannerHeartbeat(pool, config.deploymentId, scannerLease);
   try {
     const depRes = await pool.query<{
       reconciliation_version: string;
+      projection_version: string;
       scanned_block: string | null;
       scanned_block_hash: Hex | null;
       served_block: string | null;
       served_block_hash: Hex | null;
       freeze_reason: string | null;
     }>(
-      `SELECT reconciliation_version, scanned_block, scanned_block_hash,
+      `SELECT reconciliation_version, projection_version, scanned_block, scanned_block_hash,
               served_block, served_block_hash, freeze_reason
          FROM deployments
         WHERE deployment_id = $1`,
@@ -2632,12 +2669,14 @@ export async function reopenFrozenDeploymentAfterRecovery(
         );
         if ((baseExists.rowCount ?? 0) > 0) {
           const resetRes = await resetUnservedScannedSuffixFenced(pool, {
+            scannerLease,
             deploymentId: config.deploymentId,
             expectedReconciliationVersion: currentVersion,
           });
           currentVersion = resetRes.reconciliationVersion;
         }
-        return unfreezeDeploymentAfterRecovery(pool, {
+        return await unfreezeDeploymentAfterRecovery(pool, {
+          scannerLease,
           deploymentId: config.deploymentId,
           expectedReconciliationVersion: currentVersion,
           expectedServedBlock: null,
@@ -2719,11 +2758,14 @@ export async function reopenFrozenDeploymentAfterRecovery(
         insist(sameHeader(recheckMinSafe, minSafeHdr), "safe_head_changed_during_recovery", "Safe anchor changed before rollback commit", 409);
 
         const fenced = await beginFencedReorgFreeze(pool, {
+          scannerLease,
           deploymentId: config.deploymentId,
           expectedReconciliationVersion: currentVersion,
-          freezeReason: "recovery_served_head_rollback",
+          expectedHeads: dep,
+          freezeReason: "recovery_rollback_pending",
         });
         const rolled = await rollbackDeploymentToAncestor(pool, {
+          scannerLease,
           deploymentId: config.deploymentId,
           ancestorBlockNumber: ancestor.number,
           ancestorBlockHash: ancestor.hash,
@@ -2733,7 +2775,7 @@ export async function reopenFrozenDeploymentAfterRecovery(
         });
         currentVersion = rolled.reconciliationVersion;
         const refreshed = await pool.query<typeof dep>(
-          `SELECT reconciliation_version, scanned_block, scanned_block_hash,
+          `SELECT reconciliation_version, projection_version, scanned_block, scanned_block_hash,
                   served_block, served_block_hash, freeze_reason
              FROM deployments WHERE deployment_id = $1`,
           [config.deploymentId],
@@ -2749,14 +2791,23 @@ export async function reopenFrozenDeploymentAfterRecovery(
     const hasUnservedSuffix =
       dep.scanned_block !== null &&
       (dep.served_block === null || BigInt(dep.scanned_block) > BigInt(dep.served_block));
-    const needsInitialCleanup =
-      dep.freeze_reason !== "recovery_backfilling" &&
-      (hasUnservedSuffix || dep.served_block === null);
-    if (needsInitialCleanup) {
+    // Availability failures and completed rollbacks do not invalidate a
+    // verified prefix. Check both sources again before reusing its cursor.
+    let resume = false;
+    if (hasUnservedSuffix && dep.scanned_block !== null && dep.scanned_block_hash !== null &&
+        (dep.freeze_reason === "recovery_backfilling" || dep.freeze_reason === "history_source_unavailable" ||
+         dep.freeze_reason === "safe_anchor_walk_limit_exceeded" || dep.freeze_reason === "chain_reorg_detected" ||
+         dep.freeze_reason === "recovery_served_head_rollback")) {
+      const height = BigInt(dep.scanned_block);
+      const live = (await fetchHeaderChecked(sources, height)).header;
+      resume = live.hash === dep.scanned_block_hash;
+    }
+    if (!resume && (hasUnservedSuffix || dep.served_block === null)) {
       const resetRes = await resetUnservedScannedSuffixFenced(pool, {
+        scannerLease,
         deploymentId: config.deploymentId,
         expectedReconciliationVersion: currentVersion,
-        nextFreezeReason: "recovery_backfilling",
+        nextFreezeReason: "recovery_refetch",
       });
       currentVersion = resetRes.reconciliationVersion;
     }
@@ -2765,15 +2816,7 @@ export async function reopenFrozenDeploymentAfterRecovery(
     // on-chain state reconciliation through one qualified live safe head, clearing freeze_reason
     // atomically ONLY once connected and reconciled!
     for (let cycle = 0; cycle < maxBackfillCycles; cycle++) {
-      const renewed = await renewWorkerLease(pool, {
-        leaseKey,
-        ownerId,
-        nowMs: clock(),
-        ttlMs: leaseTtlMs,
-      });
-      if (!renewed) {
-        throw new AggregateError("reconciliation_version_mismatch", "Lost scanner lease during recovery", 409);
-      }
+      await renewScannerLease(pool, config.deploymentId, scannerLease);
       const outcome = await runDeploymentCycleInternal(
         pool,
         config,
@@ -2782,7 +2825,7 @@ export async function reopenFrozenDeploymentAfterRecovery(
           ...options,
           directoryCompactAbiJson,
           expectedReconciliationVersion: currentVersion,
-          lease: { leaseKey, ownerId, ttlMs: leaseTtlMs, clock },
+          scannerLease,
         },
         true,
       );
@@ -2813,6 +2856,7 @@ export async function reopenFrozenDeploymentAfterRecovery(
 
     throw new AggregateError("recovery_incomplete_backfill", "Recovery backfill did not complete", 409);
   } finally {
+    stopHeartbeat();
     await releaseWorkerLease(pool, leaseKey, ownerId).catch(() => {});
   }
 }

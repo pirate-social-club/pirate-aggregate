@@ -1,5 +1,5 @@
 // Pure-TypeScript bounded structural media validators (SPEC.md Section 6, lines 832 & 837):
-// Enforces real container structure, checksums, decodable image/video payloads,
+// Enforces real container structure, checksums, JPEG entropy and AVC sample framing,
 // consistent dimensions across headers, exact MP4 sample-span bounds inside mdat,
 // and strict pixel limits without native bindings.
 
@@ -196,6 +196,12 @@ class JpegEntropyBitReader {
     throw new AggregateError("invalid_jpeg_structure", "Undecodable JPEG Huffman code");
   }
 
+  readBits(count: number): number {
+    let n = 0;
+    for (let i = 0; i < count; i++) n = (n << 1) | this.readBit();
+    return n;
+  }
+
   skipBits(count: number): void {
     let remaining = count;
     while (remaining > 0) {
@@ -266,8 +272,9 @@ function validateJpeg(
   const dcTables = new Map<number, JpegHuffmanTable>();
   const acTables = new Map<number, JpegHuffmanTable>();
   const scannedComponents = new Set<number>();
-  const progressiveMaxSpectral = new Map<number, number>();
-  let isArithmeticSof = false;
+  const spectralLevels = new Map<number, Int8Array>();
+  const nonzero = new Map<number, Uint8Array>();
+  let scannedBlocks = 0;
   let sawSos = false;
   let entropyBytes = 0;
   let sawEoi = false;
@@ -365,9 +372,7 @@ function validateJpeg(
         );
         sofComponents.set(id, { id, h: hs, v: vs, tq });
       }
-      if (marker >= 0xc9 && marker <= 0xcf && marker !== 0xcc) {
-        isArithmeticSof = true;
-      }
+      insist(marker === 0xc0 || marker === 0xc1 || marker === 0xc2, "invalid_jpeg_structure", "Unsupported JPEG coding process");
     } else if (marker === 0xda) {
       // SOS (Start of Scan): verify component selectors, quantization & Huffman tables, then decode entropy!
       insist(width !== null && height !== null, "invalid_jpeg_structure", "JPEG SOS appeared before SOF");
@@ -475,56 +480,98 @@ function validateJpeg(
         entropyBytes += reader.bytesRead;
         offset = reader.finishScanToNextMarker();
         continue;
-      } else {
-        // Progressive (SOF2) or arithmetic/lossless JPEG: require valid tables + complete byte-stuffed scan.
-        if (!isArithmeticSof) {
-          for (const sc of scanComps) {
-            if (ss === 0) {
-              insist(dcTables.has(sc.td), "invalid_jpeg_structure", "JPEG progressive DC scan missing DC Huffman table");
-            }
-            if (se > 0) {
-              insist(acTables.has(sc.ta), "invalid_jpeg_structure", "JPEG progressive AC scan missing AC Huffman table");
-            }
-            const prevSe = progressiveMaxSpectral.get(sc.comp.id) ?? -1;
-            if (se > prevSe) progressiveMaxSpectral.set(sc.comp.id, se);
-          }
+      }
+
+      // Progressive Huffman scans need only the nonzero mask for each block
+      // to count refinement bits. No pixel or full coefficient buffer is needed.
+      const ah = ahAl >>> 4;
+      const al = ahAl & 15;
+      insist((ss === 0 ? se === 0 : scanCompCount === 1) && al <= 13 && (ah === 0 || ah === al + 1),
+        "invalid_jpeg_structure", "Invalid progressive scan parameters");
+      const components = [...sofComponents.values()];
+      const maxH = Math.max(...components.map((c) => c.h));
+      const maxV = Math.max(...components.map((c) => c.v));
+      const single = scanComps[0]!.comp;
+      const cols = Math.ceil(width * (scanCompCount === 1 ? single.h : 1) / (8 * maxH));
+      const rows = Math.ceil(height * (scanCompCount === 1 ? single.v : 1) / (8 * maxV));
+      const mcus = rows * cols;
+      for (const { comp } of scanComps) {
+        scannedBlocks += mcus * (scanCompCount === 1 ? 1 : comp.h * comp.v);
+        insist(scannedBlocks <= MAX_JPEG_BLOCKS * 8, "image_dimensions_exceeded", "Progressive scan budget exceeded");
+        const levels = spectralLevels.get(comp.id) ?? new Int8Array(64).fill(-1);
+        insist(ss === 0 || levels[0]! >= 0, "invalid_jpeg_structure", "AC scan before DC");
+        for (let k = ss; k <= se; k++) {
+          insist(levels[k] === (ah === 0 ? -1 : ah), "invalid_jpeg_structure", "Out-of-order JPEG refinement");
+          levels[k] = al;
         }
-        offset = scanStart;
-        let scanPayloadCount = 0;
-        while (offset < bytes.byteLength) {
-          if (bytes[offset] !== 0xff) {
-            offset++;
-            scanPayloadCount++;
-            continue;
+        spectralLevels.set(comp.id, levels);
+      }
+      const reader = new JpegEntropyBitReader(bytes, scanStart);
+      let eob = 0;
+      let restart = 0;
+      const mask = nonzero.get(single.id) ?? new Uint8Array(ss === 0 ? 0 : mcus * 8);
+      if (ss > 0) nonzero.set(single.id, mask);
+      for (let mcu = 0; mcu < mcus; mcu++) {
+        if (restartInterval > 0 && mcu > 0 && mcu % restartInterval === 0) {
+          insist(eob === 0, "invalid_jpeg_structure", "JPEG run crosses restart");
+          reader.consumeRestartMarker(restart++);
+        }
+        if (ss === 0) {
+          for (const { comp, td } of scanComps) {
+            const count = scanCompCount === 1 ? 1 : comp.h * comp.v;
+            if (ah > 0) {
+              reader.skipBits(count);
+              continue;
+            }
+            const table = dcTables.get(td);
+            insist(table !== undefined, "invalid_jpeg_structure", "Missing progressive DC table");
+            for (let i = 0; i < count; i++) {
+              const size = reader.decodeSymbol(table);
+              insist(size <= 15, "invalid_jpeg_structure", "Invalid progressive DC category");
+              reader.skipBits(size);
+            }
           }
-          let nextPos = offset + 1;
-          while (nextPos < bytes.byteLength && bytes[nextPos] === 0xff) {
-            nextPos++;
-          }
-          insist(nextPos < bytes.byteLength, "invalid_jpeg_structure", "Truncated JPEG entropy stream");
-          const m = bytes[nextPos]!;
-          if (m === 0x00) {
-            scanPayloadCount++;
-            offset = nextPos + 1;
-            continue;
-          }
-          if (m >= 0xd0 && m <= 0xd7) {
-            offset = nextPos + 1;
-            continue;
-          }
-          if (m === 0xd9) {
-            sawEoi = true;
-            offset = nextPos + 1;
+          continue;
+        }
+        const table = acTables.get(scanComps[0]!.ta);
+        insist(table !== undefined, "invalid_jpeg_structure", "Missing progressive AC table");
+        let k = ss;
+        while (k <= se && eob === 0) {
+          const symbol = reader.decodeSymbol(table);
+          let run = symbol >>> 4;
+          const size = symbol & 15;
+          if (size === 0 && run < 15) {
+            eob = (1 << run) + reader.readBits(run);
             break;
           }
-          offset = nextPos - 1;
-          break;
+          insist(size <= (ah ? 1 : 14), "invalid_jpeg_structure", "Invalid progressive AC category");
+          reader.skipBits(size);
+          // Skip existing coefficients with one correction bit each, counting
+          // only zeros toward the run. ZRL consumes exactly sixteen zeros.
+          for (;;) {
+            insist(k <= se, "invalid_jpeg_structure", "Progressive AC run exceeds band");
+            const index = mcu * 8 + (k >> 3);
+            const bit = 1 << (k++ & 7);
+            if (mask[index]! & bit) reader.skipBits(1);
+            else if (run-- === 0) {
+              if (size > 0) mask[index] = mask[index]! | bit;
+              break;
+            }
+          }
         }
-        insist(scanPayloadCount > 0, "invalid_jpeg_structure", "JPEG scan contains no entropy data");
-        entropyBytes += scanPayloadCount;
-        if (sawEoi) break;
-        continue;
+        if (eob > 0) {
+          if (ah > 0) {
+            for (; k <= se; k++) {
+              if (mask[mcu * 8 + (k >> 3)]! & (1 << (k & 7))) reader.skipBits(1);
+            }
+          }
+          eob--;
+        }
       }
+      insist(eob === 0, "invalid_jpeg_structure", "JPEG run exceeds scan");
+      entropyBytes += reader.bytesRead;
+      offset = reader.finishScanToNextMarker();
+      continue;
     }
 
     offset = segEnd;
@@ -534,7 +581,7 @@ function validateJpeg(
     width !== null &&
       height !== null &&
       dqtTables.size > 0 &&
-      (dcTables.size > 0 || isArithmeticSof) &&
+      dcTables.size > 0 &&
       sawSos &&
       scannedComponents.size === sofComponents.size &&
       entropyBytes > 0 &&
@@ -542,10 +589,10 @@ function validateJpeg(
     "invalid_jpeg_structure",
     "Incomplete JPEG missing DQT/DHT/SOF/SOS/entropy/EOI",
   );
-  if (sofMarker === 0xc2 && !isArithmeticSof) {
+  if (sofMarker === 0xc2) {
     for (const compId of sofComponents.keys()) {
       insist(
-        (progressiveMaxSpectral.get(compId) ?? -1) === 63,
+        spectralLevels.get(compId)?.every((level) => level >= 0) === true,
         "invalid_jpeg_structure",
         "Progressive JPEG missing full spectral AC scans",
       );
@@ -729,6 +776,10 @@ function parseVp8Dimensions(bytes: Uint8Array, dataStart: number, chunkSize: num
     "invalid_webp_structure",
     "Invalid VP8 keyframe start code",
   );
+  const tag = readU32LE(bytes, dataStart) & 0xffffff;
+  const partition = tag >>> 5;
+  insist((tag & 0x10) !== 0 && (tag & 0x0e) <= 6 && partition >= 2 && 10 + partition < chunkSize,
+    "invalid_webp_structure", "Invalid VP8 frame or incomplete first partition");
   const width = (bytes[dataStart + 6]! | ((bytes[dataStart + 7]! & 0x3f) << 8)) >>> 0;
   const height = (bytes[dataStart + 8]! | ((bytes[dataStart + 9]! & 0x3f) << 8)) >>> 0;
   return { width, height };
@@ -737,6 +788,7 @@ function parseVp8Dimensions(bytes: Uint8Array, dataStart: number, chunkSize: num
 function parseVp8lDimensions(bytes: Uint8Array, dataStart: number, chunkSize: number): { width: number; height: number } {
   insist(chunkSize > 5 && bytes[dataStart] === 0x2f, "invalid_webp_structure", "Invalid or empty VP8L bitstream");
   const bits = readU32LE(bytes, dataStart + 1);
+  insist((bits >>> 29) === 0, "invalid_webp_structure", "Invalid VP8L version");
   const width = (bits & 0x3fff) + 1;
   const height = ((bits >>> 14) & 0x3fff) + 1;
   return { width, height };
@@ -837,7 +889,7 @@ function validateWebp(
 
 /**
  * Detects real image type from bytes, validates complete container structure,
- * checksums, decodable image data, declared allowlist, and bounded pixel dimensions.
+ * PNG checksums, JPEG entropy, WebP framing, allowlist and bounded dimensions.
  */
 export function validateImageBytes(
   bytes: Uint8Array,
@@ -888,6 +940,33 @@ const VIDEO_CODEC_CONFIG_BOX: Record<string, { readonly boxType: string; readonl
   mp4v: { boxType: "esds", minBytes: 12 },
 };
 
+// Validate the AVC decoder record and the framing of each referenced sample.
+// This is a bounded bitstream probe, not a pixel decoder.
+function avcLengthSize(bytes: Uint8Array, start: number, end: number): number {
+  const lengthSize = (bytes[start + 4]! & 3) + 1;
+  insist(lengthSize !== 3 && (bytes[start + 4]! & 0xfc) === 0xfc &&
+    (bytes[start + 5]! & 0xe0) === 0xe0, "video_mp4_container_invalid", "Invalid AVC configuration flags");
+  let p = start + 6;
+  const readSets = (count: number, type: number) => {
+    insist(count > 0, "video_mp4_container_invalid", "Missing AVC parameter sets");
+    for (let i = 0; i < count; i++) {
+      insist(p + 2 <= end, "video_mp4_container_invalid", "Truncated AVC parameter set length");
+      const size = readU16BE(bytes, p);
+      p += 2;
+      insist(size >= (type === 7 ? 5 : 2) && p + size <= end && (bytes[p]! & 0x9f) === type,
+        "video_mp4_container_invalid", "Invalid AVC parameter set");
+      // SPS has profile, constraint and level bytes before seq_parameter_set_id.
+      const idByte = bytes[p + (type === 7 ? 4 : 1)]!;
+      insist(type !== 7 || idByte >= 4, "video_mp4_container_invalid", "Invalid AVC sequence parameter set ID");
+      p += size;
+    }
+  };
+  readSets(bytes[start + 5]! & 31, 7);
+  insist(p < end, "video_mp4_container_invalid", "Missing AVC picture parameter set count");
+  readSets(bytes[p++]!, 8);
+  return lengthSize;
+}
+
 interface StscEntry {
   readonly firstChunk: number;
   readonly samplesPerChunk: number;
@@ -902,6 +981,7 @@ interface ParsedTrackInfo {
   stsdWidth: number;
   stsdHeight: number;
   stsdCount: number;
+  nalLengthSizes: Map<number, number>;
   defaultSampleSize: number;
   sampleCount: number;
   sampleSizes: Uint32Array | null;
@@ -911,6 +991,8 @@ interface ParsedTrackInfo {
 }
 
 interface FragmentSampleRun {
+  readonly description: number;
+  readonly sizes: Uint32Array;
   readonly trackId: number;
   readonly sampleCount: number;
   readonly startOffset: number;
@@ -947,6 +1029,7 @@ export function validateMp4Bytes(
   let sawMvex = false;
   const mdatSpans: { readonly start: number; readonly end: number }[] = [];
   const tracks: ParsedTrackInfo[] = [];
+  const trexDescription = new Map<number, number>();
   const trexDefaultSampleSize = new Map<number, number>();
   const fragmentRuns: FragmentSampleRun[] = [];
 
@@ -984,7 +1067,8 @@ export function validateMp4Bytes(
     return { type, dataStart, boxEnd };
   }
 
-  function verifyCodecConfigChild(entryType: string, start: number, end: number): void {
+  function verifyCodecConfigChild(entryType: string, start: number, end: number): number {
+    let lengthSize = 0;
     const spec = VIDEO_CODEC_CONFIG_BOX[entryType];
     insist(spec !== undefined, "video_mp4_container_invalid", `Unsupported video sample entry ${entryType}`);
     let cursor = start;
@@ -994,6 +1078,7 @@ export function validateMp4Bytes(
       insist(boxCount <= MAX_MP4_BOXES, "video_mp4_container_invalid", "MP4 box count limit exceeded");
       const child = parseBoxHeader(cursor, end);
       if (child.type === spec.boxType) {
+        insist(!found, "video_mp4_container_invalid", "Duplicate codec configuration");
         insist(
           child.boxEnd - child.dataStart >= spec.minBytes,
           "video_mp4_container_invalid",
@@ -1006,11 +1091,13 @@ export function validateMp4Bytes(
             `Invalid ${spec.boxType} configuration version`,
           );
         }
+        if (child.type === "avcC") lengthSize = avcLengthSize(bytes, child.dataStart, child.boxEnd);
         found = true;
       }
       cursor = child.boxEnd;
     }
     insist(found, "video_mp4_container_invalid", `Video sample entry ${entryType} missing required ${spec.boxType} box`);
+    return lengthSize;
   }
 
   function inspectStbl(start: number, end: number, track: ParsedTrackInfo, depth: number): void {
@@ -1033,7 +1120,7 @@ export function validateMp4Bytes(
             const w = readU16BE(bytes, entry.dataStart + 24);
             const h = readU16BE(bytes, entry.dataStart + 26);
             assertBoundedDimensions(w, h, maxWidth, maxHeight, maxWidth * maxHeight, "video_dimensions_exceeded");
-            verifyCodecConfigChild(entry.type, entry.dataStart + 78, entry.boxEnd);
+            track.nalLengthSizes.set(i + 1, verifyCodecConfigChild(entry.type, entry.dataStart + 78, entry.boxEnd));
             if (track.stsdCount > 0) {
               insist(
                 w === track.stsdWidth && h === track.stsdHeight,
@@ -1158,6 +1245,7 @@ export function validateMp4Bytes(
       stsdWidth: 0,
       stsdHeight: 0,
       stsdCount: 0,
+      nalLengthSizes: new Map(),
       defaultSampleSize: 0,
       sampleCount: 0,
       sampleSizes: null,
@@ -1203,20 +1291,23 @@ export function validateMp4Bytes(
         insist(boxEnd - dataStart >= 24, "video_mp4_container_invalid", "Truncated trex box");
         const trackId = readU32BE(bytes, dataStart + 4);
         const defSize = readU32BE(bytes, dataStart + 16);
-        if (trackId > 0) trexDefaultSampleSize.set(trackId, defSize);
+        if (trackId > 0) {
+          trexDefaultSampleSize.set(trackId, defSize);
+          trexDescription.set(trackId, readU32BE(bytes, dataStart + 8));
+        }
       }
       cursor = boxEnd;
     }
   }
 
-  function inspectTraf(start: number, end: number, moofStart: number, depth: number): void {
+  function inspectTraf(start: number, end: number, moofStart: number, inheritedBase: number, depth: number): number {
     insist(depth <= MAX_MP4_DEPTH, "video_mp4_container_invalid", "MP4 nesting too deep");
     let trackId = 0;
     let tfhdSeen = false;
     let baseDataOffset: number | null = null;
-    let defaultBaseIsMoof = false;
+    let description = 0;
     let tfhdDefaultSampleSize: number | null = null;
-    let runningOffset = moofStart;
+    let runningOffset = inheritedBase;
     let cursor = start;
     while (cursor < end) {
       boxCount++;
@@ -1226,7 +1317,9 @@ export function validateMp4Bytes(
         insist(boxEnd - dataStart >= 8, "video_mp4_container_invalid", "Truncated tfhd box");
         const flags = ((bytes[dataStart + 1]! << 16) | (bytes[dataStart + 2]! << 8) | bytes[dataStart + 3]!) >>> 0;
         trackId = readU32BE(bytes, dataStart + 4);
+        insist(!tfhdSeen, "video_mp4_container_invalid", "Duplicate tfhd");
         tfhdSeen = true;
+        description = trexDescription.get(trackId) ?? 1;
         let p = dataStart + 8;
         if ((flags & 0x000001) !== 0) {
           insist(p + 8 <= boxEnd, "video_mp4_container_invalid", "Truncated tfhd base_data_offset");
@@ -1238,6 +1331,7 @@ export function validateMp4Bytes(
         }
         if ((flags & 0x000002) !== 0) {
           insist(p + 4 <= boxEnd, "video_mp4_container_invalid", "Truncated tfhd sample_description_index");
+          description = readU32BE(bytes, p);
           p += 4;
         }
         if ((flags & 0x000008) !== 0) {
@@ -1253,8 +1347,8 @@ export function validateMp4Bytes(
           insist(p + 4 <= boxEnd, "video_mp4_container_invalid", "Truncated tfhd default_sample_flags");
           p += 4;
         }
-        defaultBaseIsMoof = (flags & 0x020000) !== 0;
-        runningOffset = baseDataOffset !== null ? baseDataOffset : moofStart;
+        baseDataOffset ??= (flags & 0x020000) !== 0 ? moofStart : inheritedBase;
+        runningOffset = baseDataOffset;
       } else if (type === "trun") {
         insist(tfhdSeen && trackId > 0, "video_mp4_container_invalid", "trun appeared before tfhd");
         insist(boxEnd - dataStart >= 8, "video_mp4_container_invalid", "Truncated trun box");
@@ -1267,8 +1361,7 @@ export function validateMp4Bytes(
           insist(p + 4 <= boxEnd, "video_mp4_container_invalid", "Truncated trun data_offset");
           const dataOffset = readI32BE(bytes, p);
           p += 4;
-          const anchor = baseDataOffset !== null ? baseDataOffset : defaultBaseIsMoof ? moofStart : moofStart;
-          runStart = anchor + dataOffset;
+          runStart = baseDataOffset! + dataOffset;
         } else {
           runStart = runningOffset;
         }
@@ -1284,14 +1377,13 @@ export function validateMp4Bytes(
         insist(p + sampleCount * rowStride <= boxEnd, "video_mp4_container_invalid", "Truncated trun sample table");
 
         let runBytes = 0;
-        if (hasSize) {
-          const sizeOffsetInRow = hasDur ? 4 : 0;
-          for (let i = 0; i < sampleCount; i++) {
-            runBytes += readU32BE(bytes, p + i * rowStride + sizeOffsetInRow);
-          }
-        } else {
-          const defSz = tfhdDefaultSampleSize ?? trexDefaultSampleSize.get(trackId) ?? 0;
-          runBytes = sampleCount * defSz;
+        const sizes = new Uint32Array(sampleCount);
+        const defaultSize = tfhdDefaultSampleSize ?? trexDefaultSampleSize.get(trackId) ?? 0;
+        for (let i = 0; i < sampleCount; i++) {
+          const size = hasSize ? readU32BE(bytes, p + i * rowStride + (hasDur ? 4 : 0)) : defaultSize;
+          insist(size > 0, "video_mp4_container_invalid", "Missing fragment sample size");
+          sizes[i] = size;
+          runBytes += size;
         }
         if (sampleCount > 0) {
           insist(
@@ -1299,12 +1391,13 @@ export function validateMp4Bytes(
             "video_mp4_container_invalid",
             "Fragmented MP4 trun has zero sample bytes or invalid offset",
           );
-          fragmentRuns.push({ trackId, sampleCount, startOffset: runStart, byteLength: runBytes });
+          fragmentRuns.push({ trackId, description, sizes, sampleCount, startOffset: runStart, byteLength: runBytes });
           runningOffset = runStart + runBytes;
         }
       }
       cursor = boxEnd;
     }
+    return runningOffset;
   }
 
   function inspectTopLevel(): void {
@@ -1335,13 +1428,14 @@ export function validateMp4Bytes(
         }
       } else if (type === "moof") {
         const moofStart = cursor;
+        let inheritedBase = moofStart;
         let fCursor = dataStart;
         while (fCursor < boxEnd) {
           boxCount++;
           insist(boxCount <= MAX_MP4_BOXES, "video_mp4_container_invalid", "MP4 box count limit exceeded");
           const child = parseBoxHeader(fCursor, boxEnd);
           if (child.type === "traf") {
-            inspectTraf(child.dataStart, child.boxEnd, moofStart, 2);
+            inheritedBase = inspectTraf(child.dataStart, child.boxEnd, moofStart, inheritedBase, 2);
           }
           fCursor = child.boxEnd;
         }
@@ -1394,6 +1488,35 @@ export function validateMp4Bytes(
     throw new AggregateError("video_mp4_container_invalid", `${label} offset ${startOffset} lies outside mdat payload`);
   }
 
+  // Bound work even when malicious sample tables reference the same bytes repeatedly.
+  let inspectedBytes = 0;
+  function inspectSample(track: ParsedTrackInfo, description: number, start: number, size: number): void {
+    const lengthSize = track.nalLengthSizes.get(description);
+    insist(lengthSize !== undefined && size > 0, "video_mp4_container_invalid", "Invalid video sample description or size");
+    if (!lengthSize) return;
+    inspectedBytes += size;
+    insist(inspectedBytes <= totalMdatBytes, "video_mp4_container_invalid", "AVC samples exceed media size");
+    let p = start;
+    let slice = false;
+    const end = start + size;
+    while (p < end) {
+      chargeTableEntries(1);
+      insist(p + lengthSize <= end, "video_mp4_container_invalid", "Truncated AVC NAL length");
+      let length = 0;
+      for (let i = 0; i < lengthSize; i++) length = length * 256 + bytes[p++]!;
+      insist(length > 0 && p + length <= end && (bytes[p]! & 0x80) === 0,
+        "video_mp4_container_invalid", "Invalid AVC NAL span");
+      const type = bytes[p]! & 31;
+      insist(type > 0 && type < 24, "video_mp4_container_invalid", "Invalid AVC NAL type");
+      if (type >= 1 && type <= 5) {
+        insist(length >= 3, "video_mp4_container_invalid", "Truncated AVC slice");
+        slice = true;
+      }
+      p += length;
+    }
+    insist(slice, "video_mp4_container_invalid", "AVC sample contains no picture");
+  }
+
   const fragRunsByTrack = new Map<number, FragmentSampleRun[]>();
   for (const run of fragmentRuns) {
     assertSpanInsideMdat(run.startOffset, run.byteLength, "fragmented sample run");
@@ -1418,8 +1541,17 @@ export function validateMp4Bytes(
     }
 
     const trackFragRuns = sawMvex ? (fragRunsByTrack.get(track.trackId) ?? []) : [];
+    for (const run of trackFragRuns) {
+      let offset = run.startOffset;
+      for (const size of run.sizes) {
+        inspectSample(track, run.description, offset, size);
+        offset += size;
+      }
+    }
     const hasFragSamples = trackFragRuns.some((r) => r.sampleCount > 0 && r.byteLength > 0);
-    const hasClassicSamples = track.sampleCount > 0 && track.totalSampleBytes > 0 && track.chunkOffsets.length > 0;
+    const hasClassicSamples = track.sampleCount > 0;
+    insist(!hasClassicSamples || (track.totalSampleBytes > 0 && track.chunkOffsets.length > 0),
+      "video_mp4_container_invalid", "Incomplete classic sample table");
     insist(
       hasClassicSamples || hasFragSamples,
       "video_mp4_container_invalid",
@@ -1428,7 +1560,8 @@ export function validateMp4Bytes(
 
     if (hasClassicSamples) {
       insist(
-        track.stscEntries.length > 0 && track.stscEntries[0]!.firstChunk === 1,
+        track.stscEntries.length > 0 && track.stscEntries[0]!.firstChunk === 1 &&
+          track.stscEntries[track.stscEntries.length - 1]!.firstChunk <= track.chunkOffsets.length,
         "video_mp4_container_invalid",
         "Classic MP4 video track missing valid stsc sample-to-chunk table",
       );
@@ -1448,13 +1581,14 @@ export function validateMp4Bytes(
         }
         const entry = track.stscEntries[stscIdx]!;
         insist(
-          entry.sampleDescIdx >= 1 && entry.sampleDescIdx <= track.stsdCount,
+          track.nalLengthSizes.has(entry.sampleDescIdx),
           "video_mp4_container_invalid",
           "stsc sample_description_index out of range",
         );
         const remaining = track.sampleCount - sampleIdx;
         insist(remaining > 0, "video_mp4_container_invalid", "stco/stsc references more samples than stsz sampleCount");
-        const countHere = Math.min(entry.samplesPerChunk, remaining);
+        const countHere = entry.samplesPerChunk;
+        insist(countHere <= remaining, "video_mp4_container_invalid", "Chunk declares too many samples");
         let chunkBytes = 0;
         if (track.defaultSampleSize > 0) {
           chunkBytes = countHere * track.defaultSampleSize;
@@ -1463,8 +1597,14 @@ export function validateMp4Bytes(
             chunkBytes += track.sampleSizes![sampleIdx + j]!;
           }
         }
+        let offset = track.chunkOffsets[chunkNum - 1]!;
+        assertSpanInsideMdat(offset, chunkBytes, `chunk ${chunkNum}`);
+        for (let j = 0; j < countHere; j++) {
+          const size = track.defaultSampleSize || track.sampleSizes![sampleIdx + j]!;
+          inspectSample(track, entry.sampleDescIdx, offset, size);
+          offset += size;
+        }
         sampleIdx += countHere;
-        assertSpanInsideMdat(track.chunkOffsets[chunkNum - 1]!, chunkBytes, `chunk ${chunkNum}`);
       }
       insist(
         sampleIdx === track.sampleCount,

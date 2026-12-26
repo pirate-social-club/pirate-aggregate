@@ -39,7 +39,7 @@ import {
   commitSongArtworkBlob,
   invalidateCommunityDiscovery,
   releaseWorkerLease,
-  renewWorkerLease,
+  authorizeDiscoveryPage,
   stageDiscoveryDeltaPage,
   stageDiscoverySnapshotPage,
   tryAcquireWorkerLease,
@@ -415,46 +415,25 @@ export function createDiscoveryPoller(options: {
   const defaultClock = options.clock ?? (() => Date.now());
   const ownerId = options.workerOwnerId ?? `poller-${randomUUID()}`;
 
-  async function recordPollFailure(
+  async function fetchPage(
     pool: PgPool,
-    deploymentId: string,
-    communityId: Hex,
-    errorCode: string,
-  ): Promise<void> {
-    await pool.query(
-      `UPDATE community_discovery_state
-          SET last_error = $3
-        WHERE deployment_id = $1 AND community_id = $2`,
-      [deploymentId, communityId, errorCode],
-    );
-  }
-
-  async function assertStillAuthorizedBeforePage(
-    pool: PgPool,
-    expectedBinding: ExpectedDiscoveryBinding,
-    nowMs: number,
+    binding: ExpectedDiscoveryBinding,
+    clock: () => number,
     lease: { readonly leaseKey: string; readonly ownerId: string; readonly ttlMs: number },
-  ): Promise<void> {
-    const renewed = await renewWorkerLease(pool, {
-      leaseKey: lease.leaseKey,
-      ownerId: lease.ownerId,
-      nowMs,
-      ttlMs: lease.ttlMs,
+    url: string,
+    timeoutMs: number,
+  ) {
+    const { checkedAt, httpsDeadlineMs, expiresAt } = await authorizeDiscoveryPage(pool, binding, lease, clock);
+    const now = clock();
+    insist(now >= checkedAt, "discovery_clock_regressed", "Clock regressed before dispatch", 409);
+    insist(now < httpsDeadlineMs, "community_not_eligible_for_discovery", "HTTPS permission expired before dispatch", 409);
+    insist(now + timeoutMs < expiresAt, "worker_lease_lost", "Insufficient lease time for discovery request", 409);
+    return options.egress.fetch({
+      url,
+      policy: { kind: "community", verifiedOrigin: binding.canonicalOrigin },
+      maxBytes: MAX_DISCOVERY_RESPONSE_BYTES,
+      timeoutMs,
     });
-    insist(renewed, "worker_lease_lost", "Discovery poll lease expired or superseded", 409);
-    const check = await loadEligibleCommunityPollContext(
-      pool,
-      expectedBinding.deploymentId,
-      expectedBinding.communityId,
-      nowMs,
-    );
-    insist(check.ok, check.ok ? "ok" : "community_not_eligible_for_discovery", check.ok ? "" : check.reason, 409);
-    insist(
-      sameExpectedBinding(check.ctx.binding, expectedBinding),
-      "binding_changed",
-      "Community binding changed mid-poll",
-      409,
-    );
   }
 
   async function runFullSnapshotAndCatchUp(
@@ -479,19 +458,13 @@ export function createDiscoveryPoller(options: {
     while (true) {
       pages++;
       insist(pages <= maxSnapshotPages, "snapshot_page_limit_exceeded", "Snapshot exceeded max page cap", 502);
-      await assertStillAuthorizedBeforePage(pool, binding, nowFn(), lease);
 
       const url =
         cursor === null
           ? `${binding.canonicalOrigin}/api/public/discovery/v1?mode=snapshot&limit=100`
           : `${binding.canonicalOrigin}/api/public/discovery/v1?mode=snapshot&snapshotId=${encodeURIComponent(expectedSnapshotId!)}&cursor=${encodeURIComponent(cursor)}&limit=100`;
 
-      const res = await options.egress.fetch({
-        url,
-        policy: { kind: "community", verifiedOrigin: binding.canonicalOrigin },
-        maxBytes: MAX_DISCOVERY_RESPONSE_BYTES,
-        timeoutMs,
-      });
+      const res = await fetchPage(pool, binding, nowFn, lease, url, timeoutMs);
       // Sample receipt timestamp AFTER HTTP response completes (Finding 12).
       const recvMs = nowFn();
       if (startedAtMs === null) startedAtMs = recvMs;
@@ -545,15 +518,9 @@ export function createDiscoveryPoller(options: {
     while (true) {
       deltaPages++;
       insist(deltaPages <= maxDeltaPages, "delta_page_limit_exceeded", "Catch-up delta exceeded max page cap", 502);
-      await assertStillAuthorizedBeforePage(pool, binding, nowFn(), lease);
 
       const url = `${binding.canonicalOrigin}/api/public/discovery/v1?mode=delta&generation=${encodeURIComponent(expectedGeneration!)}&since=${since.toString()}&limit=200`;
-      const res = await options.egress.fetch({
-        url,
-        policy: { kind: "community", verifiedOrigin: binding.canonicalOrigin },
-        maxBytes: MAX_DISCOVERY_RESPONSE_BYTES,
-        timeoutMs,
-      });
+      const res = await fetchPage(pool, binding, nowFn, lease, url, timeoutMs);
       const recvMs = nowFn();
       insist(
         startedAtMs !== null && recvMs >= startedAtMs && recvMs - startedAtMs <= SNAPSHOT_LIFETIME_MS,
@@ -625,19 +592,14 @@ export function createDiscoveryPoller(options: {
     while (true) {
       deltaPages++;
       insist(deltaPages <= maxDeltaPages, "delta_page_limit_exceeded", "Steady delta exceeded max page cap", 502);
-      await assertStillAuthorizedBeforePage(pool, binding, nowFn(), lease);
 
       const url = `${binding.canonicalOrigin}/api/public/discovery/v1?mode=delta&generation=${encodeURIComponent(existing.generation)}&since=${since.toString()}&limit=200`;
-      const res = await options.egress.fetch({
-        url,
-        policy: { kind: "community", verifiedOrigin: binding.canonicalOrigin },
-        maxBytes: MAX_DISCOVERY_RESPONSE_BYTES,
-        timeoutMs,
-      });
+      const res = await fetchPage(pool, binding, nowFn, lease, url, timeoutMs);
       const recvMs = nowFn();
 
       if (res.status === 409) {
         await invalidateCommunityDiscovery(pool, {
+          expectedLease: { ...lease, clock: nowFn },
           deploymentId: binding.deploymentId,
           communityId: binding.communityId,
           expectedGeneration: existing.generation,
@@ -664,6 +626,7 @@ export function createDiscoveryPoller(options: {
         if (shouldInvalidateOnHttp200Error(error)) {
           const reason = error instanceof AggregateError ? error.code : "binding_malformed";
           await invalidateCommunityDiscovery(pool, {
+            expectedLease: { ...lease, clock: nowFn },
             deploymentId: binding.deploymentId,
             communityId: binding.communityId,
             expectedGeneration: existing.generation,
@@ -699,6 +662,7 @@ export function createDiscoveryPoller(options: {
         if (shouldInvalidateOnHttp200Error(error)) {
           const reason = error instanceof AggregateError ? error.code : "binding_malformed";
           await invalidateCommunityDiscovery(pool, {
+            expectedLease: { ...lease, clock: nowFn },
             deploymentId: binding.deploymentId,
             communityId: binding.communityId,
             expectedGeneration: existing.generation,
@@ -787,7 +751,15 @@ export function createDiscoveryPoller(options: {
       } catch (error) {
         const code = error instanceof AggregateError ? error.code : "discovery_poll_failed";
         const message = error instanceof Error ? error.message : "Discovery poll failed";
-        await recordPollFailure(input.pool, input.deploymentId, input.communityId, code).catch(() => {});
+        if (acquiredLease && code !== "worker_lease_lost") {
+          await input.pool.query(
+            `UPDATE community_discovery_state SET last_error = $3
+              WHERE deployment_id = $1 AND community_id = $2
+                AND EXISTS (SELECT 1 FROM worker_leases WHERE lease_key = $4 AND owner_id = $5
+                            AND expires_at_ms > $6 FOR SHARE)`,
+            [input.deploymentId, input.communityId, code, leaseKey, attemptOwner, nowFn()],
+          ).catch(() => {});
+        }
         return { status: "error", code, message };
       } finally {
         inFlight.delete(lockKey);

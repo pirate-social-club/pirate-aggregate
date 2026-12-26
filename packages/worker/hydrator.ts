@@ -684,47 +684,37 @@ export async function hydratePendingPostRevisions(
     return true;
   };
 
-  if (limit === 1) {
-    const firstSong = dueSongs[0];
-    const firstVideo = dueVideos[0];
-    if (firstSong && firstVideo) {
-      const songMs = firstSong.attempt_ms === null ? null : Number(firstSong.attempt_ms);
-      const videoMs = firstVideo.attempt_ms === null ? null : Number(firstVideo.attempt_ms);
-      let pickVideo = false;
-      if (songMs === null && videoMs === null) {
-        pickVideo = singleSlotPreferVideo;
-        singleSlotPreferVideo = !singleSlotPreferVideo;
-      } else if (videoMs === null) {
-        pickVideo = true;
-      } else if (songMs === null) {
-        pickVideo = false;
-      } else if (videoMs !== songMs) {
-        pickVideo = videoMs < songMs;
-      } else {
-        pickVideo = singleSlotPreferVideo;
-        singleSlotPreferVideo = !singleSlotPreferVideo;
-      }
-      trySelect(pickVideo ? firstVideo : firstSong);
-    } else if (firstSong) {
-      trySelect(firstSong);
-    } else if (firstVideo) {
-      trySelect(firstVideo);
-    }
+  const preferVideo = singleSlotPreferVideo;
+  if (dueSongs.length && dueVideos.length && (limit === 1 || maxPerCommunity === 1)) {
+    singleSlotPreferVideo = !singleSlotPreferVideo;
+  }
+  const videoFirst = (song: PendingPostRow, video: PendingPostRow): boolean => {
+    const songMs = song.attempt_ms === null ? -Infinity : Number(song.attempt_ms);
+    const videoMs = video.attempt_ms === null ? -Infinity : Number(video.attempt_ms);
+    return songMs === videoMs ? preferVideo : videoMs < songMs;
+  };
+  if (limit === 1 && dueSongs.length && dueVideos.length) {
+    trySelect(videoFirst(dueSongs[0]!, dueVideos[0]!) ? dueVideos[0]! : dueSongs[0]!);
   } else {
-    const reservedVideoQuota = dueVideos.length > 0 ? Math.max(1, Math.floor(limit / 4)) : 0;
+    const songsByCommunity = new Map<string, PendingPostRow>();
+    for (const song of dueSongs) {
+      if (!songsByCommunity.has(song.community_id)) songsByCommunity.set(song.community_id, song);
+    }
+    // Share the community cap before filling spare slots. A global video
+    // reservation of 16 must never consume a mixed community's entire cap.
+    const reservedVideoQuota = Math.max(1, Math.floor(limit / 4));
     let pickedVideos = 0;
-    for (const v of dueVideos) {
+    for (const video of dueVideos) {
       if (pickedVideos >= reservedVideoQuota) break;
-      if (trySelect(v)) pickedVideos++;
+      const song = songsByCommunity.get(video.community_id);
+      if (song) {
+        if (maxPerCommunity === 1 && !videoFirst(song, video)) continue;
+        if ((perCommCount.get(video.community_id) ?? 0) >= Math.ceil(maxPerCommunity / 2)) continue;
+      }
+      if (trySelect(video)) pickedVideos++;
     }
-    for (const s of dueSongs) {
-      if (selectedRows.length >= limit) break;
-      trySelect(s);
-    }
-    for (const v of dueVideos) {
-      if (selectedRows.length >= limit) break;
-      trySelect(v);
-    }
+    for (const song of dueSongs) trySelect(song);
+    for (const video of dueVideos) trySelect(video);
   }
 
   let hydrated = 0;

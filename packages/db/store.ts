@@ -80,6 +80,58 @@ export async function withTransaction<T>(
   }
 }
 
+export interface ScannerLease {
+  readonly ownerId: string;
+  readonly clock: () => number;
+  readonly ttlMs: number;
+}
+
+// Read the clock only after acquiring the row lock. A queued renewal must never
+// revive an expired lease, even if no successor has acquired it yet.
+async function renewOwnedLeaseInTx(
+  client: PgClient,
+  key: string,
+  lease: { readonly ownerId: string; readonly clock: () => number; readonly ttlMs: number },
+  errorCode: string,
+): Promise<number> {
+  const row = await client.query<{ expires_at_ms: string }>(
+    `SELECT expires_at_ms FROM worker_leases WHERE lease_key = $1 AND owner_id = $2 FOR UPDATE`,
+    [key, lease.ownerId],
+  );
+  const now = lease.clock();
+  insist(
+    row.rowCount === 1 && Number(row.rows[0]!.expires_at_ms) > now,
+    errorCode,
+    "Worker lease expired or was superseded",
+    409,
+  );
+  const expires = Math.floor(now + lease.ttlMs);
+  await client.query(`UPDATE worker_leases SET expires_at_ms = $2 WHERE lease_key = $1`, [key, expires]);
+  return expires;
+}
+
+export async function renewScannerLease(pool: PgPool, deploymentId: string, lease: ScannerLease): Promise<void> {
+  await withTransaction(pool, (client) => renewOwnedLeaseInTx(client, `scanner:${deploymentId}`, lease, "reconciliation_version_mismatch"));
+}
+
+// Serialize with deployment changes before checking ownership. Keep both locks
+// through commit and roll back the entire write if the lease runs out mid-write.
+function withScannerWrite<T>(
+  pool: PgPool,
+  deploymentId: string,
+  lease: ScannerLease | undefined,
+  write: (client: PgClient) => Promise<T>,
+): Promise<T> {
+  if (!lease) return withTransaction(pool, write);
+  return withTransaction(pool, async (client) => {
+    await client.query(`SELECT 1 FROM deployments WHERE deployment_id = $1 FOR UPDATE`, [deploymentId]);
+    const expires = await renewOwnedLeaseInTx(client, `scanner:${deploymentId}`, lease, "reconciliation_version_mismatch");
+    const result = await write(client);
+    insist(lease.clock() < expires, "reconciliation_version_mismatch", "Scanner lease expired before commit", 409);
+    return result;
+  });
+}
+
 export async function applyInitialSchema(pool: PgPool): Promise<void> {
   const migrationFiles = [
     new URL("../../sql/0001_initial_schema.sql", import.meta.url),
@@ -509,6 +561,27 @@ async function assertCommunityEligibleForHttpsInTx(
   return elig;
 }
 
+// Finish all blocking context reads before renewing the attempt. Dispatch
+// checks both absolute deadlines once more after the transaction commits.
+export async function authorizeDiscoveryPage(
+  pool: PgPool,
+  binding: ExpectedDiscoveryBinding,
+  lease: { readonly leaseKey: string; readonly ownerId: string; readonly ttlMs: number },
+  clock: () => number,
+) {
+  return withTransaction(pool, async (client) => {
+    const { matches } = await lockAndCheckLiveBinding(client, binding);
+    insist(matches, "binding_changed", "Community binding changed mid-poll", 409);
+    const checkedAt = clock();
+    const { httpsDeadlineMs } = await assertCommunityEligibleForHttpsInTx(
+      client, binding.deploymentId, binding.communityId, checkedAt,
+    );
+    insist(httpsDeadlineMs !== null, "community_not_eligible_for_discovery", "Missing HTTPS deadline", 409);
+    const expiresAt = await renewOwnedLeaseInTx(client, lease.leaseKey, { ...lease, clock }, "worker_lease_lost");
+    return { checkedAt, httpsDeadlineMs, expiresAt };
+  });
+}
+
 function activeMatchesLive(active: ActiveDiscoveryRow, live: LiveCommunityBindingRow): boolean {
   return (
     active.verified_origin === live.origin_url &&
@@ -683,6 +756,7 @@ export async function invalidateCommunityDiscovery(
     readonly expectedGeneration?: string;
     readonly minReconciliationVersion?: bigint;
     readonly maxResponseVersion?: bigint;
+    readonly expectedLease?: { readonly leaseKey: string; readonly ownerId: string; readonly clock: () => number };
     readonly reason: string;
   },
 ): Promise<{ readonly invalidated: boolean }> {
@@ -718,6 +792,10 @@ export async function invalidateCommunityDiscovery(
       }
     }
 
+    if (input.expectedLease) {
+      const { leaseKey, ownerId, clock } = input.expectedLease;
+      await assertWorkerLeaseOwnedInTx(client, leaseKey, ownerId, clock);
+    }
     await revokeCommunityDiscoveryUnderLock(client, input.deploymentId, input.communityId, input.reason, true);
     return { invalidated: true };
   });
@@ -933,6 +1011,14 @@ export async function stageDiscoverySnapshotPage(
     const { matches, live } = await lockAndCheckLiveBinding(client, verifiedBinding);
     let active = await fetchActiveDiscovery(client, verifiedBinding.deploymentId, verifiedBinding.communityId);
 
+    if (options?.expectedLease !== undefined) {
+      await assertWorkerLeaseOwnedInTx(
+        client,
+        options.expectedLease.leaseKey,
+        options.expectedLease.ownerId,
+        options.clock ?? Math.max(page.receivedAtMs, options.enforceEligibilityAtMs ?? page.receivedAtMs),
+      );
+    }
     if (!matches) {
       if (active !== null && !activeMatchesLive(active, live)) {
         await revokeCommunityDiscoveryUnderLock(
@@ -953,14 +1039,6 @@ export async function stageDiscoverySnapshotPage(
       "Clock regressed while awaiting snapshot lock",
       409,
     );
-    if (options?.expectedLease !== undefined) {
-      await assertWorkerLeaseOwnedInTx(
-        client,
-        options.expectedLease.leaseKey,
-        options.expectedLease.ownerId,
-        lockedNowMs,
-      );
-    }
     if (options?.enforceEligibilityAtMs !== undefined || options?.clock !== undefined) {
       await assertCommunityEligibleForHttpsInTx(
         client,
@@ -1459,7 +1537,7 @@ export async function stageDiscoveryDeltaPage(
         client,
         input.expectedLease.leaseKey,
         input.expectedLease.ownerId,
-        nowMs,
+        input.clock ?? nowMs,
       );
     }
 
@@ -3649,6 +3727,7 @@ export async function initializeProofAuthorityBaseline(
   pool: PgPool,
   input: {
     readonly deploymentId: string;
+    readonly scannerLease?: ScannerLease;
     readonly proofType: "web2" | "hns";
     readonly verifier: string;
     readonly generation: bigint;
@@ -3678,7 +3757,7 @@ export async function initializeProofAuthorityBaseline(
   const genStr = input.generation.toString();
   const blockStr = input.blockNumber.toString();
 
-  await withTransaction(pool, async (client) => {
+  await withScannerWrite(pool, input.deploymentId, input.scannerLease, async (client) => {
     const depRes = await client.query<{
       served_block: string | null;
       reconciliation_version: string;
@@ -5552,6 +5631,7 @@ export async function publishSafeStateAndResolveHolds(
   pool: PgPool,
   input: {
     readonly deploymentId: string;
+    readonly scannerLease?: ScannerLease;
     readonly expectedReconciliationVersion: bigint;
     readonly safeBlockNumber: bigint;
     readonly safeBlockHash: Hex;
@@ -5562,8 +5642,10 @@ export async function publishSafeStateAndResolveHolds(
     readonly clearFreezeOnPublish?: boolean;
   },
 ): Promise<{ readonly resolvedCount: number }> {
-  const outcome = await withTransaction(
+  const outcome = await withScannerWrite(
     pool,
+    input.deploymentId,
+    input.scannerLease,
     async (
       client,
     ): Promise<
@@ -6528,11 +6610,33 @@ export async function beginFencedReorgFreeze(
   pool: PgPool,
   input: {
     readonly deploymentId: string;
+    readonly scannerLease?: ScannerLease;
+    readonly expectedHeads?: {
+      readonly projection_version: string;
+      readonly scanned_block: string | null;
+      readonly scanned_block_hash: string | null;
+      readonly served_block: string | null;
+      readonly served_block_hash: string | null;
+      readonly freeze_reason: string | null;
+    };
     readonly expectedReconciliationVersion: bigint;
     readonly freezeReason: string;
   },
 ): Promise<{ readonly fencedVersion: bigint }> {
-  return withTransaction(pool, async (client) => {
+  return withScannerWrite(pool, input.deploymentId, input.scannerLease, async (client) => {
+    if (input.expectedHeads) {
+      const heads = input.expectedHeads;
+      const matched = await client.query(
+        `SELECT 1 FROM deployments
+          WHERE deployment_id = $1 AND projection_version = $2
+            AND scanned_block IS NOT DISTINCT FROM $3 AND scanned_block_hash IS NOT DISTINCT FROM $4
+            AND served_block IS NOT DISTINCT FROM $5 AND served_block_hash IS NOT DISTINCT FROM $6
+            AND freeze_reason IS NOT DISTINCT FROM $7 FOR UPDATE`,
+        [input.deploymentId, heads.projection_version, heads.scanned_block, heads.scanned_block_hash,
+          heads.served_block, heads.served_block_hash, heads.freeze_reason],
+      );
+      insist(matched.rowCount === 1, "reconciliation_version_mismatch", "Deployment changed before reorg freeze", 409);
+    }
     const depFence = await client.query<{ reconciliation_version: string }>(
       `UPDATE deployments
           SET freeze_reason = $2,
@@ -6567,6 +6671,7 @@ export async function rollbackDeploymentToAncestor(
   pool: PgPool,
   input: {
     readonly deploymentId: string;
+    readonly scannerLease?: ScannerLease;
     readonly ancestorBlockNumber: bigint;
     readonly ancestorBlockHash: Hex;
     readonly freezeReason: string;
@@ -6587,7 +6692,7 @@ export async function rollbackDeploymentToAncestor(
   const fencedVersion =
     input.expectedFencedVersion !== undefined
       ? input.expectedFencedVersion
-      : await withTransaction(pool, async (client): Promise<bigint> => {
+      : await withScannerWrite(pool, input.deploymentId, input.scannerLease, async (client): Promise<bigint> => {
           const depFence = await client.query<{ reconciliation_version: string }>(
             `UPDATE deployments
                 SET freeze_reason = $2,
@@ -6612,7 +6717,7 @@ export async function rollbackDeploymentToAncestor(
         });
 
   // Phase 2: Fallible rollback & cleanup bound to fencedVersion (Phase 1 freeze + fence stay persisted on failure).
-  return withTransaction(pool, async (client) => {
+  return withScannerWrite(pool, input.deploymentId, input.scannerLease, async (client) => {
     const depRes = await client.query<{
       directory_address: string;
       posts_address: string;
@@ -8076,13 +8181,14 @@ export async function freezeDeployment(
   deploymentId: string,
   reason: string,
   options?: {
+    readonly scannerLease?: ScannerLease;
     readonly expectedReconciliationVersion?: bigint;
     readonly expectedProjectionVersion?: bigint;
     readonly expectedScannedBlock?: bigint | null;
     readonly expectedServedBlock?: bigint | null;
   },
 ): Promise<{ readonly frozen: boolean; readonly reconciliationVersion: bigint }> {
-  return withTransaction(pool, async (client) => {
+  return withScannerWrite(pool, deploymentId, options?.scannerLease, async (client) => {
     const curRes = await client.query<{
       reconciliation_version: string;
       projection_version: string;
@@ -8322,7 +8428,9 @@ export async function commitScannedBlockBatch(
   pool: PgPool,
   input: {
     readonly deploymentId: string;
+    readonly scannerLease?: ScannerLease;
     readonly expectedReconciliationVersion: bigint;
+    readonly recoveryPhase?: "recovery_backfilling" | "recovery_validating";
     readonly headers: readonly ScannedBlockHeaderInput[];
     readonly rawLogs: readonly ScannedRawLogInput[];
     readonly scanRanges: readonly ScannedRangeInput[];
@@ -8332,7 +8440,7 @@ export async function commitScannedBlockBatch(
   },
 ): Promise<{ readonly scannedBlock: bigint; readonly scannedBlockHash: Hex }> {
   insist(input.headers.length > 0, "empty_scanned_batch", "Scanned batch requires at least one header");
-  return withTransaction(pool, async (client) => {
+  return withScannerWrite(pool, input.deploymentId, input.scannerLease, async (client) => {
     const depRes = await client.query<{
       directory_address: string;
       posts_address: string;
@@ -8555,9 +8663,11 @@ export async function commitScannedBlockBatch(
     await client.query(
       `UPDATE deployments
           SET scanned_block = $2,
-              scanned_block_hash = $3
+              scanned_block_hash = $3,
+              freeze_reason = COALESCE($4::text, freeze_reason)
         WHERE deployment_id = $1`,
-      [input.deploymentId, lastHdr.blockNumber.toString(), lastHdr.blockHash],
+      [input.deploymentId, lastHdr.blockNumber.toString(), lastHdr.blockHash,
+        input.allowWhileFrozen && input.scannerLease ? input.recoveryPhase ?? null : null],
     );
     return { scannedBlock: lastHdr.blockNumber, scannedBlockHash: lastHdr.blockHash };
   });
@@ -8765,13 +8875,14 @@ export async function unfreezeDeploymentAfterRecovery(
   pool: PgPool,
   input: {
     readonly deploymentId: string;
+    readonly scannerLease?: ScannerLease;
     readonly expectedReconciliationVersion: bigint;
     readonly expectedServedBlock?: bigint | null;
     readonly expectedServedBlockHash?: Hex | null;
     readonly registryValidity?: ReadonlyMap<string, boolean>;
   },
 ): Promise<{ readonly unfrozen: boolean; readonly reconciliationVersion: bigint }> {
-  return withTransaction(pool, async (client) => {
+  return withScannerWrite(pool, input.deploymentId, input.scannerLease, async (client) => {
     const depRes = await client.query<{
       directory_address: string;
       posts_address: string;
@@ -8888,6 +8999,7 @@ export async function resetUnservedScannedSuffixFenced(
   pool: PgPool,
   input: {
     readonly deploymentId: string;
+    readonly scannerLease?: ScannerLease;
     readonly expectedReconciliationVersion: bigint;
     readonly nextFreezeReason?: string;
   },
@@ -8896,7 +9008,7 @@ export async function resetUnservedScannedSuffixFenced(
   readonly scannedBlock: bigint | null;
   readonly scannedBlockHash: Hex | null;
 }> {
-  return withTransaction(pool, async (client) => {
+  return withScannerWrite(pool, input.deploymentId, input.scannerLease, async (client) => {
     const depRes = await client.query<{
       reconciliation_version: string;
       served_block: string | null;
@@ -10019,17 +10131,17 @@ async function assertWorkerLeaseOwnedInTx(
   client: PgClient,
   leaseKey: string,
   ownerId: string,
-  nowMs: number,
+  nowMs: number | (() => number),
 ): Promise<void> {
-  const res = await client.query(
-    `SELECT 1 FROM worker_leases
-      WHERE lease_key = $1
-        AND owner_id = $2
-        AND expires_at_ms > $3
-      FOR SHARE`,
-    [leaseKey, ownerId, Math.floor(nowMs)],
+  const res = await client.query<{ expires_at_ms: string }>(
+    `SELECT expires_at_ms FROM worker_leases WHERE lease_key = $1 AND owner_id = $2 FOR SHARE`,
+    [leaseKey, ownerId],
   );
-  insist(res.rowCount === 1, "worker_lease_lost", `Worker lease ${leaseKey} expired or superseded`, 409);
+  const now = typeof nowMs === "function" ? nowMs() : nowMs;
+  insist(
+    res.rowCount === 1 && Number(res.rows[0]!.expires_at_ms) > now,
+    "worker_lease_lost", "Worker lease expired or superseded", 409,
+  );
 }
 
 export async function releaseWorkerLease(
