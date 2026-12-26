@@ -178,14 +178,14 @@ export async function publicMedia(t: TestContext) {
   await t.test("partial song permissions only narrow practice until promotion", async () => {
     const all = { study: true, karaoke: true, dance: true };
     const none = { study: false, karaoke: false, dance: false };
-    async function checkPractice(postId: typeof post, state: "waiting" | "published", flags: typeof all) {
+    async function checkPractice(postId: typeof post, state: "waiting" | "published", flags: typeof all, links = flags) {
       const item = await song(postId);
       assert.equal(item.catalogState,state);
       assert.deepEqual(item.activities,flags);
-      assert.equal(item.studyUrl !== null,flags.study);
-      assert.equal(item.karaokeUrl !== null,flags.karaoke);
-      assert.equal(item.danceUrl !== null,flags.dance);
-      assert.equal(item.openDraw !== null,flags.karaoke);
+      assert.equal(item.studyUrl !== null,links.study);
+      assert.equal(item.karaokeUrl !== null,links.karaoke);
+      assert.equal(item.danceUrl !== null,links.dance);
+      assert.equal(item.openDraw !== null,links.karaoke);
       if (postId === post) {
         assert.equal(item.mediaUrl,media);
         assert.equal(item.artworkUrl,art);
@@ -210,6 +210,18 @@ export async function publicMedia(t: TestContext) {
       await restore();
       await checkPractice(post,"published",all);
     }
+
+    const { retry, promote } = await data.stageFeatures();
+    await checkPractice(post,"published",all,{ ...all, karaoke: false });
+    const community = parseCommunity(await (await fetch(origin+directory)).json(),ctx).item;
+    assert.equal(community.features?.karaoke,false);
+    assert.equal(community.openDrawCount,0);
+    assert.equal((await pool.query(`SELECT 1 FROM community_open_draws WHERE deployment_id=$1 AND community_id=$2`,
+      [deploymentId,north])).rowCount,0);
+    await retry();
+    await checkPractice(post,"published",all,{ ...none, study: true });
+    await promote();
+    await checkPractice(post,"published",all);
   });
 
   await t.test("single ranges, huge decimals, strong and weak conditions, anonymous routes", async () => {

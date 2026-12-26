@@ -306,15 +306,32 @@ export async function mediaProjection(pool: PgPool, root: string) {
     await alignReceipt();
   }
 
+  const openDraws = [post,second].map(postId => ({
+    postId, songKey: songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId: north, postId }),
+    activity: "karaoke", mode: "quicknet-6343", practiceOnly: true,
+    opensAtMs: start-1000, cutoffAtMs: start+9000,
+  }));
+
+  async function stageFeatures() {
+    const { base, head, wire, record, features, communityDisplay } = await discoveryPages(4);
+    const first = { type: "post_upsert", seq: String(base+1n), ...record };
+    const meta = { type: "meta_replaced", communityDisplay, features };
+    const noDance = { ...meta, seq: String(base+2n), features: { ...features, dance: false } };
+    const noKaraoke = { ...meta, seq: String(base+3n), features: { ...features, karaoke: false } };
+    const partial = { mode: "delta", since: String(base), hasMore: true, communityDisplay: null, openDraws };
+    // The community restriction arrives before its event. The song still allows karaoke.
+    await interruptDelta(wire({ ...partial, seq: first.seq, features: noKaraoke.features, events: [first] }));
+    return {
+      retry: () => interruptDelta(wire({ ...partial, seq: noDance.seq, features, events: [first,noDance] })),
+      promote: () => refresh(north,wire({ mode: "delta", since: String(base), seq: String(head), hasMore: false,
+        openDraws, events: [first,noDance,noKaraoke,{ ...meta, seq: String(head) }] }),start),
+    };
+  }
+
   // Stop before promotion. Retry from the active sequence with the identical
   // events and a later positive upsert only when the caller requests recovery.
   async function stageSong(mode: "delta" | "snapshot", ...changes: ("removed" | Record<string,unknown>)[]) {
     const { base, head, wire, parse, record, activeVersion } = await discoveryPages(changes.length+1);
-    const openDraws = [post,second].map(postId => ({
-      postId, songKey: songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId: north, postId }),
-      activity: "karaoke", mode: "quicknet-6343", practiceOnly: true,
-      opensAtMs: start-1000, cutoffAtMs: start+9000,
-    }));
     const events = changes.map((change,index) => {
       const seq = String(base+BigInt(index+1));
       return change === "removed"
@@ -354,5 +371,5 @@ export async function mediaProjection(pool: PgPool, root: string) {
 
   return { blobStore, avatar, cover, audio, content, digest, publish, setPicture, deferredPicture,
     pictures: () => pollCommunityImages(pool,input),
-    artwork, restorePath, restoreArtwork, stageSong, stageDisplay, refreshSouth, rebindDiscovery, fetchCount: () => fetches };
+    artwork, restorePath, restoreArtwork, stageSong, stageFeatures, stageDisplay, refreshSouth, rebindDiscovery, fetchCount: () => fetches };
 }

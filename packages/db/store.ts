@@ -2110,8 +2110,8 @@ export async function stageDiscoveryDeltaPage(
       // Immediately apply negative evidence to matching active state without extending grant or publishing positives.
       if (active !== null && !active.resync_required && active.generation === page.generation && activeMatchesLive(active, live)) {
         await applyPictureRemovals(client, binding, serializedEvents, page.communityDisplay);
-        let curFeatures: DiscoveryFeatures = { ...active.features_json };
-        let featuresRestricted = false;
+        let curFeatures = page.features ?? active.features_json;
+        let featuresRestricted = page.features !== null;
         for (const evt of serializedEvents) {
           if (evt.type === "post_removed") {
             const { rows: [removed] } = await client.query<OverlayEdition & { kind: string }>(
