@@ -7116,14 +7116,6 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
 
     // R7 High 5: Proof authority baseline replay — BOTH rewinding first invalidation (gen 2 -> gen 1 + rotation)
     // AND rewinding first rotation (no surviving checkpoints -> preserves baseline so replacement succeeds)!
-    await initializeProofAuthorityBaseline(pool, {
-      deploymentId: dep6343.deploymentId,
-      proofType: "hns",
-      verifier: VERIFIER_LOWER,
-      generation: 1n,
-      invalidatedAtSec: 0,
-      blockNumber: BigInt(baseB),
-    });
     await pool.query(`DELETE FROM scan_ranges WHERE deployment_id = $1`, [dep6343.deploymentId]);
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
@@ -7166,6 +7158,14 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         WHERE deployment_id = $1`,
       [dep6343.deploymentId, String(baseB + 5), h5R7, String(baseB + 3), hb(3)],
     );
+    await initializeProofAuthorityBaseline(pool, {
+      deploymentId: dep6343.deploymentId,
+      proofType: "hns",
+      verifier: VERIFIER_LOWER,
+      generation: 1n,
+      invalidatedAtSec: 0,
+      blockNumber: BigInt(baseB),
+    });
     await publishSafeStateAndResolveHolds(pool, {
       deploymentId: dep6343.deploymentId,
       expectedReconciliationVersion: rolledRevokeOnly.reconciliationVersion,
