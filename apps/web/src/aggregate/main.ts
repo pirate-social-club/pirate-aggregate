@@ -4,7 +4,7 @@ import {
   type Action, type Page,
 } from "./library.ts";
 import {
-  canConfirm, checkpoint, communitiesOf, readExpired, observe, restrict, type Loss,
+  canConfirm, checkpoint, communitiesOf, limitSnapshot, readExpired, observe, restrict, type Loss,
 } from "./permissions.ts";
 import { WindowMembership } from "./window-membership.ts";
 import { makePlayer } from "./player.ts";
@@ -76,11 +76,11 @@ function editionChanged() {
   main.append(link("#/songs", "primary", "Back to Songs"));
 }
 
-function applyLoss({ evidence, upper, sent }: Loss, time: number) {
-  // The rejected response can only remove or shorten previously accepted data.
-  // Never install it, adopt its track, or advance the accepted clock.
+function applyLoss({ evidence, upper, sent, detached }: Loss, time: number) {
+  // An expired or detached response can only remove or shorten accepted data.
+  // Never install its content or adopt its track.
   upper = Math.max(time, upper);
-  observe(evidence, sent, { time, upper });
+  observe(evidence, sent, { time, upper, detached });
   const deadline = time + (evidence.snapshot.deadlineMs - upper);
   const missing = membership.removeMissing(evidence, page, player.current());
   if (missing || time >= deadline) player.stop();
@@ -91,6 +91,7 @@ function applyLoss({ evidence, upper, sent }: Loss, time: number) {
     clearForRenewal(time);
   } else {
     paint(time);
+    renewal.schedule(time, expiry, true);
   }
 }
 
@@ -101,10 +102,10 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
     const global = result.evidence.snapshot.deadlineMs <= Math.max(time, result.upper);
     const affected = global || samePost(hash, song) || listsSong(hash, song) ||
       (page && communitiesOf(page).some(c => c.communityId === song.communityId));
-    if (affected && request) vetoed.add(request);
+    if (affected && request && (!result.detached || pending)) vetoed.add(request);
     const refresh = affected && page && !request;
     applyLoss(result, time);
-    if (refresh && !request && route(hash)) renewal.defer(true);
+    if (refresh && (!result.detached || !page) && !request && route(hash)) renewal.defer(true);
     return;
   }
   const detail = typeof result === "number" ? undefined : result;
@@ -221,7 +222,7 @@ function paint(time: number) {
     ? focus.dataset.key ?? focus.getAttribute("href") : null;
   const content = view(page, time, {
     play: item => {
-      if (clock() !== null && page === source) player.play(item);
+      if (clock() !== null && page === source) player.play(item, source.snapshot.deadlineMs);
     },
     open: action => {
       const t = clock();
@@ -478,6 +479,10 @@ function clock(): number | null {
     return null;
   }
   const nextPlayer = player.tick(time);
+  if (page && limitSnapshot(page) < expiry) {
+    expiry = page.snapshot.deadlineMs;
+    renewal.schedule(time, expiry, true);
+  }
   if (page && time >= expiry) {
     const invalid = time >= page.snapshot.deadlineMs || ("item" in page && time >= page.item.deadlineMs);
     const restart = "items" in page && time >= page.snapshotExpiresAtMs;

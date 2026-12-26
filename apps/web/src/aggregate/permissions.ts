@@ -85,14 +85,25 @@ function observeAuthor(song: Song, { at, rejected }: Read) {
 // for elapsed time fences older requests, including equally timed results.
 const denied = new Map<string, number>();
 let deploymentDenied = 0;
-export type Loss = { evidence: Page; upper: number; sent: number };
+let deployment = { at: 0, seen: 0, until: Infinity };
+export type Loss = { evidence: Page; upper: number; sent: number; detached?: boolean };
+
+// The watcher and safe head limit every community. Tighten an installed
+// snapshot in place, even when a player check concerned another community.
+export function limitSnapshot(page: Page) {
+  page.snapshot.deadlineMs = Math.min(page.snapshot.deadlineMs, deployment.until);
+  return page.snapshot.deadlineMs;
+}
 
 export function readExpired(page: Page, time: number, sent: number) {
+  const at = page.snapshot.evaluatedAtMs;
+  const older = at < deployment.at || (at === deployment.at && sent < deployment.seen);
   return time >= nextDeadline(page, 0) || sent < deploymentDenied ||
+    (older && time >= deployment.until) ||
     communitiesOf(page).some(c => sent < (denied.get(c.communityId) ?? 0));
 }
 
-export function observe(page: Page, sent: number, loss?: { time: number; upper: number }) {
+export function observe(page: Page, sent: number, loss?: { time: number; upper: number; detached?: boolean }) {
   observed.set(page, ++sequence);
   const at = page.snapshot.evaluatedAtMs;
   const read: Read = {
@@ -100,9 +111,16 @@ export function observe(page: Page, sent: number, loss?: { time: number; upper: 
     cap: deadline => !loss ? deadline : deadline <= loss.upper ? 0 :
       Math.min(deadline, loss.time + (deadline - loss.upper)),
   };
+  if (loss || at >= deployment.at) {
+    const prior = intersects(read, deployment) ? deployment.until : Infinity;
+    deployment = { at: Math.max(at, deployment.at), seen: sequence,
+      until: Math.min(read.cap(page.snapshot.deadlineMs), prior) };
+  }
   if (loss && loss.upper >= page.snapshot.deadlineMs) deploymentDenied = sequence;
   for (const c of communitiesOf(page)) {
-    if (loss && sent >= (denied.get(c.communityId) ?? 0)) denied.set(c.communityId, sequence);
+    // A still-valid answer for a replaced track can tighten grants, but a
+    // song change alone must not reject the next song's simultaneous check.
+    if (loss && !loss.detached && sent >= (denied.get(c.communityId) ?? 0)) denied.set(c.communityId, sequence);
     observeCommunity(c, read);
   }
   if ("authors" in page) {
@@ -135,6 +153,8 @@ function limitCredit(credit: Credit, sent = sequence) {
 // Never transplant counts, actions or other post data between responses.
 // Remove just the conflicting scope from a list until a fresh read arrives.
 export function restrict(page: Page, time: number, sent = sequence, playback = false) {
+  const deadline = limitSnapshot(page);
+  if (time >= deadline) return false;
   const lost = new Set<string>();
   for (const c of communitiesOf(page)) {
     const grant = bindings.get(c.communityId);
@@ -143,7 +163,7 @@ export function restrict(page: Page, time: number, sent = sequence, playback = f
         (!playback && (grant.key !== key(c) || grant.text !== text(c)))) {
       lost.add(c.communityId);
     }
-    c.deadlineMs = Math.min(c.deadlineMs, grant.until);
+    c.deadlineMs = Math.min(c.deadlineMs, grant.until, deadline);
     c.proofs.web2 &&= grant.web2;
     c.proofs.hns &&= grant.hns;
     if (!c.proofs.web2 && (c.discoveryFresh || !c.proofs.hns)) lost.add(c.communityId);
@@ -176,7 +196,8 @@ export function restrict(page: Page, time: number, sent = sequence, playback = f
 export function limitTrack(item: Track, time: number, until = Infinity) {
   const scope = bindings.get(item.song.communityId);
   if (!scope?.web2 || scope.origin !== new URL(item.song.songUrl).origin) return false;
-  if (!limitSong(item.song, time, Math.min(until, scope.until), scope.count ? scope.countUntil : 0)) return false;
+  const bound = Math.min(until, scope.until, deployment.until);
+  if (!limitSong(item.song, time, bound, scope.count ? scope.countUntil : 0)) return false;
   if (item.credit && (item.credit.authorId !== item.song.authorId || !limitCredit(item.credit))) {
     item.credit = undefined;
   }

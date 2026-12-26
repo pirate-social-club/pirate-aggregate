@@ -168,9 +168,10 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     syncButtons();
   }
 
-  function play(item: Track) {
+  function play(source: Track, until: number) {
     const time = clock();
-    if (time === null || !item.song.mediaUrl || time >= item.song.deadlineMs) return;
+    const item = structuredClone(source);
+    if (time === null || !limitTrack(item, time, until) || !item.song.mediaUrl) return;
     if (current && edition(current.song) === edition(item.song)) {
       void toggleAudio();
       return;
@@ -208,8 +209,8 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
   async function renew(previous: Track, controller: AbortController) {
     const { communityId, postId } = previous.song;
     const sent = checkpoint();
-    function lost(time: number, { evidence, upper }: Omit<Loss, "sent">) {
-      changed(previous, time, { evidence, upper, sent });
+    function lost(time: number, { evidence, upper, detached }: Omit<Loss, "sent">) {
+      changed(previous, time, { evidence, upper, sent, detached });
       if (current && request === controller) renewal.defer(true);
     }
     try {
@@ -221,8 +222,9 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
       if (time === null || controller.signal.aborted) return;
       if (detail.item.kind !== "song") throw new ApiError(404);
       // A result for a stopped or replaced player can only restrict data.
-      if (request !== controller || readExpired(detail, time, sent)) {
-        return lost(time, { evidence: detail, upper: time });
+      const expired = readExpired(detail, time, sent);
+      if (request !== controller || expired) {
+        return lost(time, { evidence: detail, upper: time, detached: !expired });
       }
       observe(detail, sent);
       if (!restrict(detail, time, sent, true)) return lost(time, { evidence: detail, upper: time });

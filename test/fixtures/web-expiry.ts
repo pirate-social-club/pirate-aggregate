@@ -180,7 +180,36 @@ async function nameOnly(page: Page, site: Site, group: string) {
   }
 }
 
+async function switchTracks(page: Page, site: Site) {
+  const list = await catalog(page, site);
+  const other = list.items.find(s => s.communityId === north && s.postId === second);
+  assert.ok(other?.mediaUrl);
+  const { read, release } = await checks(page, site, [[north, post], [north, second]]);
+  const label = track + " · Live take";
+  const rename = (value: string | null) => site.pool.query(`UPDATE community_post_overlays SET title_override=$1
+    WHERE community_id=$2 AND post_id=$3`, [value, north, second]);
+  try {
+    await read(0, () => row(page, title).getByTestId("play").click());
+    const first = await playing(page);
+    await rename(label);
+    const next = await read(1, () => row(page, track).getByTestId("play").click());
+    assert.ok(next.item.kind === "song" && next.item.titleOverride === label);
+    const audio = await playing(page);
+    assert.ok(await first.evaluate(a => a.paused && !a.hasAttribute("src")));
+    // Complete the old check first. The healthy new check must be accepted
+    // immediately since the fixture admits no further attempts.
+    await release(0);
+    await release(1);
+    await page.getByTestId("player").getByText(label, { exact: true }).waitFor();
+    assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused));
+    assert.equal(await page.getByTestId("song").count(), list.items.length);
+  } finally {
+    await rename(other.titleOverride);
+  }
+}
+
 export async function checkExpiry(site: Site, scenario: Scenario) {
+  await scenario("a healthy check for a replaced song preserves the new player check", page => switchTracks(page, site));
   await scenario("item expiry in transit stops the old audio and removes the row", page => expiredInFlight(page, site));
   await scenario("a tied detail renewal cannot extend a shorter player grant", page => overlappingDeadlines(page, site));
   await scenario("clearing a display name updates the player and preserves the artist override",
