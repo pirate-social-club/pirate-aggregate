@@ -16,7 +16,7 @@ import { createReadHandler } from "../packages/public-api/http.ts";
 import { createReadService } from "../services/public-api.ts";
 import { openIsolatedTestDatabase } from "./fixtures/isolated-deployments.ts";
 import { jpeg, mediaProjection } from "./fixtures/media-projection.ts";
-import { generation, north, post, south, start } from "./fixtures/public-projection.ts";
+import { generation, north, post, second, south, start } from "./fixtures/public-projection.ts";
 
 async function listen(server: Server) {
   server.listen(0,"localhost");
@@ -307,6 +307,87 @@ export async function publicMedia(t: TestContext) {
         WHERE community_id=$2`,[{ [slot+"Url"]: "/api/public/community/"+slot+".jpg" },north]);
       await checkPictures(slot);
       await data.pictures();
+      await checkPictures();
+    }
+  });
+
+  async function checkArtworkWithheld() {
+    const item = await song();
+    assert.equal(item.artworkUrl,null);
+    assert.equal(item.mediaUrl,media);
+    assert.equal(item.titleOverride,null);
+    await request(art,404,conditional);
+    await request(art,404,range);
+    assert.deepEqual((await request(media,200)).body,audio);
+    await request(media,304,conditional);
+    const refs = await pool.query(`SELECT 1 FROM blob_refs WHERE deployment_id=$1 AND community_id=$2
+      AND owner_kind='artwork' AND owner_id=$3`,[deploymentId,north,post]);
+    assert.equal(refs.rowCount,0);
+  }
+
+  await t.test("partial song pages revoke artwork before catch-up without publishing replacements", async () => {
+    for (const mode of ["snapshot","delta"] as const) {
+      let promote!: () => Promise<void>;
+      const pending = await data.artwork(async () => {
+        promote = mode === "snapshot"
+          ? await data.stageSong(mode,{ artworkSha256: sha256Hex(cover), titleOverride: "Pending" })
+          : await data.stageSong(mode,{ hasArtwork: false, artworkSha256: null },{ titleOverride: "Pending" });
+      });
+      assert.deepEqual(pending,{ updated: false, reason: "artwork_commit_fenced" });
+      await checkArtworkWithheld();
+      assert.equal((await data.artwork()).updated,false);
+      await request(detail.replace(post,second),200);
+      await request(detail.replace(north,south),200);
+      await request(avatarUrl,200);
+      await request(coverUrl,200);
+      await promote();
+      await checkArtworkWithheld();
+      assert.equal((await data.artwork()).updated,true);
+      await checkPictures();
+    }
+  });
+
+  await t.test("partial deadlines shorten audio and artwork until a fresh promotion", async () => {
+    for (const mode of ["snapshot","delta"] as const) {
+      const expiry = start+1000;
+      const promote = mode === "snapshot"
+        ? await data.stageSong(mode,{ expiresAtMs: expiry })
+        : await data.stageSong(mode,{ expiresAtMs: expiry },{ expiresAtMs: start+5000 },{ expiresAtMs: null });
+      assert.equal((await song()).deadlineMs,expiry);
+      for (const path of [media,art]) {
+        const result = await request(path,206,range);
+        assert.equal(result.h.get("x-pirate-deadline-ms"),String(expiry));
+        await request(path,304,conditional);
+      }
+      const atExpiry = createReadService({ schema, blobRoot: root, readerUrl, snapshotWriterUrl, clock: () => expiry });
+      try {
+        const host = await listen(atExpiry.server);
+        await request(detail,404,{},"GET",host);
+        await request(media,404,conditional,"GET",host);
+        await request(art,404,range,"GET",host);
+        await request(avatarUrl,200,{},"GET",host);
+        await promote(expiry);
+        await request(media,200,{},"GET",host);
+        await request(art,200,{},"GET",host);
+      } finally {
+        await atExpiry.close();
+      }
+      assert.equal((await song()).deadlineMs,start+27000);
+      await checkPictures();
+    }
+  });
+
+  await t.test("a changed edition, hidden song or removal withholds both byte routes until promotion", async () => {
+    for (const change of [{ chainRevision: "2" },{ manifestSha256: sha256Hex("replacement") },
+      { visible: false },"removed"] as const) {
+      const promote = await data.stageSong("delta",change,{});
+      await request(detail,404);
+      await request(media,404,range);
+      await request(art,404,conditional);
+      assert.equal((await data.artwork()).updated,false);
+      await promote();
+      await checkArtworkWithheld();
+      await data.artwork();
       await checkPictures();
     }
   });

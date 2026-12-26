@@ -7,7 +7,7 @@ import { admitDeployment, stageDiscoveryDeltaPage, stageDiscoverySnapshotPage, w
 import type { EgressClient } from "../../packages/net/egress.ts";
 import { pins } from "../../packages/public-api/authority.ts";
 import { deploymentId } from "../../packages/public-api/contract.ts";
-import { pollCommunityImages, pollSongArtwork } from "../../packages/worker/discovery-poller.ts";
+import { createDiscoveryPoller, pollCommunityImages, pollSongArtwork } from "../../packages/worker/discovery-poller.ts";
 import { createFileBlobStorage, hydratePendingPostRevisions } from "../../packages/worker/hydrator.ts";
 import { anchor, author, block, north, post, seed, start } from "./public-projection.ts";
 
@@ -129,8 +129,7 @@ export async function mediaProjection(pool: PgPool, root: string) {
     };
   }
   // Use the wire validator and the same page staging and promotion as the poller.
-  async function restorePath(slot: "avatar" | "cover", mode: "single" | "staged" | "snapshot",
-    afterStaging: () => Promise<void>) {
+  async function discoveryPages(count = 2) {
     const state = (await pool.query(`SELECT * FROM community_discovery_state
       WHERE deployment_id=$1 AND community_id=$2`,[deploymentId,north])).rows[0];
     const binding = { chainId: 6343, directoryAddress: pins.directory.address, postsAddress: pins.posts.address,
@@ -138,27 +137,37 @@ export async function mediaProjection(pool: PgPool, root: string) {
       configurationSha256: configHash, controllerRevision: "1", originRevision: "1", canonicalOrigin: state.verified_origin };
     const expectedBinding = { ...binding, deploymentId, isTestnet: true, reconciliationVersion: 0n,
       configurationRevision: 1n, controllerRevision: 1n, originRevision: 1n };
-    const base = BigInt(state.active_seq), head = base+2n;
+    const base = BigInt(state.active_seq), head = base+BigInt(count);
     let version = BigInt(state.response_version);
     const features = state.features_json, communityDisplay = state.display_json;
-    function parse(fields: object) {
-      return validateDiscoveryResponse(JSON.stringify({
+    function wire(fields: object) {
+      return JSON.stringify({
         schema: "pirate.community-discovery/1", binding, generation: state.generation,
         headSeq: String(head), compactionFloorSeq: "0", responseVersion: String(++version),
         issuedAtMs: start-500, expiresAtMs: start+27000, features, communityDisplay,
         livePostsComplete: true, livePosts: [], openDrawsComplete: true, openDraws: [], ...fields,
-      }), { expectedBinding, expectedGeneration: state.generation, receivedAtMs: start, expectedOffset: 0 });
+      });
     }
+    function parse(fields: object) {
+      return validateDiscoveryResponse(wire(fields),{
+        expectedBinding, expectedGeneration: state.generation, receivedAtMs: start, expectedOffset: 0,
+      });
+    }
+    const songKey = songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId: north, postId: post });
+    const record = { kind: "song", postId: post, songKey, chainRevision: "1", manifestSha256: digest,
+      visible: true, withdrawn: false, lostFiles: false, catalogState: "published",
+      titleOverride: null, artistOverride: null, hasArtwork: true, artworkSha256: sha256Hex(avatar),
+      approvedForDisplay: true, activities: { study: true, karaoke: true, dance: true }, expiresAtMs: null };
+    return { base, head, features, communityDisplay, wire, parse, record, activeVersion: state.response_version };
+  }
+
+  async function restorePath(slot: "avatar" | "cover", mode: "single" | "staged" | "snapshot",
+    afterStaging: () => Promise<void>) {
+    const { base, head, features, communityDisplay, parse, record } = await discoveryPages();
     let attemptId: string | undefined;
     if (mode === "snapshot") {
-      const songKey = songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId: north, postId: post });
       const snapshot = parse({ mode: "snapshot", snapshotId: "pictures", baseSeq: String(base),
-        offset: 0, totalCount: 1, complete: true, nextCursor: null, posts: [{
-          kind: "song", postId: post, songKey, chainRevision: "1", manifestSha256: digest,
-          visible: true, withdrawn: false, lostFiles: false, catalogState: "published",
-          titleOverride: null, artistOverride: null, hasArtwork: true, artworkSha256: sha256Hex(avatar),
-          approvedForDisplay: true, activities: { study: true, karaoke: true, dance: true }, expiresAtMs: null,
-        }] });
+        offset: 0, totalCount: 1, complete: true, nextCursor: null, posts: [record] });
       assert.ok(snapshot.mode === "snapshot");
       ({ attemptId } = await stageDiscoverySnapshotPage(pool,snapshot,{ enforceEligibilityAtMs: start }));
     }
@@ -180,9 +189,57 @@ export async function mediaProjection(pool: PgPool, root: string) {
     assert.ok(page.mode === "delta");
     const result = await stageDiscoveryDeltaPage(pool,{ page, chainId, attemptId, nowMs: start, enforceEligibility: true });
     assert.equal(result.committed,true);
+    await alignReceipt();
+  }
+
+  async function alignReceipt() {
     // Promotion uses database time. Align the receipt with the fixture clock.
     await pool.query(`UPDATE community_discovery_state SET last_ok_at=to_timestamp($1)
       WHERE deployment_id=$2 AND community_id=$3`,[start/1000,deploymentId,north]);
+  }
+
+  // Stop before promotion. Retry from the active sequence with the identical
+  // events and a later positive upsert only when the caller requests recovery.
+  async function stageSong(mode: "delta" | "snapshot", ...changes: ("removed" | Record<string,unknown>)[]) {
+    const { base, head, wire, parse, record, activeVersion } = await discoveryPages(changes.length+1);
+    const events = changes.map((change,index) => {
+      const seq = String(base+BigInt(index+1));
+      return change === "removed"
+        ? { type: "post_removed", seq, postId: post, kind: "song", reasonCode: "withdrawn" }
+        : { type: "post_upsert", seq, ...record, ...change };
+    });
+    const partial = { mode: "delta", since: String(base), seq: String(head-1n), hasMore: true,
+      features: null, communityDisplay: null, events };
+    const stale = parse({ ...partial, responseVersion: activeVersion });
+    assert.ok(stale.mode === "delta");
+    await assert.rejects(stageDiscoveryDeltaPage(pool,{ page: stale, nowMs: start, enforceEligibility: true }),
+      { code: "stale_response_version" });
+
+    if (mode === "snapshot") {
+      const [change] = changes;
+      assert.ok(changes.length === 1 && change !== "removed");
+      const page = parse({ mode, snapshotId: "partial-"+base, baseSeq: String(base),
+        offset: 0, totalCount: 2, complete: false, nextCursor: "next", posts: [{ ...record, ...change }] });
+      assert.ok(page.mode === "snapshot");
+      await stageDiscoverySnapshotPage(pool,page,{ enforceEligibilityAtMs: start });
+    } else {
+      let requests = 0;
+      const poller = createDiscoveryPoller({ egress: { async fetch() {
+        if (++requests === 1) return { status: 200, headers: {}, body: Buffer.from(wire(partial)) };
+        return { status: 504, headers: {}, body: Buffer.alloc(0) };
+      } } });
+      const result = await poller.pollCommunity({ pool, deploymentId, communityId: north, clock: input.clock });
+      assert.equal(requests,2);
+      assert.ok(result.status === "error" && result.code === "discovery_http_error");
+    }
+    return async (nowMs: number = start) => {
+      const page = parse({ mode: "delta", since: String(base), seq: String(head), hasMore: false,
+        events: [...events,{ type: "post_upsert", seq: String(head), ...record }] });
+      assert.ok(page.mode === "delta");
+      const result = await stageDiscoveryDeltaPage(pool,{ page, nowMs, enforceEligibility: true });
+      assert.equal(result.committed,true);
+      await alignReceipt();
+    };
   }
 
   async function artwork(afterStorage?: () => Promise<void>, clock: () => number = input.clock) {
@@ -195,5 +252,5 @@ export async function mediaProjection(pool: PgPool, root: string) {
 
   return { blobStore, avatar, cover, audio, content, digest, publish, setPicture, deferredPicture,
     pictures: () => pollCommunityImages(pool,input),
-    artwork, restorePath };
+    artwork, restorePath, stageSong };
 }

@@ -923,32 +923,83 @@ function isNegativePost(post: StagedPostPayload): boolean {
   );
 }
 
+interface OverlayEdition {
+  readonly chain_revision: string;
+  readonly manifest_sha256: Hex;
+}
+
+async function clearStagedArtwork(client: PgClient, deploymentId: string, communityId: Hex,
+  postId: Hex, edition: OverlayEdition) {
+  // Worker-only schemas predate picture_manifest. Never remove another edition.
+  await client.query(
+    `DELETE FROM blob_refs b WHERE deployment_id=$1 AND community_id=$2
+       AND owner_kind='artwork' AND owner_id=$3 AND owner_rev=$4
+       AND COALESCE(to_jsonb(b)->>'picture_manifest', $5::text)=$5`,
+    [deploymentId, communityId, postId, edition.chain_revision, edition.manifest_sha256],
+  );
+}
+
 async function applyImmediateNegativePostSuppression(
   client: PgClient,
   deploymentId: string,
   communityId: Hex,
+  generation: string,
   post: StagedPostPayload,
 ): Promise<void> {
-  if (isNegativePost(post)) {
+  const scope = [deploymentId, communityId, post.postId, generation];
+  let hide = isNegativePost(post);
+  if (post.kind === "song") {
+    const { rows: [current] } = await client.query<OverlayEdition & {
+      has_artwork: boolean;
+      artwork_sha256: Hex | null;
+      item_expires_at_ms: string | null;
+    }>(
+      `SELECT chain_revision, manifest_sha256, has_artwork, artwork_sha256, item_expires_at_ms
+         FROM community_post_overlays WHERE deployment_id=$1 AND community_id=$2
+          AND post_id=$3 AND bound_generation=$4 AND kind='song' FOR UPDATE`,
+      scope,
+    );
+    if (!current) return;
+
+    // A different edition withdraws approval for the active one. Never
+    // install the incoming edition, digest or a later deadline during staging.
+    const sameEdition = current.chain_revision === post.chainRevision && current.manifest_sha256 === post.manifestSha256;
+    hide ||= !sameEdition;
+    const clear = hide || (current.has_artwork &&
+      (!post.hasArtwork || current.artwork_sha256 !== post.artworkSha256));
+    const shorten = sameEdition && post.expiresAtMs !== null &&
+      (current.item_expires_at_ms === null || post.expiresAtMs < Number(current.item_expires_at_ms));
+    if (clear || shorten) {
+      await client.query(
+        `UPDATE community_post_overlays
+            SET has_artwork = has_artwork AND NOT $5,
+                artwork_sha256 = CASE WHEN $5 THEN NULL ELSE artwork_sha256 END,
+                item_expires_at_ms = LEAST(item_expires_at_ms, $6::bigint),
+                updated_at = now()
+          WHERE deployment_id=$1 AND community_id=$2 AND post_id=$3 AND bound_generation=$4`,
+        [...scope, clear, shorten ? post.expiresAtMs : null],
+      );
+      if (clear) await clearStagedArtwork(client, deploymentId, communityId, post.postId, current);
+    }
+  }
+  if (hide) {
     await client.query(
       `UPDATE community_post_overlays
           SET visible = FALSE,
-              withdrawn = $4,
-              lost_files = $5,
+              withdrawn = withdrawn OR $5,
+              lost_files = lost_files OR $6,
               approved_for_display = FALSE,
-              catalog_state = COALESCE($6, catalog_state),
+              catalog_state = CASE WHEN $7::text = 'unavailable' THEN $7 ELSE catalog_state END,
               updated_at = now()
-        WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
-      [deploymentId, communityId, post.postId, post.withdrawn, post.lostFiles, post.catalogState],
+        WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND bound_generation = $4`,
+      [...scope, post.withdrawn, post.lostFiles, post.catalogState],
     );
+  }
+  if (hide || (post.kind === "song" && (post.catalogState !== "published" || !post.activities?.karaoke))) {
     await client.query(
-      `DELETE FROM community_open_draws WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
-      [deploymentId, communityId, post.postId],
-    );
-  } else if (post.kind === "song" && (post.catalogState !== "published" || !post.activities?.karaoke)) {
-    await client.query(
-      `DELETE FROM community_open_draws WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
-      [deploymentId, communityId, post.postId],
+      `DELETE FROM community_open_draws
+        WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3 AND bound_generation = $4`,
+      scope,
     );
   }
 }
@@ -1449,6 +1500,7 @@ export async function stageDiscoverySnapshotPage(
           client,
           verifiedBinding.deploymentId,
           verifiedBinding.communityId,
+          page.generation,
           serialized,
         );
       }
@@ -2000,13 +2052,17 @@ export async function stageDiscoveryDeltaPage(
         let featuresRestricted = false;
         for (const evt of serializedEvents) {
           if (evt.type === "post_removed") {
-            await client.query(
+            const { rows: [removed] } = await client.query<OverlayEdition & { kind: string }>(
               `DELETE FROM community_post_overlays
-                WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
-              [binding.deploymentId, binding.communityId, evt.postId],
+                WHERE deployment_id=$1 AND community_id=$2 AND post_id=$3 AND bound_generation=$4
+                RETURNING kind, chain_revision, manifest_sha256`,
+              [binding.deploymentId, binding.communityId, evt.postId, page.generation],
             );
+            if (removed?.kind === "song") {
+              await clearStagedArtwork(client, binding.deploymentId, binding.communityId, evt.postId, removed);
+            }
           } else if (evt.type === "post_upsert") {
-            await applyImmediateNegativePostSuppression(client, binding.deploymentId, binding.communityId, evt.post);
+            await applyImmediateNegativePostSuppression(client, binding.deploymentId, binding.communityId, page.generation, evt.post);
           } else if (evt.type === "meta_replaced") {
             curFeatures = {
               study: curFeatures.study && evt.features.study,
