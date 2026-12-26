@@ -42,7 +42,8 @@ test("Historical policy repair, Web2 expiry and surviving Handshake authority", 
       const objects = [...files].filter(([, bytes]) => configs.slice(1, 3).includes(digest(bytes)));
       assert.equal(objects.length, 2);
       await retain(objects);
-      const [[uri, authentic], [currentUri, current]] = objects;
+      const [uri, authentic] = objects.find(([, bytes]) => digest(bytes) === configs[1])!;
+      const [currentUri, current] = objects.find(([, bytes]) => digest(bytes) === configs[2])!;
       assert.equal(digest(authentic), configs[1]);
       assert.equal(digest(current), configs[2]);
       const offered = new Map(evidence.files).set(currentUri, current);
