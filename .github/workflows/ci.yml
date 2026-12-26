@@ -86,6 +86,7 @@ jobs:
           node --test test/replay.integration.ts
           node --test test/history-ranges.integration.ts
           node --test test/discovery.integration.ts
+          node --test test/reorg.integration.ts
       - name: Retain synthetic replay inputs and differences even on disagreement
         if: success() || failure()
         uses: actions/upload-artifact@v4

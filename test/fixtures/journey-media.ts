@@ -88,5 +88,12 @@ export async function prepareMedia(
   }
   const files = new Map([...objects].map(([url, bytes]) =>
     [url.replace(gateway + "/ipfs/", "ipfs://"), Buffer.from(bytes)] as const));
-  return { publications, hydrate, files };
+  // Configurations survive the one-block rollback. Only the retained
+  // publication needs hydrating again under the new block hash.
+  async function rehydrate(pool: PgPool, blobStore: BlobStorageAdapter) {
+    const options = { deploymentId: dep.deploymentId, gatewayOrigins: [gateway], egress, blobStore, clock };
+    assert.deepEqual(await hydratePendingPostRevisions(pool, options),
+      { hydrated: 1, hidden: 0, invalidOrSuppressed: 0, deferred: 0 });
+  }
+  return { publications, hydrate, rehydrate, files };
 }

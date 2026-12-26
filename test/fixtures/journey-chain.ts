@@ -20,6 +20,7 @@ export async function ingest(
   dep: AdmittedDeploymentConfig,
   publications: Publication[],
   clock: () => number,
+  singleBlocks = false,
 ) {
   assert.equal(dep.chainId, 6343);
   assert.equal(publications.length, 2);
@@ -101,7 +102,9 @@ export async function ingest(
     safe: source.safeBlockNumber, tip: source.latestBlockNumber,
     blocks: structuredClone([...source.blocks.values()].filter(b => b.number >= 97n)),
   }));
-  const sync = await syncDeploymentCycle(pool, dep, { primary, secondary }, { clock });
+  const sync = await syncDeploymentCycle(pool, dep, { primary, secondary }, {
+    clock, ...(singleBlocks && { scanOptions: { initialWindowBlocks: 1n } }),
+  });
   assert.equal(sync.status, "synced");
   assert.equal(sync.servedBlock, 100n);
   assert.equal(sync.servedBlockHash, bh(100));
