@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Hex } from "viem";
 import { communityIdFor } from "../../packages/core/chain-abi.ts";
-import { sha256Hex, songKeyOf } from "../../packages/core/identity.ts";
+import { canonicalJson, sha256Hex, songKeyOf } from "../../packages/core/identity.ts";
 import { computeIpfsUnixfsUri } from "../../packages/core/manifests.ts";
 import { withTransaction, upsertVerifiedBlobInTx, type PgPool } from "../../packages/db/store.ts";
 import { pins } from "../../packages/public-api/authority.ts";
@@ -71,11 +71,12 @@ export async function seed(pool: PgPool) {
 
   const blobs = createMemoryBlobStorage();
   async function publish(id: Hex, postId: Hex, position: number, revision = 1,
-    overrides: Record<string, unknown> = {}) {
+    overrides: Record<string, unknown> = {}, trailingWhitespace = false) {
     const identity = { chainId: 6343, postsContract: pins.posts.address, communityId: id,
       postId, revision };
-    const bytes = Buffer.from(JSON.stringify({ schema: "pirate.song-lyrics/1", ...identity, language: "en", lines, sourceText,
-      sourceSha256: sha256Hex(sourceText), ...overrides }));
+    const document = canonicalJson({ schema: "pirate.song-lyrics/1", ...identity, language: "en", lines, sourceText,
+      sourceSha256: sha256Hex(sourceText), ...overrides });
+    const bytes = Buffer.from(document + (trailingWhitespace ? " " : ""));
     const content = await computeIpfsUnixfsUri(bytes);
     const storagePath = await blobs.put(content.sha256, bytes);
     const manifest = Buffer.from(JSON.stringify({ schema: "pirate.community-post/1", ...identity, authorId: author, kind: "song",
@@ -114,4 +115,35 @@ export async function seed(pool: PgPool) {
   await publish(south, post, 2);
   await publish(east, post, 1);
   return { blobs, publish, digest };
+}
+
+// Add new songs above the first frozen ordinal, all in its community, with
+// no offers. The existing post and its off-page draw must still be rechecked.
+export async function addCatalogRows(pool: PgPool, count: number) {
+  const ids = Array.from({ length: count }, (_, i) => sha256Hex("bulk-" + i));
+  const songKeys = ids.map(postId => songKeyOf({
+    chainId: 6343, posts: pins.posts.address, communityId: north, postId,
+  }));
+  await withTransaction(pool, async client => {
+    await client.query(`INSERT INTO posts
+      SELECT $1,$2,post_id,song_key,$3,'song',1,1,'ok',$4,99,n::int,$5
+      FROM unnest($6::text[],$7::text[]) WITH ORDINALITY AS batch(post_id,song_key,n)`,
+      [deploymentId,north,author,block,start/1000-10,ids,songKeys]);
+    await client.query(`INSERT INTO post_revisions
+      (deployment_id,community_id,post_id,revision,config_revision,block_number,block_hash,tx_hash,
+       tx_index,log_index,manifest_uri,manifest_sha256,rating,language,original_title,hydration_state)
+      SELECT deployment_id,community_id,post_id,1,1,first_block_number,$1,$1,99,first_log_index,
+        'ipfs://fixture',post_id,'general','en','Additional song','ok' FROM posts WHERE first_tx_index=99`,
+      [anchor]);
+    await client.query(`INSERT INTO community_post_overlays
+      (deployment_id,community_id,post_id,kind,bound_generation,chain_revision,manifest_sha256,
+       visible,withdrawn,catalog_state,approved_for_display,activities_json)
+      SELECT deployment_id,community_id,post_id,'song',$1,1,post_id,true,false,'published',true,$2
+      FROM posts WHERE first_tx_index=99`, [generation,activities]);
+  });
+  return async () => withTransaction(pool, async client => {
+    await client.query("DELETE FROM community_post_overlays WHERE post_id=ANY($1::text[])", [ids]);
+    await client.query("DELETE FROM post_revisions WHERE tx_index=99");
+    await client.query("DELETE FROM posts WHERE first_tx_index=99");
+  });
 }

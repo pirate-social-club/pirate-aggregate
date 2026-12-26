@@ -10,6 +10,7 @@ ALTER TABLE feed_snapshots
   ADD COLUMN reconciliation_version numeric(20,0) NOT NULL,
   ADD COLUMN nonce uuid NOT NULL DEFAULT gen_random_uuid(),
   ADD COLUMN slot integer NOT NULL UNIQUE CHECK (slot BETWEEN 1 AND 256),
+  ADD COLUMN members_hash text NOT NULL CHECK (members_hash ~ '^0x[0-9a-f]{64}$'),
   ADD COLUMN member_count integer NOT NULL CHECK (member_count BETWEEN 0 AND 4096),
   ADD CONSTRAINT public_window_lifetime CHECK (expires_at_ms = created_at_ms + 300000),
   ADD CONSTRAINT public_window_scope CHECK (

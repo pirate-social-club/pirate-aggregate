@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { createPool } from "../packages/db/store.ts";
+import pg from "pg";
 import { createReadHandler } from "../packages/public-api/http.ts";
 import { createFileBlobStorage } from "../packages/worker/hydrator.ts";
 
@@ -9,8 +9,14 @@ export function createReadService(config: {
   readerUrl: string; snapshotWriterUrl: string; schema: string; blobRoot: string;
 }) {
   if (config.readerUrl === config.snapshotWriterUrl) throw new Error("Separate database roles required");
-  const reader = createPool(config.readerUrl, config.schema);
-  const writer = createPool(config.snapshotWriterUrl, config.schema);
+  if (!/^[a-z_][a-z0-9_]{1,62}$/.test(config.schema)) throw new Error("Invalid schema");
+  const pool = (connectionString: string) => new pg.Pool({
+    connectionString, connectionTimeoutMillis: 2500, query_timeout: 8000,
+    options: `-c search_path=${config.schema} -c lock_timeout=2000 -c statement_timeout=5000 ` +
+      "-c idle_in_transaction_session_timeout=10000 -c transaction_timeout=15000",
+  });
+  const reader = pool(config.readerUrl);
+  const writer = pool(config.snapshotWriterUrl);
   const blobs = createFileBlobStorage(config.blobRoot);
   const server = createServer(createReadHandler({ reader, writer, blobs: { get: blobs.get } }));
   return {

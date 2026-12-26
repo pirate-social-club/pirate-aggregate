@@ -10,10 +10,10 @@ import {
   normalizePublicReportUrl, requireBytes32, requireExactKeys, requireNonZeroBytes32,
   requireUint64String, requireUuidV4, sha256Hex,
 } from "../core/identity.ts";
-import type { PgClient } from "../db/store.ts";
+import { SCANNER_RESUME_PREFIX, type PgClient } from "../db/store.ts";
 import { deploymentId, parseCommunity, parseDeployments, parseHealth,
   type Community, type Health, type FreezeReason } from "./contract.ts";
-import type { Head } from "./windows.ts";
+import { batches, Capacity, maxMembers, type Head } from "./windows.ts";
 
 const registry = parseDeploymentRegistry(readFileSync(new URL("../../config/deployments.v1.json", import.meta.url)));
 export const deployments = parseDeployments({ deployments: registry.deployments.map(
@@ -35,7 +35,9 @@ function matchesPins(d: QueryResultRow) {
     d.directory_abi_sha256 === pins.directory.abiSha256;
 }
 
-function reason(code: string): FreezeReason {
+function reason(stored: string): FreezeReason {
+  const code = stored.startsWith(SCANNER_RESUME_PREFIX) ? stored.slice(SCANNER_RESUME_PREFIX.length) : stored;
+  if (code === "directory_code_before_start" || code === "posts_code_before_start") return "pins";
   if (/^(deployment_pin|chain_id|genesis_hash|directory_abi|directory_runtime|posts_runtime|posts_directory)_mismatch$/.test(code)) return "pins";
   if (/^(history_|dual_source_|rpc_|receipt_|log_|stale_safe_anchor)/.test(code)) return "history";
   if (/^(chain_reorg|reorg|recovery|reconciliation|rollback|scan_range|canonical_)/.test(code)) return "reconciliation";
@@ -125,16 +127,12 @@ const directorySql = `
       AND m.community_id=c.community_id AND m.cleared_at IS NULL AND m.scope_kind='community') AS actions,
     (SELECT count(*)=c.config_revision AND min(r.config_revision)=1
       AND bool_and(r.validation_state='ok' AND r.raw_manifest_bytes IS NOT NULL
+        AND octet_length(r.raw_manifest_bytes) BETWEEN 1 AND 65536
+        AND ('0x' || encode(sha256(r.raw_manifest_bytes),'hex'))=r.manifest_sha256
         AND r.block_number <= $3 AND (r.config_revision<>c.config_revision OR
           (r.manifest_sha256=c.config_sha256 AND r.publisher=c.publisher)))
       FROM config_revisions r WHERE r.deployment_id=c.deployment_id AND r.community_id=c.community_id
-        AND r.config_revision <= c.config_revision) AS policy_ok,
-    (SELECT jsonb_object_agg(b.owner_kind,b.sha256) FROM blob_refs b JOIN blob_objects o
-      ON b.storage_key=o.storage_key AND b.sha256=o.sha256
-      WHERE b.deployment_id=c.deployment_id AND b.community_id=c.community_id
-        AND b.owner_id=c.community_id AND b.owner_rev=c.config_revision AND b.cid IS NULL
-        AND b.owner_kind IN ('community_avatar','community_cover') AND o.media_type='image/jpeg'
-        AND o.byte_length>0) AS pictures
+        AND r.config_revision <= c.config_revision) AS policy_ok
   FROM communities c LEFT JOIN community_discovery_state s
     ON s.deployment_id=c.deployment_id AND s.community_id=c.community_id
     AND NOT s.resync_required AND s.pending_generation IS NULL
@@ -147,7 +145,7 @@ const directorySql = `
       WHERE w.deployment_id=s.deployment_id AND w.community_id=s.community_id
         AND w.generation=s.generation AND w.retired)
   WHERE c.deployment_id=$1 AND c.listed_at_block AND c.policy_state<>'invalid'
-    AND ($4::text IS NULL OR c.community_id=$4)
+    AND ($4::text[] IS NULL OR c.community_id=ANY($4))
   ORDER BY c.community_id COLLATE "C"`;
 
 function directoryEntry(r: QueryResultRow, head: Authority): Community | undefined {
@@ -194,17 +192,13 @@ function directoryEntry(r: QueryResultRow, head: Authority): Community | undefin
     const display = requireExactKeys(r.display_json,
       ["name","description","lang","dir","reportUrl","avatarUrl","coverUrl"], "display");
     if (display.reportUrl !== null) normalizePublicReportUrl(display.reportUrl);
-    function picture(role: "avatar" | "cover") {
+    for (const role of ["avatar", "cover"]) {
       const path = display[role + "Url"];
-      if (path === null) return null;
-      if (path !== "/api/public/community/" + role + ".jpg") throw new Error("Invalid image path");
-      const sha256 = r.pictures?.["community_" + role];
-      if (!sha256 || r.actions.includes("suppress_media")) return null;
-      return { sha256, url: `/v1/${deploymentId}/communities/${communityId}/${role}/${sha256}.jpg` };
+      if (path !== null && path !== "/api/public/community/" + role + ".jpg") return validate(base);
     }
     const fresh = { ...base, discoveryFresh: true, canonicalOrigin: r.origin_url, features: r.features_json,
       display: { name: display.name, description: display.description, lang: display.lang, dir: display.dir,
-        avatar: picture("avatar"), cover: picture("cover") },
+        avatar: null, cover: null },
       deadlineMs, countDeadlineMs: deadlineMs, openDrawCount: 0 };
     const communityUrl = fresh.httpsVerified && fresh.discoveryFresh ? buildCommunityUrl({
       ...scope, communityId, canonicalOrigin: fresh.canonicalOrigin, httpsVerified: true,
@@ -216,25 +210,34 @@ function directoryEntry(r: QueryResultRow, head: Authority): Community | undefin
   }
 }
 
-export async function directory(client: PgClient, head: Authority, id?: string) {
-  const result = await client.query(directorySql, [deploymentId, head.reconciliation, head.snapshot.blockNumber, id ?? null]);
-  const communities = new Map<string, Community>();
-  for (const row of result.rows) {
-    try {
-      const item = directoryEntry(row, head);
-      if (item) communities.set(item.communityId, item);
-    } catch {
-      // An invalid identity has no safe directory representation.
+async function* entries(client: PgClient, head: Authority, ids?: string[]) {
+  if (ids?.length === 0) return;
+  const params = [deploymentId, head.reconciliation, head.snapshot.blockNumber, ids ?? null];
+  for await (const rows of batches(client, "directory_scan", directorySql, params)) {
+    for (const row of rows) {
+      let item;
+      try { item = directoryEntry(row, head); } catch { continue; }
+      if (item) yield item;
     }
+  }
+}
+
+export async function directory(client: PgClient, head: Authority, ids?: string[]) {
+  const communities = new Map<string, Community>();
+  for await (const item of entries(client, head, ids)) {
+    if (communities.size >= maxMembers) throw new Capacity();
+    communities.set(item.communityId, item);
   }
   return communities;
 }
 
-export function countCommunities(communities: Map<string, Community>) {
+export async function countCommunities(client: PgClient, head: Authority) {
   const counts = emptyCounts();
-  for (const c of communities.values()) {
+  let deadline = head.snapshot.deadlineMs;
+  for await (const c of entries(client, head)) {
     const key = c.discoveryFresh ? "fresh" : c.httpsVerified ? "stale" : "bare";
     counts[key] = Math.min(ceiling, counts[key] + 1);
+    deadline = Math.min(deadline, c.deadlineMs);
   }
-  return counts;
+  return { counts, deadline };
 }

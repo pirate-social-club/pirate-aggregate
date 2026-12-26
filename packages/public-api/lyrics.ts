@@ -1,5 +1,5 @@
 import type { PgClient } from "../db/store.ts";
-import { assertValidUnicodeNoNul, isPlainObject, parseStrictJson, requireExactKeys,
+import { assertValidUnicodeNoNul, canonicalJson, isPlainObject, parseStrictJson, requireExactKeys,
   requireFiniteInt, requireNonZeroBytes32, sha256Hex } from "../core/identity.ts";
 import { MAX_AUX_MEDIA_BYTES, MAX_POST_MANIFEST_BYTES, verifyIpfsBytes } from "../core/manifests.ts";
 import type { BlobStorageAdapter } from "../worker/hydrator.ts";
@@ -9,16 +9,21 @@ import { deploymentId, type Song } from "./contract.ts";
 export type BlobReader = Pick<BlobStorageAdapter, "get">;
 
 // Independent implementation of the lyric document rules in pirate-operators
-// 5f686caf7f87669ad3b0fda1333cd3aa5b2b32f9, packages/community/{lyric-manifest,manifest-core,common}.ts.
+// 5f686caf7f87669ad3b0fda1333cd3aa5b2b32f9, packages/community/{lyric-manifest,manifest-core,common}.ts
+// and services/community-public.ts (public lyrics lookup).
 function sourceOf(bytes: Uint8Array, song: Song, manifest: Record<string, unknown>, author: unknown) {
   const doc = requireExactKeys(parseStrictJson(bytes, MAX_AUX_MEDIA_BYTES), [
     "schema", "chainId", "postsContract", "communityId", "postId", "revision",
     "language", "sourceText", "sourceSha256", "lines",
   ], "lyrics");
+  if (!Buffer.from(canonicalJson(doc), "utf8").equals(bytes)) return null;
   if (doc.schema !== "pirate.song-lyrics/1" || manifest.authorId !== requireNonZeroBytes32(author)) return null;
+  // A song edit may retain an older lyric document. Its exact bytes are
+  // authenticated by the displayed manifest's media reference.
+  requireFiniteInt(doc.revision, 1, Number.MAX_SAFE_INTEGER, "lyrics.revision");
+  if (manifest.revision !== requireFiniteInt(Number(song.displayedRevision), 1, Number.MAX_SAFE_INTEGER)) return null;
   const identity = { chainId: pins.chainId, postsContract: pins.posts.address,
-    communityId: requireNonZeroBytes32(song.communityId), postId: requireNonZeroBytes32(song.postId),
-    revision: requireFiniteInt(Number(song.displayedRevision), 1, Number.MAX_SAFE_INTEGER) };
+    communityId: requireNonZeroBytes32(song.communityId), postId: requireNonZeroBytes32(song.postId) };
   for (const [key, value] of Object.entries(identity)) {
     if (manifest[key] !== value || doc[key] !== value) return null;
   }

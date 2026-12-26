@@ -1,12 +1,13 @@
 import type { RequestListener, ServerResponse } from "node:http";
 import { HEX_BYTES32_RE } from "../core/identity.ts";
-import { withTransaction, type PgPool, type PgClient } from "../db/store.ts";
+import { guardPool, transaction } from "./database.ts";
+import type { PgPool, PgClient } from "../db/store.ts";
 import { authority, countCommunities, deployments, directory, frozenHealth, scope } from "./authority.ts";
 import { catalog } from "./catalog.ts";
 import { deploymentId, parseCommunities, parseCommunity, parseHealth, parsePost, parseSongs,
-  type Snapshot } from "./contract.ts";
+  type Community, type Snapshot } from "./contract.ts";
 import { lyrics, type BlobReader } from "./lyrics.ts";
-import { Capacity, InvalidCursor, windowOf, type Page } from "./windows.ts";
+import { Capacity, InvalidCursor, resume, windowOf, type Page } from "./windows.ts";
 
 type Route = Page | { endpoint: "deployments" | "health" }
   | { endpoint: "community"; communityId: string }
@@ -57,21 +58,30 @@ class Unavailable extends Error {}
 type Reply = { body: unknown; snapshot?: Snapshot; deadline?: number; expires?: number };
 
 async function read(client: PgClient, service: ReadService, request: Route,
-  nowMs: number, preflight: boolean): Promise<Reply> {
+  nowMs: number, method: string): Promise<Reply> {
   const { head, health } = await authority(client, nowMs);
   if (!head) {
     if (request.endpoint === "health") return { body: health };
     throw new Unavailable();
   }
   const { snapshot } = head;
-  const communities = await directory(client, head, "communityId" in request ? request.communityId : undefined);
   if (request.endpoint === "health") {
-    let deadline = snapshot.deadlineMs;
-    for (const c of communities.values()) deadline = Math.min(deadline, c.deadlineMs);
-    return { body: parseHealth({ ...health, communityCounts: countCommunities(communities) }, deploymentId), deadline };
+    const { counts, deadline } = await countCommunities(client, head);
+    return { body: parseHealth({ ...health, communityCounts: counts }, deploymentId), deadline };
   }
-  const { songs, references } = await catalog(client, head, communities, request.endpoint === "songs",
-    request.endpoint === "post" ? request.postId : undefined);
+  const renewed = "cursor" in request && request.cursor ? await resume(client, request, head) : undefined;
+  const filter = "communityId" in request ? request.communityId : undefined;
+  const ids = renewed ? [...new Set(renewed.members.map(m => m.community_id))] : filter ? [filter] : undefined;
+  const communities = request.endpoint === "songs" && !renewed
+    ? new Map<string, Community>() : await directory(client, head, ids);
+
+  // A new directory window freezes all eligible IDs. Only its first page
+  // needs counts. For renewals the original ordinal slice is already loaded.
+  const visible = request.endpoint === "communities" && !renewed
+    ? new Map([...communities].slice(0, request.limit)) : communities;
+  const targets = renewed?.members ?? (request.endpoint === "songs" ? undefined :
+    request.endpoint === "post" ? [{ community_id: request.communityId, post_id: request.postId }] : []);
+  const { songs, references } = await catalog(client, head, visible, targets, filter);
   const ctx = { deploymentId, nowMs };
   const envelope = { ...scope, snapshot };
   switch (request.endpoint) {
@@ -88,13 +98,14 @@ async function read(client: PgClient, service: ReadService, request: Route,
     }
     case "songs":
     case "communities": {
-      if (preflight && !request.cursor) return { snapshot, body: null };
+      if (method === "OPTIONS" && !request.cursor) return { snapshot, body: null };
+      const writer = method === "GET" ? service.writer : undefined;
       if (request.endpoint === "songs") {
-        const page = await windowOf(client, service.writer, request, head, songs);
+        const page = await windowOf(writer, request, head, songs, renewed);
         return { snapshot, expires: page.snapshotExpiresAtMs, body: parseSongs(
           { ...envelope, ...page, ...references(page.items) }, { ...ctx, ...request }) };
       }
-      const page = await windowOf(client, service.writer, request, head, [...communities.values()]);
+      const page = await windowOf(writer, request, head, [...communities.values()], renewed);
       return { snapshot, expires: page.snapshotExpiresAtMs,
         body: parseCommunities({ ...envelope, ...page }, { ...ctx, ...request }) };
     }
@@ -121,6 +132,8 @@ function send(res: ServerResponse, method: string, status: number, data: string)
 }
 
 export function createReadHandler(service: ReadService): RequestListener {
+  guardPool(service.reader);
+  guardPool(service.writer);
   let last = 0;
   function sample() {
     const value = (service.clock ?? Date.now)();
@@ -148,10 +161,8 @@ export function createReadHandler(service: ReadService): RequestListener {
         (req.headers["content-length"] ?? "0") !== "0") return fail(400);
     if (request.endpoint === "deployments") return send(res, method, 200, JSON.stringify(deployments));
     try {
-      const result = await withTransaction(service.reader, async client => {
-        await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-        return read(client, service, request, sample(), method === "OPTIONS");
-      });
+      const result = await transaction(service.reader, "reader",
+        client => read(client, service, request, sample(), method));
       let deadline = result.deadline ?? result.snapshot?.deadlineMs ?? Infinity;
       // Include off-page count cutoffs and separately expiring credits and draws.
       const data = JSON.stringify(result.body, (key, value) => {

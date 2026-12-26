@@ -3,12 +3,29 @@ import type { PgClient } from "../db/store.ts";
 import { buildPracticeUrls, buildSongUrl, evaluateOpenDrawVisibility,
   type PostVisibilityDecision } from "../core/eligibility.ts";
 import { requireBytes32, requireNonZeroBytes32 } from "../core/identity.ts";
-import { pins, scope, type Authority } from "./authority.ts";
+import { directory, pins, scope, type Authority } from "./authority.ts";
+import { batches, Capacity, maxMembers } from "./windows.ts";
 import { deploymentId, parsePost, type Community, type Song, type Credit } from "./contract.ts";
 
 // Read the published pointer only. Recheck policy against the publisher in
 // each revision's issuing config and the current inclusive revocation set.
-const catalogSql = `
+// Use scoped pairs, never a cross product of community and post IDs.
+// The union also includes current offers outside the requested ordinals.
+const selectedPosts = `
+  (
+    SELECT * FROM unnest($6::text[], $7::text[]) AS selected(community_id, post_id)
+    UNION
+    SELECT community_id, post_id FROM community_open_draws
+    WHERE deployment_id=$1 AND community_id=ANY($5::text[])
+      AND opens_at_ms <= $4 AND cutoff_at_ms > $4 AND grant_expires_at_ms > $4
+  ) wanted
+  JOIN LATERAL (
+    SELECT * FROM posts WHERE deployment_id=$1 AND community_id=wanted.community_id
+      AND post_id=wanted.post_id LIMIT 1
+  ) p ON true`;
+
+function catalogSql(scoped: boolean) {
+  return `
   SELECT p.community_id,p.post_id,p.author_id,p.first_block_ts,p.chain_latest_rev,p.displayed_rev,
     p.song_key,p.recovery_state,r.manifest_sha256,r.language,r.original_title,
     o.title_override,o.artist_override,o.catalog_state,o.activities_json,o.item_expires_at_ms,
@@ -21,7 +38,7 @@ const catalogSql = `
         AND b.owner_kind='artwork' AND b.owner_id=p.post_id AND b.owner_rev=p.displayed_rev
         AND o.has_artwork AND b.sha256=o.artwork_sha256
         AND v.media_type IN ('image/jpeg','image/png','image/webp')) AS artwork
-  FROM posts p
+  FROM ${scoped ? selectedPosts : "posts p"}
   JOIN communities c ON c.deployment_id=p.deployment_id AND c.community_id=p.community_id
   JOIN community_discovery_state s ON s.deployment_id=p.deployment_id AND s.community_id=p.community_id
   JOIN LATERAL (
@@ -61,8 +78,8 @@ const catalogSql = `
       AND t.deleted_at_poll_seq>=a.last_poll_seq)
   LEFT JOIN community_open_draws d ON d.deployment_id=p.deployment_id AND d.community_id=p.community_id
     AND d.post_id=p.post_id AND d.activity='karaoke'
-  WHERE p.deployment_id=$1 AND p.kind='song' AND p.community_id=ANY($5::text[])
-    AND ($6::boolean OR d.post_id IS NOT NULL OR p.post_id=$7)
+  WHERE p.deployment_id=$1 AND p.kind='song'
+    AND ($5::text[] IS NULL OR p.community_id=ANY($5))
     AND NOT EXISTS (SELECT FROM adverse_holds h WHERE h.deployment_id=p.deployment_id
       AND h.scope_kind='post' AND h.community_id=p.community_id AND h.target_id=p.post_id AND h.cleared_at IS NULL)
     AND NOT EXISTS (SELECT FROM discovery_post_tombstones t WHERE t.deployment_id=p.deployment_id
@@ -70,6 +87,7 @@ const catalogSql = `
       AND (t.restored_at_seq IS NULL OR t.restored_at_seq<=t.removed_at_seq OR t.restored_at_seq>s.active_seq))
   ORDER BY p.first_block_ts DESC,p.first_block_number DESC,p.first_tx_index DESC,p.first_log_index DESC,
     p.community_id COLLATE "C",p.post_id COLLATE "C"`;
+}
 
 function candidate(r: QueryResultRow, c: Community, head: Authority) {
   if (!c.discoveryFresh || !c.httpsVerified || !c.canonicalOrigin || !c.features) return;
@@ -132,27 +150,47 @@ function candidate(r: QueryResultRow, c: Community, head: Authority) {
   return validate();
 }
 
+type Target = { community_id: string; post_id: string | null };
+
 export async function catalog(client: PgClient, head: Authority, communities: Map<string, Community>,
-  allSongs: boolean, detailId?: string) {
-  const fresh = Array.from(communities.values()).filter(c => c.discoveryFresh).map(c => c.communityId);
-  const { rows } = await client.query(catalogSql, [deploymentId, head.snapshot.blockNumber,
-    pins.posts.address, head.snapshot.evaluatedAtMs, fresh, allSongs, detailId ?? null]);
+  targets: Target[] | undefined, filter?: string) {
+  const ids = targets
+    ? Array.from(communities.values()).filter(c => c.discoveryFresh).map(c => c.communityId)
+    : filter ? [filter] : null;
+  const pairs = targets?.filter(t => t.post_id !== null && communities.get(t.community_id)?.discoveryFresh);
+  const requested = pairs && new Set(pairs.map(t => t.community_id + t.post_id));
+  const params: unknown[] = [deploymentId, head.snapshot.blockNumber, pins.posts.address,
+    head.snapshot.evaluatedAtMs, ids];
+  if (pairs) params.push(pairs.map(t => t.community_id), pairs.map(t => t.post_id));
   const songs: Song[] = [];
   const credits = new Map<string, Credit>();
   const overflow = new Set<string>();
-  for (const r of rows) {
-    const c = communities.get(r.community_id)!;
-    let validated;
-    try { validated = candidate(r, c, head); } catch { continue; }
-    if (!validated) continue;
-    const { song, credit } = validated;
-    if (credit) credits.set(credit.communityId + credit.authorId, credit);
-    if (song.openDraw) {
-      c.openDrawCount = (c.openDrawCount ?? 0) + 1;
-      c.countDeadlineMs = Math.min(c.countDeadlineMs!, song.openDraw.deadlineMs);
-      if (c.openDrawCount > 200) overflow.add(c.communityId);
+  for await (const rows of batches(client, "song_scan", catalogSql(!!targets), params)) {
+    // On first capture, fetch directory data only for this ordered batch.
+    // Retain a community across batches only once it has a valid song.
+    const missing = new Set<string>();
+    if (!targets) {
+      for (const row of rows) if (!communities.has(row.community_id)) missing.add(row.community_id);
     }
-    if (allSongs || song.postId === detailId) songs.push(song);
+    const extra = await directory(client, head, [...missing]);
+    for (const r of rows) {
+      const c = communities.get(r.community_id) ?? extra.get(r.community_id);
+      if (!c) continue;
+      let validated;
+      try { validated = candidate(r, c, head); } catch { continue; }
+      if (!validated) continue;
+      const { song, credit } = validated;
+      if (song.openDraw) {
+        c.openDrawCount = (c.openDrawCount ?? 0) + 1;
+        c.countDeadlineMs = Math.min(c.countDeadlineMs!, song.openDraw.deadlineMs);
+        if (c.openDrawCount > 200) overflow.add(c.communityId);
+      }
+      if (requested && !requested.has(song.communityId + song.postId)) continue;
+      if (songs.length >= maxMembers) throw new Capacity();
+      communities.set(c.communityId, c);
+      if (credit) credits.set(credit.communityId + credit.authorId, credit);
+      songs.push(song);
+    }
   }
   // A broken complete-set bound invalidates the whole offer set for that community.
   for (const id of overflow) {

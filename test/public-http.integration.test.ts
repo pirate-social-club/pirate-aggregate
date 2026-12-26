@@ -12,7 +12,7 @@ import { deploymentId, parseCommunities, parseCommunity, parseDeployments, parse
   parsePost, parseSongs } from "../packages/public-api/contract.ts";
 import { createReadHandler } from "../packages/public-api/http.ts";
 import { openIsolatedTestDatabase } from "./fixtures/isolated-deployments.ts";
-import { seed, start, north, south, east, west, post, second, block, anchor,
+import { addCatalogRows, seed, start, north, south, east, west, post, second, block, anchor,
   sourceText, lines, author, publisher, generation } from "./fixtures/public-projection.ts";
 
 test("anonymous HTTP reads use the published projection and renewable ordinal windows", async t => {
@@ -53,7 +53,7 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     assert.equal((await pool.query("SELECT * FROM " + relation)).rowCount, 0);
   }
   const restricted = (role: string) => new pg.Pool({
-    connectionString: process.env.DATABASE_URL, options: `-c search_path=${db.schemaName} -c role=${role}`,
+    max: 1, connectionString: process.env.DATABASE_URL, options: `-c search_path=${db.schemaName} -c role=${role}`,
   });
   const reader = restricted("aggregate_reader"), writer = restricted("aggregate_snapshot_writer");
   t.after(async () => { await Promise.all([reader.end(), writer.end()]); });
@@ -92,7 +92,7 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     assert.equal(res.headers.get("set-cookie"), null);
     if (method === "HEAD" || status === 204) {
       assert.equal(raw, "");
-      return null;
+      return res.headers;
     }
     const data = JSON.parse(raw);
     if (status >= 400) {
@@ -134,6 +134,8 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     await fetchPath("/posts/" + west + "/" + post,404,"HEAD");
     assert.deepEqual((await health()).communityCounts, { fresh: 2, stale: 1, bare: 1 });
     for (const [internal, coarse] of [["deployment_pin_mismatch","pins"],["dual_source_header_mismatch","history"],
+      ["recovery_resume:history_source_unavailable","history"],["recovery_resume:dual_source_log_mismatch","history"],
+      ["directory_code_before_start","pins"],["posts_code_before_start","pins"],
       ["chain_reorg_detected","reconciliation"],["sensitive diagnostics","other"]]) {
       await pool.query("UPDATE deployments SET freeze_reason=$1",[internal]);
       const h = await health();
@@ -146,6 +148,58 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp(1)");
     assert.equal((await health()).freezeReason, "freshness");
     await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)",[start/1000]);
+  });
+
+  await t.test("pool and checked-out connection errors stay private and subsequent requests recover", async () => {
+    const fault = new Error("synthetic private database details");
+    for (const connection of [reader, writer]) {
+      const idle = await connection.connect();
+      idle.release();
+      connection.emit("error", fault, idle);
+      connection.once("acquire", client => {
+        // Let the pool remove the idle listener before simulating a disconnect.
+        queueMicrotask(() => client.emit("error", fault));
+      });
+      const response = await fetchPath("/songs",503);
+      assert.ok(!JSON.stringify(response).includes(fault.message));
+    }
+    assert.equal((await health()).frozen, false);
+  });
+
+  await t.test("first HEAD and OPTIONS do not allocate, and repeated GETs share only membership", async () => {
+    const slots = async () => (await pool.query("SELECT slot FROM feed_snapshots")).rowCount;
+    assert.equal(await slots(), 0);
+    const head = await fetchPath("/songs?limit=1",200,"HEAD");
+    await fetchPath("/communities",200,"HEAD");
+    await fetchPath("/songs",204,"OPTIONS");
+    await fetchPath("/communities",204,"OPTIONS");
+    assert.equal(await slots(), 0);
+    const first = await page();
+    assert.equal(head.get("content-length"), String(Buffer.byteLength(JSON.stringify(first))));
+    assert.equal(head.get("x-pirate-evaluated-at"), String(now));
+    assert.equal(head.get("x-pirate-snapshot-block"), String(block));
+    assert.equal(head.get("x-pirate-deadline-ms"), String(first.snapshot.deadlineMs));
+    for (let i = 0; i < 257; i++) assert.equal((await page()).pageCursor, first.pageCursor);
+    const cursor = "&cursor=" + first.pageCursor;
+    for (const method of ["HEAD","OPTIONS"]) {
+      await fetchPath("/songs?limit=1" + cursor,method === "HEAD" ? 200 : 204,method);
+      await fetchPath("/songs?limit=2" + cursor,409,method);
+    }
+    assert.equal(await slots(), 1);
+    await pool.query("UPDATE community_post_overlays SET title_override='Updated' WHERE community_id=$1",[north]);
+    const changed = await page();
+    assert.equal(changed.pageCursor, first.pageCursor);
+    assert.equal(changed.items[0].titleOverride, "Updated");
+    await pool.query("UPDATE community_post_overlays SET title_override=NULL,withdrawn=true WHERE community_id=$1",[north]);
+    const removed = await page();
+    assert.notEqual(removed.pageCursor, first.pageCursor);
+    assert.equal(removed.items[0].communityId, south);
+    assert.equal(await slots(), 2);
+    await pool.query("UPDATE community_post_overlays SET withdrawn=false WHERE community_id=$1",[north]);
+    assert.equal((await page()).pageCursor, first.pageCursor);
+    await pool.query("UPDATE deployments SET projection_version=projection_version+1");
+    assert.notEqual((await page()).pageCursor, first.pageCursor);
+    assert.deepEqual(await page(first.pageCursor), first);
   });
 
   await t.test("stale Web2, independent proofs, scoped credits and exact off-page counts", async () => {
@@ -189,6 +243,90 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     assert.equal(waiting.openDraw, null);
     assert.equal((await community()).openDrawCount, 1);
     await pool.query("UPDATE community_post_overlays SET catalog_state='published'");
+  });
+
+  await t.test("corrupt historical configuration revokes only its own grants", async () => {
+    const first = await page();
+    await pool.query(`INSERT INTO config_revisions
+      (deployment_id,community_id,config_revision,block_number,block_hash,tx_hash,tx_index,log_index,
+       publisher,controller,manifest_uri,manifest_sha256,raw_manifest_bytes,validation_state)
+      SELECT deployment_id,community_id,2,block_number,block_hash,tx_hash,tx_index,log_index+1,
+        publisher,controller,manifest_uri,manifest_sha256,raw_manifest_bytes,validation_state
+      FROM config_revisions WHERE community_id=$1`, [north]);
+    await pool.query("UPDATE communities SET config_revision=2 WHERE community_id=$1",[north]);
+    await pool.query("UPDATE community_discovery_state SET bound_config_rev=2 WHERE community_id=$1",[north]);
+    assert.equal((await community()).discoveryFresh, true);
+    for (const bytes of [Buffer.alloc(0), Buffer.from("[]")]) {
+      await pool.query("UPDATE config_revisions SET raw_manifest_bytes=$1 WHERE community_id=$2 AND config_revision=1",
+        [bytes,north]);
+      const bare = await community();
+      assert.equal(bare.policyState, "pending");
+      assert.equal(bare.communityUrl, null);
+      assert.equal(bare.openDrawCount, null);
+      assert.equal((await page(first.pageCursor)).items.length, 0);
+      await fetchPath(detailPath,404);
+      assert.deepEqual((await songs()).communities.map(c => c.communityId), [south]);
+      assert.deepEqual((await health()).communityCounts, { fresh: 1, stale: 1, bare: 2 });
+    }
+    await pool.query("UPDATE config_revisions SET raw_manifest_bytes=$1 WHERE community_id=$2",[Buffer.from("{}"),north]);
+    assert.equal((await page(first.pageCursor)).items.length, 1);
+    await pool.query("UPDATE communities SET config_revision=1 WHERE community_id=$1",[north]);
+    await pool.query("UPDATE community_discovery_state SET bound_config_rev=1 WHERE community_id=$1",[north]);
+    await pool.query("DELETE FROM config_revisions WHERE community_id=$1 AND config_revision=2",[north]);
+  });
+
+  await t.test("a new generation cannot advertise retained pictures", async () => {
+    await pool.query(`UPDATE community_discovery_state SET display_json=display_json ||
+      '{"avatarUrl":"/api/public/community/avatar.jpg","coverUrl":"/api/public/community/cover.jpg"}'::jsonb
+      WHERE community_id=$1`,[north]);
+    for (const role of ["community_avatar","community_cover"]) {
+      const hash = sha256Hex(role);
+      await pool.query("INSERT INTO blob_objects(storage_key,sha256,media_type,byte_length,storage_path) VALUES($1,$1,'image/jpeg',42,'fixture')",[hash]);
+      await pool.query(`INSERT INTO blob_refs(deployment_id,community_id,owner_kind,owner_id,owner_rev,sha256,storage_key)
+        VALUES($1,$2,$3,$2,1,$4,$4)`,[deploymentId,north,role,hash]);
+    }
+    const rotated = "f41372b3-68bb-4a97-b936-c004f576c8ed";
+    for (const next of [rotated,generation]) {
+      await pool.query("UPDATE community_discovery_state SET generation=$1 WHERE community_id=$2",[next,north]);
+      for (const table of ["community_post_overlays","community_open_draws","community_authors"]) {
+        await pool.query("UPDATE "+table+" SET bound_generation=$1 WHERE community_id=$2",[next,north]);
+      }
+      for (const c of [await community(), (await page()).communities[0]]) {
+        assert.ok(c.discoveryFresh && c.display);
+        assert.equal(c.display.avatar, null);
+        assert.equal(c.display.cover, null);
+      }
+    }
+  });
+
+  await t.test("a one-song renewal reads its pair and off-page draw even after capture capacity is exceeded", async sub => {
+    const first = await page();
+    const clean = await addCatalogRows(pool, 4097);
+    sub.after(clean);
+    const before = (await pool.query("SELECT slot FROM feed_snapshots")).rowCount;
+    await fetchPath("/songs?limit=1",429);
+    assert.equal((await pool.query("SELECT slot FROM feed_snapshots")).rowCount, before);
+
+    // Observe results from the real restricted client without replacing its queries.
+    const client = await reader.connect();
+    const query = sub.mock.method(client, "query");
+    client.release();
+    async function projectionRows() {
+      const rows: {community_id: string; post_id?: string}[] = [];
+      for (const call of query.mock.calls) {
+        const result: unknown = await call.result;
+        if (!result || typeof result !== "object" || !("rows" in result) || !Array.isArray(result.rows)) continue;
+        for (const row of result.rows) {
+          if ("policy_ok" in row || "chain_latest_rev" in row) rows.push(row);
+        }
+      }
+      return rows.map(r => [r.community_id, r.post_id]);
+    }
+    await fetchPath("/songs?limit=2&cursor=" + first.pageCursor,409);
+    assert.deepEqual(await projectionRows(), []);
+    const renewed = await page(first.pageCursor, first.snapshotExpiresAtMs);
+    assert.deepEqual(renewed, first);
+    assert.deepEqual(await projectionRows(), [[north,undefined],[north,post],[north,second]]);
   });
 
   await t.test("holds, moderation, policy, tombstones and binding loss reauthorize the same window", async () => {
@@ -278,11 +416,17 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
       FROM post_revisions r WHERE r.community_id=o.community_id AND r.post_id=o.post_id AND r.revision=1`);
     assert.equal((await detail()).recoveryState, "recovered");
     await publish(north,post,4,3,{ revision: 1 });
-    assert.equal((await detail()).lyrics, null);
+    const edited = await detail();
+    assert.equal(edited.displayedRevision, "3");
+    assert.equal(edited.lyrics, sourceText);
     await publish(north,post,4,4,{ sourceSha256: anchor });
     assert.equal((await detail()).lyrics, null);
-    let revision = 5;
+    await publish(north,post,4,5,{},true);
+    assert.equal((await detail()).lyrics, null);
+    let revision = 6;
     for (const invalid of [
+      { revision: 0 },
+      { revision: 0.5 },
       { authorId: author },
       { language: "invalid!" },
       { lines: [lines[0]] },
@@ -317,6 +461,12 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     await fetchPath(detailPath,503);
     now = sent;
     const closed = await detail();
+    const same = await page();
+    assert.equal(same.pageCursor, first.pageCursor);
+    assert.equal(same.snapshotExpiresAtMs, first.snapshotExpiresAtMs);
+    assert.equal(same.snapshot.evaluatedAtMs, now);
+    assert.equal(same.items[0].openDraw, null);
+    assert.equal(same.items[0].authorId, null);
     assert.equal(closed.openDraw, null);
     assert.ok(closed.karaokeUrl && closed.deadlineMs > now);
     const advanced = sha256Hex("advanced");
@@ -345,15 +495,30 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)",[now/1000]);
     await fetchPath("/songs?limit=1&cursor="+current.pageCursor,409);
     const before = (await pool.query("SELECT * FROM feed_snapshots")).rowCount!;
-    await page();
+    const empty = await page();
     const after = (await pool.query("SELECT * FROM feed_snapshots")).rowCount!;
     assert.equal(after, before-Math.min(8,before)+1);
+    now = sent = empty.snapshotExpiresAtMs - 59999;
+    await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1::numeric/1000)",[now]);
+    assert.notEqual((await page()).pageCursor, empty.pageCursor);
+    assert.equal((await page(empty.pageCursor)).snapshotExpiresAtMs, empty.snapshotExpiresAtMs);
+
+    // Start with free slots and exhaust only shared capacity using distinct filters.
+    await pool.query("DELETE FROM feed_snapshots");
+    for (let i = 0; i < 224; i++) await fetchPath("/songs?community=" + sha256Hex("filter-" + i));
+    assert.equal((await pool.query("SELECT slot FROM feed_snapshots WHERE slot<=32")).rowCount, 0);
+    await fetchPath("/songs?community=" + north,429);
+    await fetchPath("/communities?limit=1",429);
+    await fetchPath("/songs");
+    await fetchPath("/communities");
+    assert.equal((await pool.query("SELECT slot FROM feed_snapshots WHERE slot<=32")).rowCount, 2);
     await pool.query(`INSERT INTO feed_snapshots
        (snapshot_id,deployment_id,endpoint,filters_hash,block_hash,projection_version,reconciliation_version,
-        created_at_ms,expires_at_ms,member_count,slot)
-      SELECT gen_random_uuid(),$1,'songs',$2,$2,1,1,$3,$4,0,n FROM generate_series(1,256) AS slots(n)
+        created_at_ms,expires_at_ms,member_count,members_hash,slot)
+      SELECT gen_random_uuid(),$1,'songs',$2,$2,1,1,$3,$4,0,$2,n FROM generate_series(1,256) AS slots(n)
       WHERE NOT EXISTS (SELECT FROM feed_snapshots WHERE slot=n)`,[deploymentId,advanced,now,now+300000]);
-    await pool.query("UPDATE feed_snapshots SET created_at_ms=$1,expires_at_ms=$2",[now,now+300000]);
+    await fetchPath("/communities");
+    await pool.query("UPDATE deployments SET projection_version=projection_version+1");
     await fetchPath("/communities",429);
     assert.equal((await pool.query("SELECT slot FROM feed_snapshots")).rowCount, 256);
     now = sent = now-1;
