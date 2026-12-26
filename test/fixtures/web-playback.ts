@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import type { Page } from "playwright";
+import type { Locator, Page } from "playwright";
+import { withTransaction } from "../../packages/db/store.ts";
 import { deploymentId, parsePost, parseSongs } from "../../packages/public-api/contract.ts";
-import { north, post } from "./public-projection.ts";
+import { north, post, second, south } from "./public-projection.ts";
 import { sourceText, title } from "./web-catalog.ts";
 import { gateReads } from "./web-checks.ts";
 import { browserJson, type Site } from "./web-site.ts";
@@ -79,6 +80,126 @@ export async function checkRenewals(site: Site, clock: () => number, scenario: S
       assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused && !a.ended));
     } finally {
       await audio.dispose();
+    }
+  });
+
+  await scenario("player renewal replaces verified artwork at the same URL while browsing Communities", async page => {
+    await refreshGrants(site, clock());
+    // The host-change case rotated the first community's picture binding.
+    // Use two current JPEGs from the same unchanged community instead.
+    const { rows } = await pool.query(`SELECT r.owner_id, r.owner_rev, r.sha256, o.item_expires_at_ms
+      FROM public_media_refs r JOIN community_post_overlays o
+        ON o.deployment_id=r.deployment_id AND o.community_id=r.community_id AND o.post_id=r.owner_id
+        AND o.chain_revision=r.owner_rev AND o.manifest_sha256=r.picture_manifest AND o.artwork_sha256=r.sha256
+      WHERE r.deployment_id=$1 AND r.community_id=$2 AND r.owner_kind='artwork'
+        AND r.media_type='image/jpeg' AND r.owner_id IN ($3,$4)`, [deploymentId, south, post, second]);
+    assert.equal(rows.length, 2);
+    const original = rows.find(r => r.owner_id === post);
+    const replacement = rows.find(r => r.owner_id === second);
+    assert.ok(original && replacement && original.sha256 !== replacement.sha256);
+
+    // Keep the target's own revision, manifest, binding and proof generation.
+    // Commit the verified bytes reference and overlay together so there is
+    // never a read with a missing artwork link, including during restoration.
+    const bind = (digest: string, until: number | null) => withTransaction(pool, async client => {
+      const ref = await client.query(`UPDATE blob_refs SET sha256=$1, storage_key=$1
+        WHERE deployment_id=$2 AND community_id=$3 AND owner_kind='artwork' AND owner_id=$4 AND owner_rev=$5`,
+        [digest, deploymentId, south, post, original.owner_rev]);
+      assert.equal(ref.rowCount, 1);
+      const card = await client.query(`UPDATE community_post_overlays SET artwork_sha256=$1, item_expires_at_ms=$2
+        WHERE deployment_id=$3 AND community_id=$4 AND post_id=$5 AND chain_revision=$6`,
+        [digest, until, deploymentId, south, post, original.owner_rev]);
+      assert.equal(card.rowCount, 1);
+    });
+
+    const url = api + base + "/posts/" + south + "/" + post;
+    const initial = clock() + 7000;
+    const player = page.getByTestId("player");
+    const target = page.getByTestId("song").filter({ hasText: "Static in Bloom" });
+    const donor = page.getByTestId("song").filter({ hasText: "After the Last Train" });
+    async function pixels(container: Locator) {
+      const image = container.locator(".art:not(.avatar) img");
+      await image.waitFor();
+      const handle = await image.elementHandle();
+      await page.waitForFunction(node => node instanceof HTMLImageElement && node.complete && node.naturalWidth > 0, handle);
+      return handle.evaluate(node => {
+        const picture = node as HTMLImageElement;
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 12;
+        canvas.getContext("2d")!.drawImage(picture, 0, 0, 12, 12);
+        return canvas.toDataURL();
+      });
+    }
+    let checks = 0;
+    const pictures: { url: string; tag: string; deadline: number; checks: number }[] = [];
+    page.on("response", response => {
+      if (response.url() === url) checks++;
+      if (response.url().startsWith(url + "/r/") && response.status() === 200 &&
+          response.headers()["content-type"] === "image/jpeg") {
+        const headers = response.headers();
+        pictures.push({ url: response.url(), tag: headers.etag, deadline: Number(headers["x-pirate-deadline-ms"]), checks });
+      }
+    });
+
+    try {
+      await bind(original.sha256, initial);
+      await page.goto(web);
+      // Delay only the renewing post until the switch is committed. Image
+      // loads must reach the service whether the player uses fetch or img.
+      const gate = await page.evaluateHandle(url => {
+        const send = window.fetch.bind(window);
+        const swapped = Promise.withResolvers<void>();
+        let first = true;
+        window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+          if ((input instanceof Request ? input.url : String(input)) === url) {
+            if (!first) await swapped.promise;
+            first = false;
+            window.observedJson.delete(url);
+          }
+          return send(input, init);
+        };
+        return swapped;
+      }, url);
+      const expected = await pixels(donor);
+      const [response] = await Promise.all([page.waitForResponse(url), target.getByTestId("play").click()]);
+      const before = parsePost(await browserJson(page, response), {
+        deploymentId, communityId: south, postId: post, nowMs: Number(response.headers()["x-pirate-evaluated-at"]),
+      });
+      assert.ok(before.item.kind === "song" && before.item.artworkUrl && before.item.mediaUrl);
+      assert.equal(before.item.deadlineMs, initial);
+      const artwork = api + before.item.artworkUrl;
+      await page.waitForFunction(() => window.playedMedia && !window.playedMedia.paused &&
+        window.playedMedia.currentTime > 0.35);
+      const audio = await page.evaluateHandle(() => window.playedMedia!);
+      const old = await pixels(player);
+      assert.notEqual(old, expected);
+      assert.ok(pictures.some(p => p.url === artwork && p.tag === '"' + original.sha256 + '"' && p.deadline === initial));
+      await page.getByRole("link", { name: "Communities", exact: true }).click();
+      await page.getByTestId("community").first().waitFor();
+      await bind(replacement.sha256, null);
+      assert.equal(checks, 1);
+      const [renewed] = await Promise.all([page.waitForResponse(url), gate.evaluate(g => g.resolve())]);
+      const after = parsePost(await browserJson(page, renewed), {
+        deploymentId, communityId: south, postId: post, nowMs: Number(renewed.headers()["x-pirate-evaluated-at"]),
+        minEvaluatedAtMs: before.snapshot.evaluatedAtMs,
+      });
+      assert.ok(after.snapshot.evaluatedAtMs < initial);
+      assert.ok(after.item.kind === "song" && after.item.deadlineMs > initial + 10000);
+      assert.equal(after.item.displayedRevision, before.item.displayedRevision);
+      assert.equal(after.item.manifestSha256, before.item.manifestSha256);
+      assert.equal(after.item.artworkUrl, before.item.artworkUrl);
+      assert.equal(after.item.mediaUrl, before.item.mediaUrl);
+      const position = await audio.evaluate(a => a.currentTime);
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, initial - clock() + 350)));
+      assert.ok(pictures.some(p => p.checks === 2 && p.url === artwork &&
+        p.tag === '"' + replacement.sha256 + '"' && p.deadline > initial));
+      assert.equal(await pixels(player), expected);
+      assert.ok(await audio.evaluate((a, at) => a === window.playedMedia && !a.paused && a.currentTime > at, position));
+      assert.equal(checks, 2);
+      assert.equal(new URL(page.url()).hash, "#/communities");
+      await audio.dispose();
+    } finally {
+      await bind(original.sha256, original.item_expires_at_ms);
     }
   });
 

@@ -144,14 +144,14 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     // Keep the old artwork and labels separate until adopt can update the DOM.
     const item = structuredClone(current);
     if (!limitTrack(item, time, until)) return stop();
-    adopt(item, time, "list");
+    adopt(item, time, "limit");
   }
 
-  function adopt(item: Track, time: number, source: "player" | "list" | "post" = "player") {
+  function adopt(item: Track, time: number, source: "player" | "list" | "post" | "limit" = "player") {
     const fromPage = source !== "player";
     // Only a post check started after a shorter grant can lift its cap.
     if (current && fromPage && item.song.deadlineMs < current.song.deadlineMs) capped = request;
-    if (current && (source === "list" || (!fromPage && request && request === capped))) {
+    if (current && (source === "list" || source === "limit" || (!fromPage && request && request === capped))) {
       item.song = { ...item.song, deadlineMs: Math.min(item.song.deadlineMs, current.song.deadlineMs) };
     }
     const s = item.song;
@@ -159,7 +159,10 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
       stop("This recording is no longer available.");
       return;
     }
-    if (current?.song.artworkUrl !== s.artworkUrl) {
+    // The artwork URL pins the recording, but the approved picture may
+    // change within that edition. Drop old pixels on each new grant and
+    // load the no-store picture again without touching the audio element.
+    if (source !== "limit" || current?.song.artworkUrl !== s.artworkUrl) {
       label.replaceChildren(art(s.postId, s.artworkUrl), info);
     }
     current = structuredClone(item);
