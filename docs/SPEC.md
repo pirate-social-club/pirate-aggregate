@@ -1,9 +1,8 @@
-# Pirate Aggregate Site Specification (v1 Draft, Revision 4)
+# Pirate Aggregate Site Specification (v1, Revision 4)
 
-Status: Phase 0 specification draft, revised to address all 4 remaining items in `SPEC-SIGNOFF-R3.md` (following `SPEC-REVIEW.md` and `SPEC-SIGNOFF.md`). Ready for final Revision 4 sign-off before Phase 1 coding.
-Baseline reference: `pirate-operators` at `origin/main` `5f686caf7f87669ad3b0fda1333cd3aa5b2b32f9` (batch 30, launch candidate).
-Companion documents: `astra-review.md`, `PLAN.md`, and `SPEC-REVIEW.md` in this same scratch directory.
-No product code, branch, repository, server, or chain state was modified to produce this document.
+Phase 1 clarifies the aggregate public responses in section 7. The frozen community protocol and schema are unchanged.
+
+The community baseline is `pirate-operators` at `5f686caf7f87669ad3b0fda1333cd3aa5b2b32f9` (batch 30). Section 11 lists the separate checks required before public traffic.
 
 ## 1. Scope, non-goals, and rollout governance
 
@@ -842,9 +841,15 @@ Base path: `https://<aggregate-https-origin>/v1`.
 All endpoints are anonymous `GET`, `HEAD`, or `OPTIONS` (unauthenticated preflight for `If-Range` and standard range headers). No cookies, no `Authorization`, no `Access-Control-Allow-Credentials`.
 CORS on `/v1/*` including partial, conditional, preflight, and error responses: `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`, `Access-Control-Allow-Headers: Range, If-Range`, `Access-Control-Expose-Headers: Content-Range, Accept-Ranges, ETag, X-Pirate-Snapshot-Block, X-Pirate-Evaluated-At, X-Pirate-Deadline-Ms`. `Cache-Control: no-store`.
 
-### 7.1 Shared response envelope, item schemas, pagination, and errors
+### 7.1 Public JSON and scope
 
-Every list endpoint (`communities`, `feed`, `songs`) uses this shared envelope (values below are synthetic):
+This slice provides TypeScript wire types and readers in `packages/public-api/contract.ts` and synthetic examples in `test/public-api-fixtures.ts`. It implements no HTTP handlers, snapshot writer, media server, client or HTML renderer. The routes below specify their future behavior. The readers accept decoded JSON values and throw on invalid responses. The HTTP layer must bound bytes before decoding, reject invalid UTF-8 and duplicate keys, and ensure it is reading the configured aggregate origin. The client never treats JSON from a community as aggregate authority.
+
+Only `GET /v1/deployments` spans deployments. Its sole field `deployments` is an ordered array of the two section 3 entries projected to `deploymentId`, `chainId`, `isTestnet`, `networkLabel` and `enabled`. The second is a disabled reservation. Never route to it. All other successful JSON responses carry exactly `deploymentId: "megaeth-6343-v1"`, `chainId: 6343`, `isTestnet: true` as their scope. Pass the requested deployment, route IDs, applied filters, limit and cursor to the appropriate reader. Discard late responses after a route or deployment change.
+
+`GET /v1/<deploymentId>/health` adds `servedBlock`, `servedBlockHash`, `reconciledBlock`, `scannedBlock`, `blockAgeSeconds`, `watcherAgeSeconds`, `frozen`, `freezeReason` and `communityCounts`. Unavailable heights and ages are null. Served height, hash and age are present together. Preserve served ≤ reconciled ≤ scanned. Report whole seconds rounded down and saturate ages and counts at 2147483647. A missing or expired freshness input, unsafe clock or freeze closes discovery and returns health with `frozen: true` and zero counts. Otherwise `frozen: false` requires a null reason. Count eligible communities once in `fresh`, `stale` or `bare` as defined below. Map pin failures to `pins`, unavailable or disagreeing sources to `history`, reorgs and recovery to `reconciliation`, stale heads or watchers to `freshness` and unknown failures to `other`. Never echo internal reasons, endpoints, logs or per-community diagnostics.
+
+All positive list and detail responses add `snapshot`. This synthetic example is an empty first page of the community directory.
 
 ```json
 {
@@ -858,37 +863,65 @@ Every list endpoint (`communities`, `feed`, `songs`) uses this shared envelope (
     "evaluatedAtMs": 1766660405000,
     "deadlineMs": 1766660430000
   },
+  "pageCursor": "synthetic_directory_1",
+  "snapshotExpiresAtMs": 1766660705000,
   "items": [],
   "nextCursor": null,
   "hasMore": false
 }
 ```
 
-Pagination applies uniformly across `communities` (`limit` 1..100, default 50, ordered deterministically by `community_id ASC`), `feed` (`limit` 1..50, default 30), and `songs` (`limit` 1..50, default 30). `nextCursor` is `null` when `hasMore === false`. Cursors are opaque server-side IDs backed by `feed_snapshots` (written by the dedicated snapshot-writer role) bound to `(deploymentId, endpoint, filters_hash, block_hash, projection_version, ordinal, expires_at_ms)`. Positive membership stays frozen to `feed_snapshots` (community ordinals carry `item_kind = 'community'` with null post/edition/timestamp fields; chain items store `(displayed_rev, manifest_sha256)`; Live items store `live_version`); removals filter out immediately; replaced revisions or changed `live_version` suppress until restart; empty filtered pages advance cleanly until `hasMore === false`; expired or reorged cursors return `409 cursor_invalidated`.
+All keys are required, including nullable fields. Reject unknown keys. Heights and revisions are canonical unsigned decimal uint64 strings without leading zeroes. Revisions start at one. IDs, song keys, digests, block hashes and `liveVersion` are lowercase 0x-prefixed 32-byte hex strings. Digests and block hashes are nonzero. Timestamps are positive safe integers in Unix milliseconds except `blockTimestampSec` in seconds. Booleans are JSON booleans. Text excludes NUL and lone surrogates. Lengths count UTF-16 code units unless specified otherwise.
 
-Discriminated item shapes (bare directory entries set `display: null, features: null, openDrawCount: null`):
+`snapshot` describes the current served head and evaluation, including on renewal. Evaluate section 6 once against a consistent read and trusted clock, rechecking deadlines before sending. Its `deadlineMs` bounds the deployment by safe head and watcher freshness. It can never exceed `evaluatedAtMs + 30000`. Each community carries the earlier deadline for all displayed proof badges and, when fresh, its discovery grant. Each item carries its own deadline capped by that community, its exact grant and all dependencies including backing song or Live retention. An author credit, count or draw can expire earlier. Never extend a grant because another deadline is later.
 
-- `community`: `{ kind: "community", communityId, policyState, proofs: { web2: boolean, hns: boolean }, httpsVerified: boolean, discoveryFresh: boolean, display: object | null, features: object | null, openDrawCount: number | null, deadlineMs: number }`.
-- `song`: `{ kind: "song", communityId, postId, songKey, authorId, chainRevision, displayedRevision, recoveryState, manifestSha256, originalTitle, titleOverride, artistOverride, language, catalogState, activities, mediaUrl, artworkUrl, openDraw: object | null, sortTsMs, deadlineMs }`.
-- `video`: `{ kind: "video", communityId, postId, authorId, chainRevision, displayedRevision, recoveryState, manifestSha256, backingSongPostId, backingSongRev, videoUuid, mediaUrl, sortTsMs, deadlineMs }`.
-- `live`: `{ kind: "live", communityId, postId, slug, title, authorId, state, postPath, interrupted, startedAtMs, endedAtMs, replayUntilMs, replayLostAtMs, replayState, liveVersion, sortTsMs, deadlineMs }`.
+Pass current `nowMs` and the last accepted `minEvaluatedAtMs` on renewal. Reject future or regressing evaluations and any expired permission in the response. At runtime refresh before the earliest visible deadline, account for transit time and fail closed on clock faults, offline failure or resume as in section 6. At equality drop the affected data and links. A credit expiring clears the credit, initials and profile link. Close the author page on profile expiry. A draw or count expiring clears that badge or count. An independently authorized song may keep playing until its own deadline. Renew the player through post detail and stop on withdrawal, edition change or expiry.
 
-Bounded error body (`<= 4 KiB`, `Cache-Control: no-store`): `{ "error": "<coarse_code>", "message": "<safe_summary>", "retryable": <boolean> }`.
+### 7.2 Pages and renewal
 
-Endpoints:
+Every page includes `pageCursor` and `snapshotExpiresAtMs`. The former renews this same ordinal window, including page one. The latter is fixed at snapshot creation plus 300000 ms. `nextCursor` is distinct and non-null exactly when `hasMore` is true. Cursors are opaque server-issued tokens of 16 to 256 ASCII letters, digits, underscores or hyphens. Send the cursor as `cursor` with the same normalized filters and limit. Pass the original `snapshotExpiresAtMs` to the reader on subsequent requests. Discard the old window when replacing a page. Follow the successor even on an empty page.
 
-- `GET /v1/deployments`: top-level exception to the single-deployment envelope; lists active admitted deployments and disabled reservations (no RPC URLs or secrets).
-- `GET /v1/<deploymentId>/health`: always usable even during a freeze; returns `servedBlock`, `servedBlockHash`, `reconciledBlock`, `scannedBlock`, `blockAgeSeconds`, `watcherAgeSeconds`, `frozen`, `freezeReason` (coarse enum), and per-state community counts.
-- `GET /v1/<deploymentId>/communities?limit=50&cursor=<opaque>`: lists currently listed and proof-valid communities (`web2` and/or `hns` proof badges independently), `httpsVerified`, `discoveryFresh`, `policyState`, `display` (null when bare/unavailable/unverified), `features` (null when bare), and freshly gated `openDrawCount` (null when bare).
-- `GET /v1/<deploymentId>/communities/<communityId>`: one community summary and allowed actions. One stale/unhealthy community returns minimal directory-only or `404` without failing cross-community lists.
-- `GET /v1/<deploymentId>/feed?kind=all|song|video|live&community=<id>&limit=30&cursor=<opaque>`: unified total order across chain items (`sort_ts_ms = first_block_ts * 1000`, `source_rank = 0`) and Live (`sort_ts_ms = bounded started_at_ms`, `source_rank = 1`): `sort_ts_ms DESC, source_rank ASC, first_block_number DESC NULLS LAST, first_tx_index DESC NULLS LAST, first_log_index DESC NULLS LAST, kind ASC, community_id ASC, post_id ASC`.
-- `GET /v1/<deploymentId>/songs?community=<id>&limit=30&cursor=<opaque>`: song catalog ordered by first publication (`sort_ts_ms DESC`, edits never reorder songs), with optional gated `openDraw` summary.
-- `GET /v1/<deploymentId>/posts/<communityId>/<postId>`: full detail for one song or video (`chainRevision`, `displayedRevision`, `recoveryState`, `manifestSha256`, `originalTitle`, `titleOverride`, `artistOverride`, escaped lyrics, `activities`, `openDraw`, pre-validated outbound URLs, edition-pinned `mediaUrl`/`artworkUrl`, `deadlineMs`).
-- `GET /v1/<deploymentId>/live/<communityId>/<postId>`: fresh single Live card lookup so handoff checks never depend on a stale feed snapshot.
+The narrow snapshot writer binds each token to deployment, endpoint, normalized filter hash including scope and limit, captured canonical block hash, captured projection version, reconciliation version, starting ordinal and expiry. The server PR must migrate `feed_snapshots` to store `reconciliation_version` and invalidate old snapshots without it. Ordinary safe-head advances and later projection versions leave the captured membership valid. A lost canonical anchor, reconciliation change, changed binding or expiry returns `409 cursor_invalidated` and requires a restart. Never compare the captured projection to the latest version to decide expiry.
+
+Freeze only positive membership and order. Store community IDs, exact displayed chain revisions and manifest digests, or Live versions in `feed_snapshot_items` as specified in section 5. Scan the original window on each read. Reapply all current gates, holds, removals, bindings, editions and author permissions. Suppress changed editions and Live versions until restart. Do not fill holes with later ordinals or add new members. The five minutes confer no right to display, navigate or fetch media. Cursor expiry alone does not extend or truncate an independently renewed grant.
+
+### 7.3 Communities, scoped credits and items
+
+- `GET /v1/<deploymentId>/communities?limit=50&cursor=<opaque>` returns community items ordered by ascending `communityId`. Limit is 1 to 100, default 50. `GET /v1/<deploymentId>/communities/<communityId>` adds only `item` to scope and snapshot.
+- `GET /v1/<deploymentId>/feed?kind=all|song|video|live&community=<id>&limit=30&cursor=<opaque>` returns mixed items. Order by `sort_ts_ms DESC, source_rank ASC, first_block_number DESC NULLS LAST, first_tx_index DESC NULLS LAST, first_log_index DESC NULLS LAST, kind ASC, community_id ASC, post_id ASC`. Chain items rank 0 and use first publication seconds times 1000. Live ranks 1 and uses `startedAtMs`.
+- `GET /v1/<deploymentId>/songs?community=<id>&limit=30&cursor=<opaque>` uses the same order restricted to songs. Edits never reorder songs. Feed and songs allow optional community filters and default to all eligible communities.
+- `GET /v1/<deploymentId>/posts/<communityId>/<postId>` and `GET /v1/<deploymentId>/live/<communityId>/<postId>` return one `item` of the requested scope. Only post detail for a song adds `lyrics`, nullable plain text up to 1048576 units from verified lyrics. Escape once at rendering.
+- `GET /v1/<deploymentId>/authors/<communityId>/<authorId>?limit=30&cursor=<opaque>` returns the mixed page restricted to that exact scoped credit, plus a single fresh `community` and `author` even when empty. The author adds nullable `bio` up to 2000 Unicode code points. Require current permission and generation for the profile and each post on every page. Return 404 when the profile is unavailable. Feed, songs and author pages take limits 1 to 50, default 30.
+
+Feed, songs, post detail and Live detail add `communities` and `authors` arrays containing exactly one record per referenced community or scoped credit, with no extras. Join by deployment and community, then author ID within that community. A credit contains `communityId`, `authorId`, nullable `displayName` up to 80 Unicode code points, `authorUrl` and `deadlineMs`. Require the current generation, permission, discovery grant and independent author expiry. Use null `authorId` on an otherwise eligible item when no current public credit exists. Use initials from the current display name or a neutral placeholder. Never load author images. Use the song's artist override, else the current scoped credit, else a neutral label.
+
+A community has `kind: "community"`, `communityId`, `policyState`, `proofs` with independent `web2` and `hns` flags, `httpsVerified`, `discoveryFresh`, `canonicalOrigin`, `communityUrl`, `display`, `features`, `openDrawCount`, `countDeadlineMs` and `deadlineMs`. Require listing and a surviving proof. Exclude invalid policy. Pending policy and HNS alone are bare. Only policy `ok` with current Web2 sets `httpsVerified`. That proof can survive stale discovery. Stale and bare entries have `discoveryFresh: false` and null origin, URL, display, features, count and count deadline. Never publish an action on either. One unavailable community does not fail other communities.
+
+Fresh entries require both HTTPS authority and current bound discovery. Use section 4 display `name`, `description`, `lang` (up to 64 units) and `dir`, plus nullable `avatar` and `cover` pairs of `sha256` and `url`. Cap name at 120 and description at 500 units. Omit raw report and image URLs. Features are exactly the six boolean flags `study`, `karaoke`, `dance`, `rewards`, `videos` and `live`. Count only currently eligible distinct open draws (0 to 200). Bound `countDeadlineMs` by the community and every counted draw, including cutoffs of offers outside this page.
+
+All feed items carry `kind`, `communityId`, `postId`, nullable `authorId`, `sortTsMs` and `deadlineMs`. Chain items add `chainRevision`, `displayedRevision`, `recoveryState`, `manifestSha256` and nullable `mediaUrl`. Suppressed media and artwork URLs are null. Use the displayed edition throughout. Section 6 remains authoritative for all database, proof, moderation, rating, derivative and byte verification checks. Readers can check wire consistency only.
+
+- A `song` adds `songKey`, `rating: "general"`, `originalTitle`, nullable `titleOverride` and `artistOverride`, `language`, `catalogState`, `activities`, nullable `artworkUrl` and `openDraw`, `songUrl` and nullable `karaokeUrl`, `studyUrl` and `danceUrl`. Use the override before the original title. Titles and overrides take up to 200 units and song language up to 35. Recovery is `ok` at the latest revision and `recovered` only below it. Activities are the three section 4 flags, all false for listen-only `waiting`. Only `published` can expose practice. Recompute the song key with section 3's Posts address.
+- A non-null `openDraw` is the exact section 4 public Karaoke summary for this displayed song plus `deadlineMs` and `rewardPillUrl`. Apply all section 6 gates and cap by the song, grant and cutoff. Require `quicknet-6343`, practice only and the identical Karaoke destination. Show only section 8 copy and closing time. No other offer, participant or payment data is public.
+- A `video` adds `backingSongPostId`, `backingSongRev`, `backingSongManifestSha256`, `backingSongTitle`, `videoUuid` and `videoUrl`. Use the effective title of the exact eligible backing edition. Both video revisions must be one with recovery `ok`. Recompute the video ID from the lowercase UUID and community.
+- A `live` item adds `slug`, `title`, `state`, `postPath`, `interrupted`, `startedAtMs`, nullable `endedAtMs`, `replayUntilMs`, `replayLostAtMs`, `replayState`, plus `liveVersion` and `liveUrl`. Apply section 4 slug and path rules and cap title at 200 units. Live has no end time. Ended requires an end time and a retention bound. Only null, preparing or available replay state can appear. Apply both retention deadlines when present. There is no inline Live media.
+
+### 7.4 Links, media and HTML
+
+The service supplies the exact action URLs from section 8 using only the currently verified canonical HTTPS origin. Reject other destinations, credentials, custom ports, inherited query data and fragments. Immediately before any handoff fetch and validate the relevant community, post, author or Live detail again. Recheck scope, edition or Live version, action, host and deadlines, including draw cutoff. Discard a vanished or changed target. Show the new host and require another deliberate action if the host changed. Never navigate from cached list data alone.
+
+All media and picture paths are root-relative to the configured aggregate API origin. Apply the same current authorization before returning any bytes, metadata or conditional response.
+
+- `GET|HEAD|OPTIONS /v1/<deploymentId>/communities/<communityId>/<avatar|cover>/<sha256>.jpg` serves only the currently bound verified JPEG matching that role and digest. Require fresh community permission. Return 404 for removed or unavailable images and 409 for superseded editions.
+
 - `GET|HEAD|OPTIONS /v1/<deploymentId>/posts/<communityId>/<postId>/r/<rev>/<manifestSha256>/media`: edition-pinned media endpoint. Checks authorization, active overlay revision/digest equality, and edition match before disclosing size, ETag, or ranges; returns `409 edition_superseded` (or `404` when withdrawn/hidden) if the requested `(rev, manifestSha256)` no longer matches `displayed_rev`. Serves full-object-verified bytes so successive range requests never splice two editions. Supports open-ended (`bytes=N-`), bounded (`bytes=N-M`), and suffix (`bytes=-N`) single ranges; rejects multipart ranges (`416`); returns `Content-Range: bytes */N` on unsatisfiable ranges (`416`), strong content `ETag`, `Accept-Ranges: bytes`, `206` offsets, empty body on `HEAD`, and full authorized `200` on stale `If-Range`.
 - `GET|HEAD|OPTIONS /v1/<deploymentId>/posts/<communityId>/<postId>/r/<rev>/<manifestSha256>/artwork`: edition-pinned gated verified cover image (also verifying `has_artwork = TRUE` and exact `artwork_sha256`), authorized identically to media.
-- `GET /v1/<deploymentId>/authors/<communityId>/<authorId>`: scoped public author credit and visible posts within one community.
-- Canonical HTML share routes (ordinary HTTPS origin only): `/d/<deploymentId>/c/<communityId>/p/<postId>` and `/d/<deploymentId>/c/<communityId>`. Emit context-escaped Open Graph tags using the configured aggregate origin and edition-pinned gated artwork URL; apply expiry independently to HTML and image; return `404`/`410` with generic metadata when hidden/withdrawn.
+
+Canonical HTTPS share routes `/d/<deploymentId>/c/<communityId>/p/<postId>` and `/d/<deploymentId>/c/<communityId>` serve the human page with server-rendered, context-escaped Open Graph tags. Use the configured canonical aggregate origin and absolute URLs for currently authorized edition-pinned artwork. Apply expiry independently to HTML and image. Return 404 or 410 with generic metadata when hidden or withdrawn. Mirror fragments are local navigation only.
+
+### 7.5 Errors
+
+Bounded error body (`<= 4 KiB`, `Cache-Control: no-store`): `{ "error": "<coarse_code>", "message": "<safe_summary>", "retryable": <boolean> }`.
 
 Error precedence: `400` malformed/unknown/mismatched request or ID syntax (never `404`), `503` deployment stale/frozen or unverifiable authority, `409` invalidated/expired cursor or `edition_superseded`, `404` well-formed but unknown/hidden/withdrawn/unapproved item (HTML share routes may use `410` for confirmed withdrawn/hidden items), `416` invalid/unsatisfiable range, `429` rate limit.
 
