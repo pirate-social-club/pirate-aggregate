@@ -4433,13 +4433,56 @@ test("Phase 1 PR #2: Round 3 cold-start deep backfill, start-block invalidation,
   assert.equal(midBackfillRow.scanned_block, "103");
   assert.equal(midBackfillRow.served_block, null, "Deep backfill must keep unproved history out of served_block");
 
-  // A transient fault in normal backfill must not discard the first three batches.
+  // A disagreement before writing a batch must leave the verified prefix intact.
+  const twoBlocks = { maxBlocksPerCycle: 2n, maxAnchorWalkBlocks: 4 };
+  const oneBlock = { ...twoBlocks, maxBlocksPerCycle: 1n };
+  const injectExtraLog = (height: number) => {
+    primary.extraLogsAtBlock.set(BigInt(height), [{
+      ...block98.receipts[0]!.logs[0]!, blockNumber: BigInt(height), blockHash: bh(height), transactionHash: tx("5105"),
+    }]);
+  };
+  injectExtraLog(104);
+  const mismatch = await syncDeploymentCycle(pool, dep, { primary, secondary }, twoBlocks);
+  assert.deepEqual(mismatch, { status: "frozen", freezeReason: "dual_source_log_mismatch" });
+  primary.extraLogsAtBlock.clear();
+  assert.deepEqual(await syncDeploymentCycle(pool, dep, { primary, secondary }, twoBlocks), mismatch);
+
+  // Resuming still requires agreement on the live hash at the stored cursor.
+  const orig103 = secondary.blocks.get(103n)!;
+  secondary.blocks.set(103n, { ...orig103, hash: bh(103, "f") });
+  await assert.rejects(
+    () => reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, oneBlock),
+    (err: unknown) => err instanceof AggregateError && err.code === "dual_source_header_mismatch",
+  );
+  secondary.blocks.set(103n, orig103);
+
+  // No response at 104 is an availability failure, even if the only
+  // remaining archive after a 4444 response has no header either.
+  const orig104 = primary.blocks.get(104n)!;
+  primary.blocks.delete(104n);
+  secondary.blocks.delete(104n);
+  const expectUnavailable = async () => {
+    await assert.rejects(
+      () => reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, twoBlocks),
+      (err: unknown) => err instanceof AggregateError && err.code === "history_source_unavailable",
+    );
+    const cursor = await pool.query(
+      `SELECT scanned_block::text, served_block, freeze_reason FROM deployments WHERE deployment_id = $1`,
+      [dep.deploymentId],
+    );
+    assert.deepEqual(cursor.rows[0], { scanned_block: "103", served_block: null, freeze_reason: "recovery_resume:history_source_unavailable" });
+  };
+  await expectUnavailable();
+  primary.blocks.set(104n, orig104);
+  await expectUnavailable(); // Only one source returned a header.
+  primary.prunedBelowBlock = 105n;
+  await expectUnavailable();
+  primary.prunedBelowBlock = null;
+  secondary.blocks.set(104n, orig104);
   primary.failHeaderAtBlock = 105n;
-  const interrupted = await syncDeploymentCycle(pool, dep, { primary, secondary }, { maxBlocksPerCycle: 2n, maxAnchorWalkBlocks: 4 });
-  assert.equal(interrupted.status, "frozen");
-  assert.equal(interrupted.freezeReason, "history_source_unavailable");
+  await expectUnavailable();
   primary.failHeaderAtBlock = null;
-  const resumed = await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, { maxBlocksPerCycle: 1n, maxAnchorWalkBlocks: 4 });
+  const resumed = await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, oneBlock);
   assert.equal(resumed.scannedBlock, 104n);
   assert.equal(resumed.backfilling, true);
 
@@ -4455,19 +4498,33 @@ test("Phase 1 PR #2: Round 3 cold-start deep backfill, start-block invalidation,
   primary.blocks.set(105n, orig105);
   secondary.blocks.set(105n, orig105);
 
-  // Recover via reopenFrozenDeploymentAfterRecovery across bounded backfill restarts until connected & published!
-  const recStep1 = await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, { maxBlocksPerCycle: 2n, maxAnchorWalkBlocks: 4, maxBackfillCycles: 2 });
+  // Two actual different headers must still fail as a disagreement.
+  secondary.blocks.set(105n, { ...orig105, hash: bh(105, "f") });
+  await assert.rejects(
+    () => reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, twoBlocks),
+    (err: unknown) => err instanceof AggregateError && err.code === "dual_source_header_mismatch",
+  );
+  secondary.blocks.set(105n, orig105);
+
+  injectExtraLog(105);
+  await assert.rejects(
+    () => reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, twoBlocks),
+    (err: unknown) => err instanceof AggregateError && err.code === "dual_source_log_mismatch",
+  );
+  primary.extraLogsAtBlock.clear();
+
+  // None of the rejected batches at 105 should force a replay from 98.
+  const recStep1 = await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, oneBlock);
   assert.equal(recStep1.unfrozen, false);
   assert.equal(recStep1.backfilling, true);
-  assert.equal(recStep1.scannedBlock, 101n);
+  assert.equal(recStep1.scannedBlock, 105n);
 
-  // At 113 only the lower anchor is in reach. Resume the six batches from 101
+  // At 113 only the lower anchor is in reach. Resume the four batches from 105
   // without discarding progress or publishing until both walks fit the bound.
   for (const s of [primary, secondary]) s.addUnconfirmedTip(119n, bh(119), bh(118), 1_766_670_119);
   secondary.safeBlockNumber = 118n;
-  const bounded = { maxBlocksPerCycle: 2n, maxAnchorWalkBlocks: 4 };
   const atBoundary = await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, {
-    ...bounded, maxBackfillCycles: 6,
+    ...twoBlocks, maxBackfillCycles: 4,
   });
   assert.equal(atBoundary.backfilling, true);
   assert.equal(atBoundary.scannedBlock, 113n);
@@ -4476,7 +4533,32 @@ test("Phase 1 PR #2: Round 3 cold-start deep backfill, start-block invalidation,
     `SELECT served_block, freeze_reason FROM deployments WHERE deployment_id = $1`, [dep.deploymentId],
   );
   assert.deepEqual(unpublished.rows[0], { served_block: null, freeze_reason: "recovery_backfilling" });
-  const recFinish = await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, bounded);
+
+  // Lose the lease during validation after committing 114. A new worker
+  // must revalidate from the retained cursor before publishing 115.
+  let validationClock = 1_766_670_200_000;
+  const readForValidation = primary.getDirectoryCommunityState.bind(primary);
+  const validationHeights = new Set<bigint>();
+  primary.getDirectoryCommunityState = async (address, id, height) => {
+    validationHeights.add(height);
+    validationClock += 2_000;
+    return readForValidation(address, id, height);
+  };
+  await assert.rejects(
+    () => reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, {
+      ...oneBlock, clock: () => validationClock, leaseTtlMs: 1_000,
+    }),
+    (err: unknown) => err instanceof AggregateError && err.code === "reconciliation_version_mismatch",
+  );
+  const interrupted = await pool.query(
+    `SELECT scanned_block::text, served_block, freeze_reason FROM deployments WHERE deployment_id = $1`,
+    [dep.deploymentId],
+  );
+  assert.deepEqual(interrupted.rows[0], { scanned_block: "114", served_block: null, freeze_reason: "recovery_validating" });
+  const recFinish = await reopenFrozenDeploymentAfterRecovery(pool, dep, { primary, secondary }, oneBlock);
+  primary.getDirectoryCommunityState = readForValidation;
+  assert.deepEqual([...validationHeights], [114n, 115n]);
+  assert.equal(recFinish.reconciliationVersion, atBoundary.reconciliationVersion);
   assert.equal(recFinish.unfrozen, true);
   assert.equal((await pool.query(
     `SELECT served_block::text FROM deployments WHERE deployment_id = $1`, [dep.deploymentId],
@@ -4886,6 +4968,15 @@ test("Phase 1 PR #2: Round 3 cold-start deep backfill, start-block invalidation,
   const pollKey = `discovery_poll:${dep.deploymentId}:${COMMUNITY_A}`;
   const gate = await pool.connect();
   const gatePid = (await gate.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+  const waitForGate = async () => {
+    let blocked = false;
+    for (let i = 0; i < 100 && !blocked; i++) {
+      const waiters = await pool.query(`SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, [gatePid]);
+      blocked = waiters.rows.length > 0;
+      if (!blocked) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(blocked);
+  };
   let staleRequests = 0;
   try {
     await gate.query("BEGIN");
@@ -4894,13 +4985,7 @@ test("Phase 1 PR #2: Round 3 cold-start deep backfill, start-block invalidation,
       staleRequests++;
       return r3Egress.fetch(input);
     } } }).pollCommunity(pollInput);
-    let blocked = false;
-    for (let i = 0; i < 100 && !blocked; i++) {
-      const waiters = await pool.query(`SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, [gatePid]);
-      blocked = waiters.rows.length > 0;
-      if (!blocked) await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.ok(blocked);
+    await waitForGate();
     assert.equal(await tryAcquireWorkerLease(pool, {
       leaseKey: pollKey, ownerId: "replacement", nowMs: fakeNowMs + 69_000, ttlMs: 68_000,
     }), true);
@@ -4909,6 +4994,42 @@ test("Phase 1 PR #2: Round 3 cold-start deep backfill, start-block invalidation,
     assert.equal(stale.status, "error");
     assert.equal(stale.code, "worker_lease_lost");
     assert.equal(staleRequests, 0);
+
+    await releaseWorkerLease(pool, pollKey, "replacement");
+    // The lease stays valid, but the Web2 proof expires while the query
+    // waits. A legacy timestamp on an untyped input cannot pin the clock.
+    for (const kind of ["page", "author"] as const) {
+      await pool.query(
+        `UPDATE communities SET web2_valid_until = $3 WHERE deployment_id = $1 AND community_id = $2`,
+        [dep.deploymentId, COMMUNITY_A, Math.floor(fakeNowMs / 1000) + 2],
+      );
+      await gate.query("BEGIN");
+      await gate.query(`SELECT 1 FROM communities WHERE deployment_id = $1 AND community_id = $2 FOR UPDATE`, [dep.deploymentId, COMMUNITY_A]);
+      const legacy = { pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_A, nowMs: fakeNowMs };
+      const egress = { async fetch(): Promise<EgressResponse> {
+        staleRequests++;
+        return { status: 503, headers: {}, body: new Uint8Array() };
+      } };
+      const pending = kind === "page"
+        ? createDiscoveryPoller({ egress, clock: () => fakeNowMs }).pollCommunity(legacy)
+        : pollCommunityAuthors(pool, { ...legacy, authorIds: [AUTHOR_A], egress, clock: () => fakeNowMs });
+      await waitForGate();
+      fakeNowMs += 3_000;
+      await gate.query("COMMIT");
+      const result = await pending;
+      if ("status" in result) {
+        assert.equal(result.status, "error");
+        assert.equal(result.code, "community_not_eligible_for_discovery");
+      } else {
+        assert.equal(result.updated, 0);
+        assert.equal(result.skippedReason, "discovery_not_ready");
+      }
+      assert.equal(staleRequests, 0, "Expired proof must stop dispatch after the lock wait");
+    }
+    await pool.query(
+      `UPDATE communities SET web2_valid_until = 1766900000 WHERE deployment_id = $1 AND community_id = $2`,
+      [dep.deploymentId, COMMUNITY_A],
+    );
   } finally {
     await gate.query("ROLLBACK");
     gate.release();

@@ -80,6 +80,13 @@ export async function withTransaction<T>(
   }
 }
 
+// Persist the disposition with the cause in the same fenced update. Unknown
+// or unmarked freezes remain conservative and require suffix cleanup.
+export const SCANNER_RESUME_PREFIX = "recovery_resume:";
+
+// Publication already committed this freeze under the deployment lock.
+export class PublicationFrozenError extends AggregateError {}
+
 export interface ScannerLease {
   readonly ownerId: string;
   readonly clock: () => number;
@@ -5711,7 +5718,7 @@ export async function publishSafeStateAndResolveHolds(
             WHERE deployment_id = $1`,
           [input.deploymentId, reason],
         );
-        return { ok: false, error: new AggregateError(reason, message, 409) };
+        return { ok: false, error: new PublicationFrozenError(reason, message, 409) };
       };
 
       // 1. Validate EVERY persisted database anchor (served, reconciled, scanned) against
@@ -8181,6 +8188,7 @@ export async function freezeDeployment(
   deploymentId: string,
   reason: string,
   options?: {
+    readonly resumeScannedSuffix?: boolean;
     readonly scannerLease?: ScannerLease;
     readonly expectedReconciliationVersion?: bigint;
     readonly expectedProjectionVersion?: bigint;
@@ -8240,7 +8248,7 @@ export async function freezeDeployment(
               reconciliation_version = reconciliation_version + 1
         WHERE deployment_id = $1
         RETURNING reconciliation_version`,
-      [deploymentId, reason],
+      [deploymentId, options?.scannerLease && options.resumeScannedSuffix ? SCANNER_RESUME_PREFIX + reason : reason],
     );
     await client.query(
       `UPDATE tip_watcher_state

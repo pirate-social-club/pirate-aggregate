@@ -41,7 +41,9 @@ import {
   commitScannedBlockBatch,
   freezeDeployment,
   initializeProofAuthorityBaseline,
+  PublicationFrozenError,
   publishSafeStateAndResolveHolds,
+  SCANNER_RESUME_PREFIX,
   refreshHnsRegistryValidityInTx,
   releaseWorkerLease,
   renewScannerLease,
@@ -168,6 +170,10 @@ function verifyLogInReceipt(
   );
 }
 
+// A failed source read during reconciliation is different from a completed
+// comparison that found invalid stored history.
+class SourceReadError extends AggregateError {}
+
 /**
  * Reads a value from BOTH primary and secondary sources, failing over cleanly to the
  * surviving source ONLY on genuine MegaETH 4444 pruned historical state (never on fatal
@@ -214,19 +220,24 @@ async function readDualChecked<T>(
     return { value: primaryVal as T, usedFailover: true };
   }
   if (primaryErr !== null || secondaryErr !== null || (primaryPruned && secondaryPruned)) {
-    throw new AggregateError(
+    throw new SourceReadError(
       "history_source_unavailable",
       `Both or non-pruned chain source failed (${mismatchCode})`,
       503,
     );
   }
-  insist(
-    equals(primaryVal as T, secondaryVal as T),
-    mismatchCode,
-    `Primary and secondary sources disagreed (${mismatchCode})`,
-    503,
-  );
+  if (!equals(primaryVal as T, secondaryVal as T)) {
+    throw new SourceReadError(mismatchCode, `Primary and secondary sources disagreed (${mismatchCode})`, 503);
+  }
   return { value: primaryVal as T, usedFailover: false };
+}
+
+// A null response is unavailable history. Only an explicit pruning error
+// permits archive failover, and two returned headers must still agree.
+async function readAvailableHeader(source: ChainSource, height: bigint): Promise<RpcBlockHeader> {
+  const header = await source.getBlockByNumber(height);
+  insist(header !== null, "history_source_unavailable", "RPC returned no block header", 503);
+  return header;
 }
 
 async function fetchHeaderChecked(
@@ -235,15 +246,15 @@ async function fetchHeaderChecked(
 ): Promise<{ readonly header: RpcBlockHeader; readonly usedFailover: boolean }> {
   const res = await readDualChecked(
     sources,
-    (s) => s.getBlockByNumber(blockNumber),
-    (a, b) => a !== null && b !== null && sameHeader(a, b),
+    (s) => readAvailableHeader(s, blockNumber),
+    sameHeader,
     "dual_source_header_mismatch",
     true,
   );
   insist(
-    res.value !== null && res.value.number === blockNumber,
+    res.value.number === blockNumber,
     "dual_source_block_missing",
-    `Block ${blockNumber} missing or wrong height`,
+    `Wrong height for block ${blockNumber}`,
     503,
   );
   return { header: res.value, usedFailover: res.usedFailover };
@@ -335,13 +346,13 @@ async function walkSingleSourceAnchorToPinned(
 ): Promise<SourceWalkResult> {
   // Always verify this source's own live safe anchor verbatim (never pruned);
   // classify transient RPC failures as history_source_unavailable (Neon-R3 #7).
-  let liveAnchor: RpcBlockHeader | null;
+  let liveAnchor: RpcBlockHeader;
   try {
-    liveAnchor = await source.getBlockByNumber(anchor.number);
+    liveAnchor = await readAvailableHeader(source, anchor.number);
   } catch {
     throw new AggregateError("history_source_unavailable", `Failed fetching live safe anchor ${anchor.number}`, 503);
   }
-  if (liveAnchor === null || !sameHeader(liveAnchor, anchor)) {
+  if (!sameHeader(liveAnchor, anchor)) {
     throw new AggregateError("stale_safe_anchor_mismatch", "Source live safe anchor changed or disagrees", 503);
   }
   const map = new Map<string, RpcBlockHeader>();
@@ -365,16 +376,16 @@ async function walkSingleSourceAnchorToPinned(
   }
   let cur = anchor;
   for (let h = anchor.number - 1n; h >= pinnedSafe.number; h--) {
-    let prev: RpcBlockHeader | null;
+    let prev: RpcBlockHeader;
     try {
-      prev = await source.getBlockByNumber(h);
+      prev = await readAvailableHeader(source, h);
     } catch (error) {
       if (classifyRpcError(error) === "pruned_4444") {
         return { completed: false, pruned4444: true, headersByHeight: map };
       }
       throw new AggregateError("history_source_unavailable", `Failed fetching anchor walk block ${h}`, 503);
     }
-    if (prev === null || prev.number !== h || cur.parentHash !== prev.hash) {
+    if (prev.number !== h || cur.parentHash !== prev.hash) {
       throw new AggregateError(
         "stale_safe_anchor_mismatch",
         `Broken parent linkage between block ${cur.number} and ${h}`,
@@ -1222,7 +1233,11 @@ async function runDeploymentCycleInternal(
   insist(depRes.rowCount === 1, "deployment_not_found", `Unknown deployment ${config.deploymentId}`, 404);
   const dep = depRes.rows[0]!;
   if (!recoveryMode && dep.freeze_reason !== null) {
-    return { status: "frozen", freezeReason: dep.freeze_reason };
+    const reason = dep.freeze_reason;
+    return {
+      status: "frozen",
+      freezeReason: reason.startsWith(SCANNER_RESUME_PREFIX) ? reason.slice(SCANNER_RESUME_PREFIX.length) : reason,
+    };
   }
   if (recoveryMode && dep.freeze_reason === null) {
     return { status: "stale_worker" };
@@ -1244,14 +1259,18 @@ async function runDeploymentCycleInternal(
   // Fence EVERY freeze on reconciliation_version, projection_version, current scanned_block,
   // and served_block so a concurrent or paused cycle can NEVER freeze a winning cycle that
   // already committed or published ahead of it (PR2-R2 #6, PR2-R3 #4, Neon-R3 #2).
-  const freezeAndReturn = async (reason: string): Promise<SyncDeploymentOutcome> => {
-    // A failed validation invalidates the resumable suffix. Record the failure
-    // under the same fences so the next recovery refetches even same-hash logs.
+  const freezeAndReturn = async (
+    reason: string,
+    history: "resume" | "refetch" = "resume",
+  ): Promise<SyncDeploymentOutcome> => {
+    // Rejected incoming data says nothing about the previously committed
+    // prefix. Only failed checks of stored rows require a same-hash refetch.
     if (recoveryMode && currentScannedBlock === initialServedBlock) {
       return { status: "frozen", freezeReason: reason };
     }
     const res = await freezeDeployment(pool, config.deploymentId, reason, {
       scannerLease,
+      resumeScannedSuffix: history === "resume" && currentScannedBlock !== null && currentScannedBlock !== initialServedBlock,
       expectedReconciliationVersion: expectedVersion,
       expectedProjectionVersion: initialProjectionVersion,
       expectedScannedBlock: currentScannedBlock,
@@ -1261,6 +1280,12 @@ async function runDeploymentCycleInternal(
       return { status: "stale_worker" };
     }
     return { status: "frozen", freezeReason: reason };
+  };
+
+  const validationFailure = (error: unknown, fallback: string) => {
+    const reason = error instanceof AggregateError ? error.code : fallback;
+    const invalid = error instanceof AggregateError && !(error instanceof SourceReadError);
+    return freezeAndReturn(reason, invalid ? "refetch" : "resume");
   };
 
   let usedArchiveFailover = false;
@@ -1287,13 +1312,12 @@ async function runDeploymentCycleInternal(
     if (
       pc !== config.chainId ||
       sc !== config.chainId ||
-      pg === null ||
-      sg === null ||
-      pg.hash !== config.genesisHash ||
-      sg.hash !== config.genesisHash
+      (pg !== null && pg.hash !== config.genesisHash) ||
+      (sg !== null && sg.hash !== config.genesisHash)
     ) {
       return await freezeAndReturn("deployment_pin_mismatch");
     }
+    if (pg === null || sg === null) return await freezeAndReturn("history_source_unavailable");
     pChainId = pc;
     genesisHash = pg.hash;
     pSafe = ps;
@@ -1471,8 +1495,8 @@ async function runDeploymentCycleInternal(
               ancestor = { number: hNum, hash: live.hash };
               break;
             }
-          } catch {
-            return { status: "frozen", freezeReason: "dual_source_header_mismatch" };
+          } catch (error) {
+            return { status: "frozen", freezeReason: error instanceof AggregateError ? error.code : "history_source_unavailable" };
           }
         }
         if (ancestor !== null) break;
@@ -1491,8 +1515,8 @@ async function runDeploymentCycleInternal(
             blockTimestampSec: preHdr.timestampSec,
           };
           ancestor = { number: preHdr.number, hash: preHdr.hash };
-        } catch {
-          return { status: "frozen", freezeReason: "reorg_common_ancestor_missing" };
+        } catch (error) {
+          return { status: "frozen", freezeReason: error instanceof AggregateError ? error.code : "reorg_common_ancestor_missing" };
         }
       }
 
@@ -1545,7 +1569,7 @@ async function runDeploymentCycleInternal(
 
       for (const row of existingBaseRes.rows) {
         if (row.block_hash !== null && row.block_hash !== cachedDirStartHash) {
-          return await freezeAndReturn("conflicting_proof_baseline");
+          return await freezeAndReturn("conflicting_proof_baseline", "refetch");
         }
       }
     } catch (error) {
@@ -1846,8 +1870,17 @@ async function runDeploymentCycleInternal(
       if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
         return { status: "stale_worker" };
       }
-      const reason = error instanceof AggregateError ? error.code : "scan_batch_commit_failed";
-      return await freezeAndReturn(reason);
+      // The transaction rolled back. A failed range check may concern the
+      // incoming batch or an older range. Check the old prefix separately.
+      if (error instanceof AggregateError && currentScannedBlock !== null && dep.scanned_block_hash !== null) {
+        const coverage = await verifyPersistedCoverageIntegrity(pool, {
+          deploymentId: config.deploymentId,
+          targetBlockNumber: currentScannedBlock,
+          targetBlockHash: dep.scanned_block_hash as Hex,
+        });
+        if (!coverage.ok) return await freezeAndReturn(coverage.code, "refetch");
+      }
+      return await freezeAndReturn(error instanceof AggregateError ? error.code : "scan_batch_commit_failed");
     }
     // Advance tracked scanned_block immediately after Step 5 commits so any subsequent freeze
     // checks the post-scan cursor AND initial projection_version/served_block (PR2-R3 #4, Neon-R3 #2).
@@ -1972,8 +2005,7 @@ async function runDeploymentCycleInternal(
       if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
         return { status: "stale_worker" };
       }
-      const reason = error instanceof AggregateError ? error.code : "history_source_unavailable";
-      return await freezeAndReturn(reason);
+      return await validationFailure(error, "proof_baseline_initialization_failed");
     }
   }
 
@@ -2077,12 +2109,11 @@ async function runDeploymentCycleInternal(
     }
   } catch (error) {
     const reason = error instanceof AggregateError ? error.code : "invalid_log_encoding";
-    return await freezeAndReturn(reason);
+    return await freezeAndReturn(reason, "refetch");
   }
 
   // Verify HNS registry code hashes at pinnedSafe across primary & secondary (SPEC.md:817, Finding 9).
   const registryValidity = new Map<string, boolean>();
-  const postScanFreeze = (reason: string) => freezeAndReturn(reason);
   try {
     for (const [registryAddr, expectedCodeHash] of admittedRegistriesMap.entries()) {
       const codeRes = await readDualChecked(
@@ -2100,7 +2131,7 @@ async function runDeploymentCycleInternal(
     }
   } catch (error) {
     const reason = error instanceof AggregateError ? error.code : "dual_source_code_mismatch";
-    return await postScanFreeze(reason);
+    return await freezeAndReturn(reason);
   }
 
   // Reconcile projected state against live pinned on-chain contract state (Finding 5, PR2-R2 #2).
@@ -2114,8 +2145,7 @@ async function runDeploymentCycleInternal(
     );
     if (recState.usedFailover) usedArchiveFailover = true;
   } catch (error) {
-    const reason = error instanceof AggregateError ? error.code : "onchain_state_reconciliation_mismatch";
-    return await postScanFreeze(reason);
+    return await validationFailure(error, "onchain_state_reconciliation_failed");
   }
 
   // Compute eligible hold resolutions for active holds at <= pinnedSafe.number.
@@ -2176,10 +2206,10 @@ async function runDeploymentCycleInternal(
   try {
     const finalRecheck = await fetchHeaderChecked(sources, pinnedSafe.number);
     if (!sameHeader(finalRecheck.header, pinnedSafe)) {
-      return await postScanFreeze("safe_head_changed_during_publish");
+      return await freezeAndReturn("safe_head_changed_during_publish");
     }
   } catch (error) {
-    return await postScanFreeze(error instanceof AggregateError && error.code === "history_source_unavailable"
+    return await freezeAndReturn(error instanceof AggregateError && error.code === "history_source_unavailable"
       ? error.code : "safe_head_changed_during_publish");
   }
 
@@ -2213,7 +2243,7 @@ async function runDeploymentCycleInternal(
       targetBlockHash: pinnedSafe.hash,
     });
     if (!covCheck.ok) {
-      return await postScanFreeze(covCheck.code);
+      return await freezeAndReturn(covCheck.code, "refetch");
     }
     if (recoveryMode) {
       await unfreezeDeploymentAfterRecovery(pool, {
@@ -2528,8 +2558,8 @@ async function runDeploymentCycleInternal(
     if (error instanceof AggregateError && error.code === "reconciliation_version_mismatch") {
       return { status: "stale_worker" };
     }
-    const reason = error instanceof AggregateError ? error.code : "publish_safe_state_failed";
-    return await postScanFreeze(reason);
+    if (error instanceof PublicationFrozenError) return { status: "frozen", freezeReason: error.code };
+    return await validationFailure(error, "publish_safe_state_failed");
   }
 }
 
@@ -2650,14 +2680,13 @@ export async function reopenFrozenDeploymentAfterRecovery(
     insist(
       pc === config.chainId &&
         sc === config.chainId &&
-        pg !== null &&
-        sg !== null &&
-        pg.hash === config.genesisHash &&
-        sg.hash === config.genesisHash,
+        (pg === null || pg.hash === config.genesisHash) &&
+        (sg === null || sg.hash === config.genesisHash),
       "deployment_pin_mismatch",
       "Recovery sources do not match admitted chainId and genesisHash",
       503,
     );
+    insist(pg !== null && sg !== null, "history_source_unavailable", "Missing recovery genesis header", 503);
 
     const minLatest = pLatest.number < sLatest.number ? pLatest.number : sLatest.number;
     const minSafe = pSafe.number < sSafe.number ? pSafe.number : sSafe.number;
@@ -2791,13 +2820,14 @@ export async function reopenFrozenDeploymentAfterRecovery(
     const hasUnservedSuffix =
       dep.scanned_block !== null &&
       (dep.served_block === null || BigInt(dep.scanned_block) > BigInt(dep.served_block));
-    // Availability failures and completed rollbacks do not invalidate a
-    // verified prefix. Check both sources again before reusing its cursor.
+    // A completed rollback or an interrupted recovery batch is also a
+    // candidate for reuse. Always verify the cursor and rerun validation.
+    const phase = dep.freeze_reason;
+    const canResume = phase?.startsWith(SCANNER_RESUME_PREFIX) ||
+      phase === "recovery_backfilling" || phase === "recovery_validating" ||
+      phase === "chain_reorg_detected" || phase === "recovery_served_head_rollback";
     let resume = false;
-    if (hasUnservedSuffix && dep.scanned_block !== null && dep.scanned_block_hash !== null &&
-        (dep.freeze_reason === "recovery_backfilling" || dep.freeze_reason === "history_source_unavailable" ||
-         dep.freeze_reason === "safe_anchor_walk_limit_exceeded" || dep.freeze_reason === "chain_reorg_detected" ||
-         dep.freeze_reason === "recovery_served_head_rollback")) {
+    if (canResume && hasUnservedSuffix && dep.scanned_block !== null && dep.scanned_block_hash !== null) {
       const height = BigInt(dep.scanned_block);
       const live = (await fetchHeaderChecked(sources, height)).header;
       resume = live.hash === dep.scanned_block_hash;

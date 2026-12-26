@@ -69,7 +69,6 @@ export interface CommunityDiscoveryPoller {
     readonly deploymentId: string;
     readonly communityId: Hex;
     readonly clock?: () => number;
-    readonly nowMs?: number;
     readonly timeoutMs?: number;
     readonly maxSnapshotPages?: number;
     readonly maxDeltaPages?: number;
@@ -77,6 +76,7 @@ export interface CommunityDiscoveryPoller {
 }
 
 interface ActivePollContext {
+  readonly httpsDeadlineMs: number;
   readonly binding: ExpectedDiscoveryBinding;
   readonly existingState: {
     readonly verifiedOrigin: string;
@@ -98,7 +98,7 @@ async function loadEligibleCommunityPollContext(
   pool: PgPool,
   deploymentId: string,
   communityId: Hex,
-  nowMs: number,
+  clock: () => number,
 ): Promise<{ readonly ok: true; readonly ctx: ActivePollContext } | { readonly ok: false; readonly reason: string }> {
   const depRes = await pool.query<{
     chain_id: string;
@@ -270,10 +270,10 @@ async function loadEligibleCommunityPollContext(
       activeHold: hasHnsHold,
       registryValid: comm.hns_registry_valid,
     },
-    nowMs,
+    nowMs: clock(),
   });
 
-  if (elig.status !== "eligible_https") {
+  if (elig.status !== "eligible_https" || elig.httpsDeadlineMs === null) {
     return { ok: false, reason: elig.status };
   }
 
@@ -322,6 +322,7 @@ async function loadEligibleCommunityPollContext(
   return {
     ok: true,
     ctx: {
+      httpsDeadlineMs: elig.httpsDeadlineMs,
       binding,
       existingState: existingRow
         ? {
@@ -686,7 +687,7 @@ export function createDiscoveryPoller(options: {
         return { status: "skipped_in_flight" };
       }
       inFlight.add(lockKey);
-      const nowFn = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : defaultClock);
+      const nowFn = input.clock ?? defaultClock;
       const timeoutMs = input.timeoutMs ?? 8_000;
       const leaseKey = `discovery_poll:${lockKey}`;
       // Unique token per attempt + TTL covering the full 60s snapshot window + renewal per page (PR2-R3 #7, Neon-R3 #5).
@@ -711,7 +712,7 @@ export function createDiscoveryPoller(options: {
           input.pool,
           input.deploymentId,
           input.communityId,
-          nowFn(),
+          nowFn,
         );
         if (!loaded.ok) {
           return { status: "skipped_ineligible", reason: loaded.reason };
@@ -810,21 +811,20 @@ export async function pollCommunityAuthors(
     readonly authorIds: readonly Hex[];
     readonly egress: EgressClient;
     readonly clock?: () => number;
-    readonly nowMs?: number;
     readonly timeoutMs?: number;
   },
 ): Promise<{ readonly updated: number; readonly deleted: number; readonly skippedReason?: string }> {
   const uniqueIds = [...new Set(input.authorIds.map((id) => requireBytes32(id, "authorId")))];
   if (uniqueIds.length === 0) return { updated: 0, deleted: 0 };
-  const nowFn = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : () => Date.now());
+  const nowFn = input.clock ?? Date.now;
 
-  const initial = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn());
+  const initial = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn);
   if (!initial.ok) return { updated: 0, deleted: 0, skippedReason: initial.reason };
   const { binding, existingState } = initial.ctx;
   if (existingState === null || existingState.resyncRequired || !stateBindingMatches(existingState, binding)) {
     return { updated: 0, deleted: 0, skippedReason: "discovery_not_ready" };
   }
-  if (existingState.grantExpiresAtMs <= nowFn()) {
+  if (Math.min(initial.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs) <= nowFn()) {
     return { updated: 0, deleted: 0, skippedReason: "discovery_expired" };
   }
 
@@ -833,14 +833,14 @@ export async function pollCommunityAuthors(
   let totalDeleted = 0;
 
   for (const batch of batches) {
-    const preCheck = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn());
+    const preCheck = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn);
     if (
       !preCheck.ok ||
       !sameExpectedBinding(preCheck.ctx.binding, binding) ||
       preCheck.ctx.existingState === null ||
       preCheck.ctx.existingState.resyncRequired ||
       preCheck.ctx.existingState.generation !== existingState.generation ||
-      preCheck.ctx.existingState.grantExpiresAtMs <= nowFn()
+      Math.min(preCheck.ctx.httpsDeadlineMs, preCheck.ctx.existingState.grantExpiresAtMs) <= nowFn()
     ) {
       return { updated: totalUpdated, deleted: totalDeleted, skippedReason: "eligibility_lost" };
     }
@@ -861,7 +861,7 @@ export async function pollCommunityAuthors(
       pool,
       input.deploymentId,
       input.communityId,
-      nowFn(),
+      nowFn,
     );
     if (
       !postAllocCheck.ok ||
@@ -869,7 +869,7 @@ export async function pollCommunityAuthors(
       postAllocCheck.ctx.existingState === null ||
       postAllocCheck.ctx.existingState.resyncRequired ||
       postAllocCheck.ctx.existingState.generation !== existingState.generation ||
-      postAllocCheck.ctx.existingState.grantExpiresAtMs <= nowFn()
+      Math.min(postAllocCheck.ctx.httpsDeadlineMs, postAllocCheck.ctx.existingState.grantExpiresAtMs) <= nowFn()
     ) {
       return { updated: totalUpdated, deleted: totalDeleted, skippedReason: "eligibility_lost" };
     }
@@ -983,11 +983,10 @@ export async function pollCommunityImages(
     readonly egress: EgressClient;
     readonly blobStore: BlobStorageAdapter;
     readonly clock?: () => number;
-    readonly nowMs?: number;
     readonly timeoutMs?: number;
   },
 ): Promise<{ readonly avatarUpdated: boolean; readonly coverUpdated: boolean }> {
-  const nowFn = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : () => Date.now());
+  const nowFn = input.clock ?? Date.now;
 
   const processOneSlot = async (
     slot: "avatar" | "cover",
@@ -996,14 +995,14 @@ export async function pollCommunityImages(
   ): Promise<boolean> => {
     // Reauthorize independently before EACH request so authority loss during avatar fetch
     // immediately prevents fetching cover.jpg from the old origin (PR2-R2 #16).
-    const loaded = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn());
+    const loaded = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn);
     if (!loaded.ok) return false;
     const { binding, existingState } = loaded.ctx;
     if (
       existingState === null ||
       existingState.resyncRequired ||
       !stateBindingMatches(existingState, binding) ||
-      existingState.grantExpiresAtMs <= nowFn()
+      Math.min(loaded.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs) <= nowFn()
     ) {
       return false;
     }
@@ -1086,12 +1085,11 @@ export async function pollSongArtwork(
     readonly egress: EgressClient;
     readonly blobStore: BlobStorageAdapter;
     readonly clock?: () => number;
-    readonly nowMs?: number;
     readonly timeoutMs?: number;
   },
 ): Promise<{ readonly updated: boolean; readonly reason?: string }> {
   const postId = requireBytes32(input.postId, "postId");
-  const nowFn = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : () => Date.now());
+  const nowFn = input.clock ?? Date.now;
 
   const pre = await checkSongArtworkEligible(pool, {
     deploymentId: input.deploymentId,
@@ -1109,6 +1107,20 @@ export async function pollSongArtwork(
     pre.canonicalOrigin === undefined
   ) {
     return { updated: false, reason: pre.reason };
+  }
+
+  // The artwork check may have waited on the database. Recheck the same
+  // discovery response and the HTTPS deadline immediately before dispatch.
+  const live = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn);
+  if (!live.ok) return { updated: false, reason: live.reason };
+  const { binding, existingState } = live.ctx;
+  if (
+    existingState === null || existingState.resyncRequired || !stateBindingMatches(existingState, binding) ||
+    binding.reconciliationVersion !== pre.expectedReconciliationVersion || binding.canonicalOrigin !== pre.canonicalOrigin ||
+    existingState.generation !== pre.expectedGeneration || existingState.responseVersion !== pre.expectedResponseVersion ||
+    Math.min(live.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs) <= nowFn()
+  ) {
+    return { updated: false, reason: "eligibility_lost" };
   }
 
   const res = await input.egress.fetch({
