@@ -992,6 +992,8 @@ Reward pill copy: `Lottery · Testnet practice` plus closing time (`cutoffAtMs`)
 
 Static mirror (`piratex.eth` / `piratex.eth.limo`): separate checked immutable CID archive pinned to the aggregate's fixed HTTPS API origin, hash routing, meta-tag CSP (`connect-src`, `media-src`, and `img-src` explicitly restricted to the aggregate API origin), no credentials, and its own IPNS renewal monitor (168 h validity pattern). Hash fragments never reach servers, so Open Graph previews belong solely to the canonical HTTPS origin.
 
+Serve the same read-only static files directly at `app.pirate` on Handshake. Omit login, authentication and write proxies. The ordinary HTTPS site remains canonical. See [the static mirror guide](static-mirror.md#before-any-publication).
+
 ## 9. Failure matrix
 
 | Failure condition | Required behavior | Scope of impact |
@@ -1047,7 +1049,7 @@ Phase 1 requires the complete synthetic end-to-end anonymous journey before Phas
 | Two independent RPC / archive sources | Unverified (the two endpoints in `shared-contracts-6343.v1.json` share the same provider frontend) | Qualify two independent endpoints with archive history back to `35319754` and confirm absence of unresolved `4444` errors |
 | Live roles (`registrarPermission()`, both proof-authority getters, `listingAuthority`) | Unverified | Read live roles; verify `CommunityListingAuthorityV1` binding and emergency key only if actually deployed in the listing role |
 | Real Web2 challenge round trip and daily renewal | Unverified (default recheck computes local digest only) | Prove fresh single-use challenge, renewal, loss revocation, and observer outage handling |
-| HNS proof observer vs `clubs.pirate` zone authority | Unverified (separate checks; HNS observer defaults unconfigured) | Qualify HNS proof observation separately from later `clubs.pirate` delegation/DNS/TLSA redirect |
+| HNS proof observer and `app.pirate` mirror | Unverified (separate checks; HNS observer defaults unconfigured) | Qualify HNS proof observation separately. Verify domain control, DNS, TLS and TLSA for `app.pirate` and check direct static delivery in a current Handshake client. |
 | Emergency delisting and deliberate relisting | Unverified | Use an authorized disposable testnet fixture (never delist an existing community); verify suppression delay and explicit relist |
 | Usable discovery inventory at safe head | Unverified | Complete full replay and verify a nonempty usable end-to-end discovery journey (not just registry rows) |
 | Safe-tag lag on MegaETH `6343` | Unverified (guide notes minutes) | Measure p50/p95/p99 safe-tag lag and confirm 600 s ceiling |

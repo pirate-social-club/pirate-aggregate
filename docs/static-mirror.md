@@ -61,11 +61,10 @@ name or gateway status. A real API choice requires a separate reviewed build.
 
 ## Before any publication
 
-All existing host allocations stay in place. Any future use of `piratex.eth`
-via `piratex.eth.limo` needs separate owner approval, a verified content
-path, redundant retention and a dedicated IPNS renewal monitor with alerts
-well before the 168-hour validity window ends. Use HTTPS with a dedicated
-origin and the correct trailing slash, MIME types and security headers.
+Any future use of `piratex.eth` via `piratex.eth.limo` needs separate
+owner approval, a verified content path, redundant retention and a dedicated
+IPNS renewal monitor with alerts well before the 168-hour validity window ends.
+Use HTTPS with a dedicated origin and the correct trailing slash, MIME types and security headers.
 A shared path gateway cannot isolate unrelated scripts or service workers.
 Confirm the directory CID with a second implementation. Verify the served
 files against the approved inventory and test independent resolvers, hash
@@ -73,13 +72,13 @@ navigation and canonical share routes. Resolve the reporting destination
 before launch. This mirror omits the optional report link even if the
 primary sets one. Adding it needs a reviewed build and a new CID.
 
-Consider `app.pirate` on Handshake only after the legacy app allocation is
-formally retired and its users are migrated. Check the full origin history,
-including root-scoped service workers, cached responses and inherited
-parent-domain cookies. Retire registrations and clear legacy storage and
-cookies from the old site first. An old browser can still serve or alter
-a new page before it reaches the server. If a clean transition cannot be
-established for returning browsers, use a fresh isolated origin.
+On Handshake, serve the approved static files directly at `app.pirate`.
+The mirror is read-only. Provide no sign-in and never proxy authentication
+or writes. Check the signed DNS records, resolution, the TLS certificate and
+the TLSA record. In a current Handshake client, verify the served files
+against the approved inventory. Test playback, withdrawal and hash navigation.
+Confirm that copied links use the canonical HTTPS site. If a check fails,
+keep the mirror offline. A plain unavailable page is sufficient.
 
 Require cookie-free origins for static delivery and the API. Even the
 initial navigation and same-origin assets can carry ambient cookies.
@@ -88,9 +87,9 @@ worker. The meta policy restricts API, image and media requests to the
 fixed origin. Confirm the separate replay and public traffic gates before
 enabling readers.
 
-For a separately approved rollback, verify the previous package from its
-reviewed commit and origin. Confirm the retained CID, compatibility with
-current read permissions and the previous name configuration before
-restoring it. If uncertain, keep the mirror out of service and direct
-readers to HTTPS. Old immutable copies may persist. Continue enforcing
-all withdrawals and expiry at the API.
+For a separately approved `piratex.eth` rollback, verify the previous
+package from its reviewed commit and origin. Confirm the retained CID
+and previous name configuration. Check that the package respects current
+read permissions before restoring it. If uncertain, keep the mirror out
+of service and direct readers to HTTPS. Old immutable copies may persist.
+Continue enforcing all withdrawals and expiry at the API.
