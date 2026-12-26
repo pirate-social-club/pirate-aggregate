@@ -7950,7 +7950,12 @@ export async function upsertVerifiedBlobInTx(
      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
      ON CONFLICT (deployment_id, community_id, owner_kind, owner_id, owner_rev, sha256)
      DO UPDATE SET
-       cid = COALESCE(EXCLUDED.cid, blob_refs.cid),
+       -- A late IPFS hydration can share a locally verified artwork row.
+       -- Older schemas have no picture binding and keep the usual CID update.
+       cid = CASE WHEN blob_refs.owner_kind = 'artwork' AND blob_refs.cid IS NULL
+                    AND blob_refs.storage_key = EXCLUDED.storage_key
+                    AND to_jsonb(blob_refs)->>'picture_binding' IS NOT NULL
+                  THEN NULL ELSE COALESCE(EXCLUDED.cid, blob_refs.cid) END,
        storage_key = EXCLUDED.storage_key,
        pinned_permanent = blob_refs.pinned_permanent OR EXCLUDED.pinned_permanent,
        last_accessed_at = now()`,

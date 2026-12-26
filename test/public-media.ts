@@ -16,7 +16,7 @@ import { createReadHandler } from "../packages/public-api/http.ts";
 import { createReadService } from "../services/public-api.ts";
 import { openIsolatedTestDatabase } from "./fixtures/isolated-deployments.ts";
 import { jpeg, mediaProjection } from "./fixtures/media-projection.ts";
-import { generation, north, post, second, south, start } from "./fixtures/public-projection.ts";
+import { anchor, generation, north, post, second, south, start } from "./fixtures/public-projection.ts";
 
 async function listen(server: Server) {
   server.listen(0,"localhost");
@@ -629,7 +629,7 @@ export async function publicMedia(t: TestContext) {
     await checkPictures();
   });
 
-  await t.test("fresh authority after file I/O and final clock checks", async t => {
+  await t.test("independent proofs, fresh authority after file I/O and final clock checks", async t => {
     const options = "-c search_path="+schema;
     const reader = new pg.Pool({ connectionString: readerUrl, options });
     const writer = new pg.Pool({ connectionString: snapshotWriterUrl, options });
@@ -650,6 +650,34 @@ export async function publicMedia(t: TestContext) {
     }));
     const host = await listen(server);
     t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const hold = (proof: "hns" | "web2") => pool.query(`INSERT INTO adverse_holds
+      (hold_id,deployment_id,scope_kind,community_id,proof_type,reason_code,observed_block_number,observed_block_hash,log_identity)
+      VALUES(gen_random_uuid(),$1,'proof_type',$2,$3,'held',39000001,$4,'event')`,[deploymentId,north,proof,anchor]);
+    const clearHold = () => pool.query(`DELETE FROM adverse_holds
+      WHERE deployment_id=$1 AND community_id=$2 AND scope_kind='proof_type'`,[deploymentId,north]);
+    const hnsExpiry = (seconds: number) => pool.query(`UPDATE communities SET hns_valid_until=$1
+      WHERE deployment_id=$2 AND community_id=$3`,[start/1000+seconds,deploymentId,north]);
+    const proofs = async () => parseCommunity(await (await fetch(origin+directory)).json(),ctx).item.proofs;
+    await hnsExpiry(5);
+    try {
+      for (const [path,bytes] of [[media,audio],[art,avatar],[avatarUrl,avatar],[coverUrl,cover]] as const) {
+        during = () => hold("hns");
+        const result = await request(path,206,range,"GET",host);
+        assert.deepEqual(result.body,bytes.subarray(0,3));
+        assert.equal(result.h.get("x-pirate-deadline-ms"),String(start+5000));
+        assert.deepEqual(await proofs(),{ web2: true, hns: false });
+        during = clearHold;
+        const restored = await request(path,304,conditional,"GET",host);
+        assert.equal(restored.h.get("x-pirate-deadline-ms"),String(start+5000));
+        during = () => hold("web2");
+        await request(path,404,conditional,"GET",host);
+        assert.deepEqual(await proofs(),{ web2: false, hns: true });
+        await clearHold();
+      }
+    } finally {
+      await clearHold();
+      await hnsExpiry(3600);
+    }
     const suppress = (scope: string) => pool.query(`INSERT INTO moderation_overrides
       (override_id,deployment_id,scope_kind,community_id,target_id,action,reason_code)
       VALUES(gen_random_uuid(),$1,$2,$3,$4,'suppress_media','fixture')`,
@@ -712,8 +740,32 @@ export async function publicMedia(t: TestContext) {
     await request(media,503,conditional,"GET",host);
   });
 
-  await t.test("superseded and recovered editions, item and discovery expiry", async () => {
-    const next = await data.publish(2);
+  await t.test("shared artwork across hydration, superseded and recovered editions, item and discovery expiry", async () => {
+    const reference = async () => {
+      const refs = await pool.query(`SELECT cid,picture_binding,picture_manifest,picture_web2_generation FROM blob_refs
+        WHERE deployment_id=$1 AND community_id=$2 AND owner_kind='artwork' AND owner_id=$3 AND owner_rev=2
+          AND sha256=$4`,[deploymentId,north,post,sha256Hex(avatar)]);
+      assert.equal(refs.rowCount,1);
+      return refs.rows[0];
+    };
+    let bound: Awaited<ReturnType<typeof reference>> | undefined;
+    const next = await data.publish(2,async (manifest,cid) => {
+      const path = detail+"/r/2/"+manifest+"/artwork";
+      assert.deepEqual(await reference(),{ cid, picture_binding: null, picture_manifest: null, picture_web2_generation: null });
+      assert.equal((await song()).artworkUrl,null);
+      await request(path,404);
+      assert.equal((await data.artwork()).updated,true);
+      bound = await reference();
+      assert.equal(bound.cid,null);
+      assert.ok(bound.picture_binding && bound.picture_web2_generation);
+      assert.equal(bound.picture_manifest,manifest);
+      assert.equal((await song()).artworkUrl,path);
+      assert.deepEqual((await request(path,200)).body,avatar);
+    });
+    assert.deepEqual(await reference(),bound);
+    const updatedArt = detail+"/r/2/"+next+"/artwork";
+    assert.equal((await song()).artworkUrl,updatedArt);
+    assert.deepEqual((await request(updatedArt,200)).body,avatar);
     const updated = detail+"/r/2/"+next+"/media";
     await request(media,409,range);
     await request(updated,200);

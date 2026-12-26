@@ -146,7 +146,7 @@ async function authorize(client: PgClient, route: MediaRoute, now: number) {
     current = image.sha256 === route.digest;
   }
   const identity = JSON.stringify([binding, picture_binding,
-    head.web2.generation.toString(), community.proofs, edition, file]);
+    head.web2.generation.toString(), community.proofs.web2, edition, file]);
   return { file, current, identity, deadline, snapshot: head.snapshot };
 }
 

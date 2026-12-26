@@ -52,15 +52,21 @@ export async function mediaProjection(pool: PgPool, root: string) {
   await pool.query(`UPDATE community_discovery_state SET bound_config_sha256=$1,display_json=display_json || $2::jsonb
     WHERE community_id=$3`,[configHash,{ avatarUrl: avatarPath, coverUrl: coverPath },north]);
 
-  async function publish(revision: number) {
+  async function publish(revision: number, betweenHydrations?: (digest: string, cid: string) => Promise<void>) {
+    const embedded = betweenHydrations && await computeIpfsUnixfsUri(avatar);
+    const media = [{ role: "audio", uri: content.uri, sha256: content.sha256, byteLength: audio.length, mediaType: "audio/mpeg" }];
+    if (embedded) {
+      objects.set("/ipfs/" + embedded.cid,avatar);
+      media.push({ role: "artwork", uri: embedded.uri, sha256: embedded.sha256, byteLength: avatar.length, mediaType: "image/jpeg" });
+    }
     const raw = Buffer.from(canonicalJson({
       schema: "pirate.community-post/3", chainId: 6343, postsContract: pins.posts.address,
       communityId: north, postId: post, authorId: author, kind: "song", revision,
       configurationRevision: 1, publishedAt: start/1000-10, title: "Audio", language: "en", rating: "general",
       registration: { status: "absent", reason: "deferred_for_launch" },
       admission: { policyVersion, policySha256: policyHash, decision: "publish", rating: "general",
-        coverDisplayed: false, evidenceSha256: anchor, automatedContent: "deferred", declarationSource: "operator_declared" },
-      media: [{ role: "audio", uri: content.uri, sha256: content.sha256, byteLength: audio.length, mediaType: "audio/mpeg" }],
+        coverDisplayed: !!embedded, evidenceSha256: anchor, automatedContent: "deferred", declarationSource: "operator_declared" },
+      media,
     }));
     const file = await computeIpfsUnixfsUri(raw);
     objects.set("/ipfs/" + file.cid,raw);
@@ -86,7 +92,30 @@ export async function mediaProjection(pool: PgPool, root: string) {
         has_artwork=true,artwork_sha256=$3 WHERE community_id=$4 AND post_id=$5`,
         [revision,file.sha256,sha256Hex(avatar),north,post]);
     });
-    assert.equal((await hydratePendingPostRevisions(pool,input)).hydrated,1);
+    const hydrate = async (storage = blobStore) => {
+      assert.equal((await hydratePendingPostRevisions(pool,{ ...input, blobStore: storage })).hydrated,1);
+    };
+    if (embedded && betweenHydrations) {
+      // Both workers select the pending revision. Delay one at its artwork cache read.
+      const reached = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+      const late = hydrate({ ...blobStore, async get(key,cap,length) {
+        if (key === embedded.sha256) {
+          reached.resolve();
+          await resume.promise;
+        }
+        return blobStore.get(key,cap,length);
+      } });
+      try {
+        assert.ok(await Promise.race([reached.promise.then(() => true),late.then(() => false)]));
+        await hydrate();
+        await betweenHydrations(file.sha256,embedded.cid);
+      } finally {
+        resume.resolve();
+        await late;
+      }
+    } else {
+      await hydrate();
+    }
     return file.sha256;
   }
   const digest = await publish(1);
