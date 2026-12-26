@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { chromium, type Page } from "playwright";
+import { backingChange } from "./fixtures/feed-edition.ts";
+import { profileWithdrawal } from "./fixtures/feed-races.ts";
 import { base, browse, credit, filters, playClip, profile, readFeed, released, scope } from "./fixtures/feed-journey.ts";
 import { live, uuid, video } from "./fixtures/mixed-projection.ts";
 import { author, north, post, start } from "./fixtures/public-projection.ts";
@@ -300,6 +302,11 @@ test("For You in the built anonymous site", { timeout: 180_000 }, async t => {
           await bindHost(pool, north, host);
         }
       }, { destination: "https://" + newHost + "/#video-" + uuid });
+
+      await scenario("Open profile cannot restore a withdrawn recording or its video",
+        page => profileWithdrawal(page, site), { playback: true });
+      await scenario("a video-only page can disprove the edition playing in the audio bar",
+        page => backingChange(page, site), { playback: true });
     }, "feed");
   } finally {
     await browser.close();

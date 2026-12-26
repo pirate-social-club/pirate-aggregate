@@ -186,7 +186,10 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
   if (!detail && result === 404) {
     const backed = (item: FeedItem) =>
       item.kind === "video" && item.communityId === song.communityId && item.backingSongPostId === song.postId;
-    if (request && (hash.startsWith(communityPath(song) + "/p/") || listsSong(hash, song))) vetoed.add(request);
+    // An installed sibling song still needs the normal click recheck.
+    // Its own API result can confirm the community after this 404.
+    if (request && hash.startsWith(communityPath(song) + "/p/") &&
+        (!page || ("item" in page && page.item.kind === "video"))) vetoed.add(request);
     if (page && "authors" in page) {
       if ("items" in page) page.items = page.items.filter(item => !backed(item));
       else if (backed(page.item)) {
@@ -430,8 +433,9 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     if (membership.removeMissing(result, page, player.current())) player.stop();
     observe(result, sent);
     player.limit(time, result.snapshot.deadlineMs);
-    if ((vetoed.has(controller) && ("items" in result || result.item.kind === "video")) ||
-        !restrict(result, time, sent)) {
+    const conflict = () => (vetoed.has(controller) && ("items" in result || result.item.kind === "video")) ||
+      !restrict(result, time, sent);
+    if (conflict()) {
       return refreshConflict(retry, time, options);
     }
     reconcilePlayer(result, time);
@@ -453,7 +457,9 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
       time = clock();
       if (controller.signal.aborted || time === null) return;
       if (readExpired(result, time, sent)) return lost(time, { evidence: result, upper: time });
-      if (!restrict(result, time, sent)) return refreshConflict(retry, time, options);
+      // A player 404 while waiting can remove rows from the installed
+      // profile without changing grants on the answer we are holding.
+      if (conflict()) return refreshConflict(retry, time, options);
       if (!page) {
         status("This page needs a fresh check.", true);
         return;

@@ -60,7 +60,18 @@ export function observeClip(item: Live | Video, read: Read) {
   record(postKey(item), clipPin(item), item.kind === "live" || !!item.mediaUrl, read.cap(item.deadlineMs), read);
   // A video's own suppression or shorter deadline says nothing about
   // another video using the same song, or the independent audio player.
-  if (item.kind === "video") record(backingPath(item), backingPin(item), true, Infinity, read);
+  if (item.kind === "video") {
+    const path = backingPath(item);
+    record(path, backingPin(item), true, Infinity, read);
+    // The API only admits video for the current displayed backing edition.
+    // This can disprove an audio grant even on a video-only page. Changes
+    // to the clip's title, suppression or deadline must not stop that song.
+    const song = editions.get(path);
+    if (song && (read.at >= song.at || overlaps(read, song)) &&
+        song.pin !== path + "/r/" + item.backingSongRev + "/" + item.backingSongManifestSha256) {
+      song.pin = null;
+    }
+  }
 }
 
 export function limitClip(item: Live | Video, time: number, until: number) {

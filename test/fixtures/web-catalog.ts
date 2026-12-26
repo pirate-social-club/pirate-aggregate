@@ -168,7 +168,7 @@ export async function seedWebCatalog(pool: PgPool, root: string, browser: Browse
 }
 
 export async function seedFeedCatalog(pool: PgPool, root: string, browser: Browser) {
-  const { blobStore } = await mixedProjection(pool, root);
+  const { blobStore } = await mixedProjection(pool, root, { backingEdit: true });
   const deadline = start + 26000;
   await pool.query("UPDATE communities SET listed_at_block=false WHERE community_id IN ($1,$2)", [east,west]);
   await pool.query("UPDATE community_authors SET expires_at_ms=$1 WHERE community_id=$2 AND author_id=$3",
