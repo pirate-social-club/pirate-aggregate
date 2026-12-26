@@ -149,12 +149,16 @@ export async function publicMedia(t: TestContext) {
       const { h,body } = await request(media,206,headers);
       assert.deepEqual(body,audio.subarray(first,last+1));
       assert.equal(h.get("content-range"),`bytes ${first}-${last}/${audio.length}`);
-      assert.equal((await request(media,206,headers,"HEAD")).h.get("content-length"),String(last-first+1));
+      const head = await request(media,200,headers,"HEAD");
+      assert.equal(head.h.get("content-length"),String(audio.length));
+      assert.equal(head.h.get("content-range"),null);
     }
     for (const invalid of [huge+"-","-0","-","5-4","0-2,4-5","1.5-","3-4x",audio.length+"-"]) {
       const headers = { range: "bytes="+invalid };
       assert.equal((await request(media,416,headers)).h.get("content-range"),"bytes */"+audio.length);
-      await request(media,416,headers,"HEAD");
+      const head = await request(media,200,headers,"HEAD");
+      assert.equal(head.h.get("content-length"),String(audio.length));
+      assert.equal(head.h.get("content-range"),null);
     }
     for (const stale of ['"stale"',"W/"+tag,"invalid"]) {
       assert.deepEqual((await request(media,200,{ ...range, "if-range": stale })).body,audio);
@@ -162,6 +166,8 @@ export async function publicMedia(t: TestContext) {
     await request(media,304,{ ...range, "if-none-match": '"other", W/'+tag });
     await request(media,412,{ "if-match": "W/"+tag });
     await request(media,206,{ ...range, "if-match": tag });
+    await request(media,304,{ ...range, ...conditional },"HEAD");
+    await request(media,412,{ ...range, "if-match": "W/"+tag },"HEAD");
     for (const bad of [media+"/",media+"?x=1",media.replace("6343","4326"),media.replace("/1/","/01/"),
       media.replace("/1/","/18446744073709551616/"),media.replace(digest,"0x"+"0".repeat(64)),
       avatarUrl.replace(".jpg",".png")]) await request(bad,400);
@@ -222,24 +228,103 @@ export async function publicMedia(t: TestContext) {
     await pool.query("UPDATE communities SET web2_verified_at_block=true WHERE community_id=$1",[north]);
   });
 
-  await t.test("picture rotation, failed refresh, removal and same-path restoration", async () => {
-    data.setAvatar(jpeg(51));
+  async function checkPictures(absent?: "avatar" | "cover") {
+    const pictures = await display();
+    assert.equal((await song()).artworkUrl,art);
+    assert.deepEqual((await request(art,200)).body,avatar);
+    for (const [slot,url,bytes] of [["avatar",avatarUrl,avatar],["cover",coverUrl,cover]] as const) {
+      if (slot === absent) {
+        assert.equal(pictures?.[slot],null);
+        await request(url,404,conditional);
+      } else {
+        assert.equal(pictures?.[slot]?.url,url);
+        assert.deepEqual((await request(url,200)).body,bytes);
+      }
+    }
+  }
+
+  const renew = (until: number) => pool.query(`UPDATE community_discovery_state
+    SET response_version=response_version+1, issued_at_ms=issued_at_ms+1, grant_expires_at_ms=$1
+    WHERE community_id=$2`,[until,north]);
+
+  await t.test("a newer success or failure wins for each mutable picture", async () => {
+    for (const [slot,bytes] of [["avatar",avatar],["cover",cover]] as const) {
+      const lateSuccess = await data.deferredPicture(slot,true);
+      try {
+        data.setPicture(slot);
+        await data.pictures();
+        await checkPictures(slot);
+      } finally {
+        await lateSuccess();
+      }
+      await checkPictures(slot);
+
+      const lateFailure = await data.deferredPicture(slot,false);
+      try {
+        data.setPicture(slot,bytes);
+        await data.pictures();
+        await checkPictures();
+      } finally {
+        await lateFailure();
+      }
+      await checkPictures();
+    }
+  });
+
+  await t.test("an avatar reservation leaves an in-flight cover poll current", async () => {
+    const finishCover = await data.deferredPicture("cover",true);
+    const finishAvatar = await data.deferredPicture("avatar",false);
+    try {
+      assert.equal((await finishCover()).coverUpdated,true);
+    } finally {
+      await finishAvatar();
+    }
+    await checkPictures("avatar");
+    await data.pictures();
+    await checkPictures();
+  });
+
+  await t.test("ordinary renewals and display edits keep all verified pictures", async () => {
+    const stale = await data.deferredPicture("cover",true);
+    try {
+      await renew(start+27000);
+      await checkPictures();
+    } finally {
+      assert.equal((await stale()).coverUpdated,false);
+    }
+    await pool.query(`UPDATE community_discovery_state SET response_version=response_version+1,
+      display_json=display_json || '{"description":"Updated description"}'::jsonb WHERE community_id=$1`,[north]);
+    assert.equal((await display())?.description,"Updated description");
+    await checkPictures();
+  });
+
+  await t.test("removing and restoring a path invalidates only that slot", async () => {
+    for (const slot of ["avatar","cover"] as const) {
+      await pool.query(`UPDATE community_discovery_state SET display_json=display_json || $1::jsonb
+        WHERE community_id=$2`,[{ [slot+"Url"]: null },north]);
+      await checkPictures(slot);
+      await pool.query(`UPDATE community_discovery_state SET display_json=display_json || $1::jsonb
+        WHERE community_id=$2`,[{ [slot+"Url"]: "/api/public/community/"+slot+".jpg" },north]);
+      await checkPictures(slot);
+      await data.pictures();
+      await checkPictures();
+    }
+  });
+
+  await t.test("picture replacement, failed refresh, resync and generation rotation", async () => {
+    data.setPicture("avatar",jpeg(51));
     await data.pictures();
     await request(avatarUrl,409,conditional);
-    data.setAvatar();
+    data.setPicture("avatar");
     await data.pictures();
-    assert.equal((await display())?.avatar,null);
-    await request(avatarUrl,404);
-    data.setAvatar(avatar);
+    await checkPictures("avatar");
+    data.setPicture("avatar",avatar);
     await data.pictures();
-    await pool.query(`UPDATE community_discovery_state SET display_json=jsonb_set(display_json,'{avatarUrl}','null')
-      WHERE community_id=$1`,[north]);
-    await request(avatarUrl,404);
-    await pool.query(`UPDATE community_discovery_state SET display_json=jsonb_set(display_json,'{avatarUrl}',
-      '"/api/public/community/avatar.jpg"') WHERE community_id=$1`,[north]);
-    await request(avatarUrl,404);
+    await pool.query("UPDATE community_discovery_state SET resync_epoch=resync_epoch+1 WHERE community_id=$1",[north]);
+    for (const path of [art,avatarUrl,coverUrl]) await request(path,404);
     await data.pictures();
     await data.artwork();
+    await checkPictures();
     for (const next of [randomUUID(),generation]) {
       await pool.query("UPDATE community_discovery_state SET generation=$1 WHERE community_id=$2",[next,north]);
       await pool.query("UPDATE community_post_overlays SET bound_generation=$1 WHERE community_id=$2",[next,north]);
@@ -250,12 +335,7 @@ export async function publicMedia(t: TestContext) {
     }
     await data.pictures();
     await data.artwork();
-    await request(avatarUrl,200);
-    await request(art,200);
-    await pool.query("UPDATE community_discovery_state SET response_version=response_version+1 WHERE community_id=$1",[north]);
-    await request(coverUrl,404);
-    await data.pictures();
-    await data.artwork();
+    await checkPictures();
   });
 
   await t.test("fresh authority after file I/O and final clock checks", async t => {
@@ -265,6 +345,7 @@ export async function publicMedia(t: TestContext) {
     t.after(async () => { await Promise.all([reader.end(),writer.end()]); });
     for (const connection of [reader,writer]) {
       await assert.rejects(connection.query("UPDATE blob_refs SET picture_binding=NULL"),{ code: "42501" });
+      await assert.rejects(connection.query("UPDATE community_discovery_state SET avatar_poll=NULL"),{ code: "42501" });
     }
     let during: () => Promise<unknown> = async () => {};
     let samples = 0, final = start;
@@ -282,12 +363,19 @@ export async function publicMedia(t: TestContext) {
       (override_id,deployment_id,scope_kind,community_id,target_id,action,reason_code)
       VALUES(gen_random_uuid(),$1,$2,$3,$4,'suppress_media','fixture')`,
       [deploymentId,scope,north,scope === "post" ? post : north]);
+    for (const path of [avatarUrl,coverUrl,art]) {
+      during = () => renew(start+28000);
+      const result = await request(path,206,range,"GET",host);
+      assert.equal(result.h.get("x-pirate-deadline-ms"),String(start+27000));
+      await renew(start+27000);
+    }
+    await checkPictures();
     during = async () => {
-      data.setAvatar(jpeg(51));
+      data.setPicture("avatar",jpeg(51));
       await data.pictures();
     };
     await request(avatarUrl,409,range,"GET",host);
-    data.setAvatar(avatar);
+    data.setPicture("avatar",avatar);
     await data.pictures();
     during = () => suppress("post");
     await request(media,404,conditional,"GET",host);
@@ -305,16 +393,20 @@ export async function publicMedia(t: TestContext) {
     };
     await request(media,404,range,"GET",host);
     await request(media,200);
+    await data.pictures();
+    await data.artwork();
+    await checkPictures();
     during = async () => {
       await pool.query("UPDATE communities SET controller_revision=2,web2_bound_controller_rev=2,hns_bound_controller_rev=2 WHERE community_id=$1",[north]);
       await pool.query("UPDATE community_discovery_state SET bound_controller_rev=2 WHERE community_id=$1",[north]);
     };
     await request(media,404,conditional,"GET",host);
     await request(media,200);
+    for (const path of [art,avatarUrl,coverUrl]) await request(path,404);
     during = () => pool.query("UPDATE deployments SET freeze_reason='private'");
     await request(media,503,range,"GET",host);
     await pool.query("UPDATE deployments SET freeze_reason=NULL");
-    during = () => pool.query("UPDATE community_discovery_state SET grant_expires_at_ms=$1",[start+29000]);
+    during = () => renew(start+29000);
     const renewed = await request(media,206,range,"GET",host);
     assert.equal(renewed.h.get("x-pirate-deadline-ms"),String(start+27000));
     during = async () => {};

@@ -10425,205 +10425,120 @@ export async function upsertCommunityAuthors(
   });
 }
 
-/**
- * Fenced persistence of verified community avatar/cover JPEG blobs into blob_objects + blob_refs:
- * acquires deployments FOR SHARE -> communities FOR UPDATE -> community_discovery_state FOR SHARE,
- * resamples post-lock clock, checks live eligibility/binding/grant/display_json URL, and atomically
- * replaces any prior ref so at most one hash exists per (community, ownerKind) (Neon #3, Finding 19).
- */
-export async function commitCommunityImageBlob(
-  pool: PgPool,
-  input: {
-    readonly deploymentId: string;
-    readonly communityId: Hex;
-    readonly expectedReconciliationVersion: bigint;
-    readonly expectedGeneration: string;
-    readonly expectedResponseVersion: bigint;
-    readonly originalDeadlineMs: number;
-    readonly pictureBinding: string | null;
-    readonly expectedDisplayUrl: "/api/public/community/avatar.jpg" | "/api/public/community/cover.jpg";
-    readonly nowMs: number;
-    readonly clock?: () => number;
-    readonly ownerKind: "community_avatar" | "community_cover";
-    readonly configRevision: bigint;
-    readonly storageKey: string;
-    readonly sha256: Hex;
-    readonly byteLength: number;
-    readonly storagePath: string;
-  },
-): Promise<{ readonly applied: boolean }> {
-  return withTransaction(pool, async (client) => {
-    const dep = await client.query<{ reconciliation_version: string; freeze_reason: string | null }>(
-      `SELECT reconciliation_version, freeze_reason FROM deployments WHERE deployment_id = $1 FOR SHARE`,
-      [input.deploymentId],
-    );
-    if (
-      dep.rowCount !== 1 ||
-      dep.rows[0]!.freeze_reason !== null ||
-      BigInt(dep.rows[0]!.reconciliation_version) !== input.expectedReconciliationVersion
-    ) {
-      return { applied: false };
-    }
-    const comm = await client.query<{
-      config_revision: string;
-      config_sha256: string | null;
-      origin_revision: string;
-      controller_revision: string;
-    }>(
-      `SELECT config_revision::text AS config_revision, config_sha256,
-              origin_revision::text AS origin_revision, controller_revision::text AS controller_revision
-         FROM communities
-        WHERE deployment_id = $1 AND community_id = $2
-        FOR UPDATE`,
-      [input.deploymentId, input.communityId],
-    );
-    if (comm.rowCount !== 1 || BigInt(comm.rows[0]!.config_revision) !== input.configRevision) {
-      return { applied: false };
-    }
-    const lockedNowMs = input.clock ? input.clock() : input.nowMs;
-    if (!(input.nowMs <= lockedNowMs && lockedNowMs < input.originalDeadlineMs)) return { applied: false };
-    try {
-      await assertCommunityEligibleForHttpsInTx(client, input.deploymentId, input.communityId, lockedNowMs);
-    } catch {
-      return { applied: false };
-    }
-    const c = comm.rows[0]!;
-    const state = await client.query<{
-      generation: string;
-      response_version: string;
-      grant_expires_at_ms: string;
-      resync_required: boolean;
-      bound_config_rev: string;
-      bound_config_sha256: string;
-      bound_origin_rev: string;
-      bound_controller_rev: string;
-      picture_binding: string | null;
-      display_json: { avatarUrl?: string | null; coverUrl?: string | null };
-    }>(
-      `SELECT generation, response_version::text AS response_version,
-              grant_expires_at_ms::text AS grant_expires_at_ms, resync_required,
-              bound_config_rev::text AS bound_config_rev, bound_config_sha256,
-              bound_origin_rev::text AS bound_origin_rev, bound_controller_rev::text AS bound_controller_rev,
-              display_json, to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding
-         FROM community_discovery_state
-        WHERE deployment_id = $1 AND community_id = $2
-        FOR SHARE`,
-      [input.deploymentId, input.communityId],
-    );
-    if (state.rowCount !== 1) return { applied: false };
-    const s = state.rows[0]!;
-    const currentUrl = input.ownerKind === "community_avatar" ? s.display_json.avatarUrl : s.display_json.coverUrl;
-    if (
-      s.picture_binding !== input.pictureBinding ||
-      s.resync_required ||
-      s.generation !== input.expectedGeneration ||
-      BigInt(s.response_version) !== input.expectedResponseVersion ||
-      Number(s.grant_expires_at_ms) <= lockedNowMs ||
-      s.bound_config_rev !== c.config_revision ||
-      s.bound_config_sha256 !== c.config_sha256 ||
-      s.bound_origin_rev !== c.origin_revision ||
-      s.bound_controller_rev !== c.controller_revision ||
-      currentUrl !== input.expectedDisplayUrl
-    ) {
-      return { applied: false };
-    }
+interface ImageRequest {
+  readonly binding: ExpectedDiscoveryBinding;
+  readonly slot: "avatar" | "cover";
+  readonly generation: string;
+  readonly responseVersion: bigint;
+  readonly pictureBinding: string | null;
+  readonly checkedAtMs: number;
+  readonly deadlineMs: number;
+  readonly clock: () => number;
+}
 
-    await client.query(
-      `DELETE FROM blob_refs
-        WHERE deployment_id = $1
-          AND community_id = $2
-          AND owner_kind = $3
-          AND owner_id = $4`,
-      [input.deploymentId, input.communityId, input.ownerKind, input.communityId],
-    );
-    await upsertVerifiedBlobInTx(client, input.deploymentId, input.communityId, {
-      ownerKind: input.ownerKind,
-      ownerId: input.communityId,
-      ownerRev: input.configRevision,
-      storageKey: input.storageKey,
-      sha256: input.sha256,
-      cid: null,
-      mediaType: "image/jpeg",
-      byteLength: input.byteLength,
-      storagePath: input.storagePath,
-    });
-    if (input.pictureBinding !== null) {
+interface ImagePoll extends ImageRequest {
+  readonly token: string | null;
+}
+
+// Use the same lock order and authority checks at reservation and completion.
+// Older worker-only schemas have neither slot bindings nor poll columns.
+async function lockImageSlot(client: PgClient, input: ImageRequest) {
+  const { binding, slot } = input;
+  const { deploymentId, communityId } = binding;
+  const { matches, live } = await lockAndCheckLiveBinding(client, binding);
+  if (!matches) return;
+  const result = await client.query<ActiveDiscoveryRow & {
+    grant_expires_at_ms: string;
+    slot_binding: string | null;
+    slot_poll: string | null;
+  }>(
+    `SELECT s.*, to_jsonb(s)->>($3::text || '_binding') AS slot_binding,
+            to_jsonb(s)->>($3::text || '_poll') AS slot_poll
+       FROM community_discovery_state s
+      WHERE deployment_id=$1 AND community_id=$2 FOR UPDATE`,
+    [deploymentId, communityId, slot],
+  );
+  const state = result.rows[0];
+  if (!state || !activeMatchesLive(state, live) || state.resync_required || state.pending_generation !== null ||
+      state.generation !== input.generation || BigInt(state.response_version) !== input.responseVersion ||
+      state.slot_binding !== input.pictureBinding) return;
+
+  const checkedAtMs = input.clock();
+  if (!(input.checkedAtMs <= checkedAtMs && checkedAtMs < input.deadlineMs)) return;
+  const { httpsDeadlineMs } = await assertCommunityEligibleForHttpsInTx(client, deploymentId, communityId, checkedAtMs);
+  const deadlineMs = Math.min(input.deadlineMs, httpsDeadlineMs ?? 0, Number(state.grant_expires_at_ms));
+  if (!(checkedAtMs < deadlineMs)) return;
+  const path = slot === "avatar" ? state.display_json.avatarUrl : state.display_json.coverUrl;
+  return { path, token: state.slot_poll, checkedAtMs, deadlineMs };
+}
+
+async function deleteImageSlot(client: PgClient, input: ImageRequest) {
+  await client.query(
+    `DELETE FROM blob_refs WHERE deployment_id=$1 AND community_id=$2 AND owner_kind=$3 AND owner_id=$2`,
+    [input.binding.deploymentId, input.binding.communityId, "community_" + input.slot],
+  );
+}
+
+// Commit a new marker before any network I/O. Deleting a reference never
+// deletes this marker, so even a newer failed poll fences an older success.
+export async function reserveCommunityImagePoll(pool: PgPool, input: ImageRequest): Promise<ImagePoll | undefined> {
+  return withTransaction(pool, async client => {
+    const current = await lockImageSlot(client, input);
+    if (!current) return;
+    if (current.path === null) {
+      await deleteImageSlot(client, input);
+      const finished = input.clock();
+      insist(current.checkedAtMs <= finished && finished < current.deadlineMs, "image_clear_expired");
+      return;
+    }
+    if (current.path !== "/api/public/community/" + input.slot + ".jpg") return;
+    const token = input.pictureBinding === null ? null : randomUUID();
+    if (token !== null) {
+      const column = input.slot === "avatar" ? "avatar_poll" : "cover_poll";
       await client.query(
-        `UPDATE blob_refs SET picture_binding=$5
-          WHERE deployment_id=$1 AND community_id=$2 AND owner_kind=$3 AND owner_id=$2
-            AND owner_rev=$4 AND sha256=$6`,
-        [input.deploymentId, input.communityId, input.ownerKind, input.configRevision.toString(),
-          input.pictureBinding, input.sha256],
+        `UPDATE community_discovery_state SET ${column}=$3 WHERE deployment_id=$1 AND community_id=$2`,
+        [input.binding.deploymentId, input.binding.communityId, token],
       );
     }
-    return { applied: true };
+    const checkedAtMs = input.clock();
+    insist(current.checkedAtMs <= checkedAtMs && checkedAtMs < current.deadlineMs, "image_reservation_expired");
+    return { ...input, token, checkedAtMs, deadlineMs: current.deadlineMs };
   });
 }
 
-/**
- * Clears active community avatar/cover blob_refs on removal or failed refresh.
- * Acquires deployments FOR SHARE -> communities FOR UPDATE to prevent deadlocks with
- * concurrent discovery promotion/invalidation (Neon #3).
- */
-export async function clearCommunityImageBlob(
+// A null result is a failed fetch. Both outcomes must still own the slot.
+export async function commitCommunityImageBlob(
   pool: PgPool,
-  input: {
-    readonly deploymentId: string;
-    readonly communityId: Hex;
-    readonly expectedReconciliationVersion: bigint;
-    readonly expectedGeneration: string;
-    readonly expectedResponseVersion: bigint;
-    readonly failedBinding?: string | null;
-    readonly ownerKind: "community_avatar" | "community_cover";
-  },
+  poll: ImagePoll,
+  blob: { readonly sha256: Hex; readonly byteLength: number; readonly storagePath: string } | null,
 ): Promise<boolean> {
-  return withTransaction(pool, async (client) => {
-    const dep = await client.query<{ reconciliation_version: string; freeze_reason: string | null }>(
-      `SELECT reconciliation_version, freeze_reason FROM deployments WHERE deployment_id = $1 FOR SHARE`,
-      [input.deploymentId],
-    );
-    if (
-      dep.rowCount !== 1 ||
-      dep.rows[0]!.freeze_reason !== null ||
-      BigInt(dep.rows[0]!.reconciliation_version) !== input.expectedReconciliationVersion
-    ) {
+  // Only legacy ingestion can write without a reservation. It never clears
+  // a still-advertised path on a failed fetch.
+  if (poll.token === null && (poll.pictureBinding !== null || blob === null)) return false;
+  return withTransaction(pool, async client => {
+    const current = await lockImageSlot(client, poll);
+    if (!current || current.token !== poll.token || current.path !== "/api/public/community/" + poll.slot + ".jpg")
       return false;
+    const { deploymentId, communityId, configurationRevision } = poll.binding;
+    const ownerKind = poll.slot === "avatar" ? "community_avatar" : "community_cover";
+    await deleteImageSlot(client, poll);
+    if (blob) {
+      await upsertVerifiedBlobInTx(client, deploymentId, communityId, {
+        ...blob, ownerKind, ownerId: communityId, ownerRev: configurationRevision,
+        storageKey: blob.sha256, cid: null, mediaType: "image/jpeg",
+      });
+      if (poll.pictureBinding !== null) {
+        await client.query(
+          `UPDATE blob_refs SET picture_binding=$5
+            WHERE deployment_id=$1 AND community_id=$2 AND owner_kind=$3 AND owner_id=$2
+              AND owner_rev=$4 AND sha256=$6`,
+          [deploymentId, communityId, ownerKind, configurationRevision.toString(), poll.pictureBinding, blob.sha256],
+        );
+      }
     }
-    const commLock = await client.query(
-      `SELECT 1 FROM communities WHERE deployment_id = $1 AND community_id = $2 FOR UPDATE`,
-      [input.deploymentId, input.communityId],
-    );
-    if (commLock.rowCount !== 1) return false;
-
-    const state = await client.query<{
-      generation: string;
-      response_version: string;
-      picture_binding: string | null;
-      display_json: { avatarUrl?: string | null; coverUrl?: string | null };
-    }>(
-      `SELECT generation, response_version::text AS response_version, display_json,
-              to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding
-         FROM community_discovery_state
-        WHERE deployment_id = $1 AND community_id = $2
-        FOR SHARE`,
-      [input.deploymentId, input.communityId],
-    );
-    if (state.rowCount !== 1) return false;
-    const s = state.rows[0]!;
-    const currentUrl = input.ownerKind === "community_avatar" ? s.display_json.avatarUrl : s.display_json.coverUrl;
-    if (
-      s.generation !== input.expectedGeneration ||
-      BigInt(s.response_version) !== input.expectedResponseVersion ||
-      (currentUrl !== null && (!input.failedBinding || input.failedBinding !== s.picture_binding))
-    ) {
-      return false;
-    }
-    const del = await client.query(
-      `DELETE FROM blob_refs
-        WHERE deployment_id = $1 AND community_id = $2 AND owner_kind = $3 AND owner_id = $4`,
-      [input.deploymentId, input.communityId, input.ownerKind, input.communityId],
-    );
-    return (del.rowCount ?? 0) > 0;
+    const finished = poll.clock();
+    insist(current.checkedAtMs <= finished && finished < current.deadlineMs, "image_commit_expired");
+    return blob !== null;
   });
 }
 

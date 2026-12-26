@@ -45,6 +45,7 @@ function selection(req: IncomingMessage, tag: string, length: number):
   const match = req.headers["if-match"], none = req.headers["if-none-match"];
   if (match !== undefined && !matches(match, tag, false)) return { status: 412 };
   if (none !== undefined && matches(none, tag, true)) return { status: 304 };
+  if (req.method !== "GET") return { status: 200 };
   const range = req.headers.range;
   const validator = req.headersDistinct["if-range"];
   if (range === undefined || (validator && (validator.length !== 1 || validator[0] !== tag))) {

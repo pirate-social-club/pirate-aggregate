@@ -114,8 +114,10 @@ async function authorize(client: PgClient, route: MediaRoute, now: number) {
   if (!community?.discoveryFresh || !community.httpsVerified) throw new MissingMedia();
   const state = await client.query(`
     SELECT generation,verified_origin,bound_config_rev,bound_config_sha256,bound_controller_rev,
-      bound_origin_rev,installation_id,bound_reconciliation_version,resync_epoch,picture_binding
-    FROM community_discovery_state WHERE deployment_id=$1 AND community_id=$2`, [deploymentId,communityId]);
+      bound_origin_rev,installation_id,bound_reconciliation_version,resync_epoch,
+      CASE $3::text WHEN 'avatar' THEN avatar_binding WHEN 'cover' THEN cover_binding
+        WHEN 'artwork' THEN picture_binding END AS picture_binding
+    FROM community_discovery_state WHERE deployment_id=$1 AND community_id=$2`, [deploymentId,communityId,role]);
   if (state.rowCount !== 1) throw new MissingMedia();
   const { picture_binding, ...binding } = state.rows[0];
   let file: FileRef, current: boolean, edition: unknown;
@@ -143,7 +145,7 @@ async function authorize(client: PgClient, route: MediaRoute, now: number) {
     file = { sha256: image.sha256, type: "image/jpeg", length: Number(result.rows[0].byte_length) };
     current = image.sha256 === route.digest;
   }
-  const identity = JSON.stringify([binding, role === "media" ? null : picture_binding,
+  const identity = JSON.stringify([binding, picture_binding,
     head.web2.generation.toString(), community.proofs, edition, file]);
   return { file, current, identity, deadline, snapshot: head.snapshot };
 }

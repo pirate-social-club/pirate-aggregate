@@ -34,7 +34,7 @@ import { validateImageBytes } from "../core/media-probe.ts";
 import {
   allocateAuthorPollSeq,
   checkSongArtworkEligible,
-  clearCommunityImageBlob,
+  reserveCommunityImagePoll,
   commitCommunityImageBlob,
   commitSongArtworkBlob,
   invalidateCommunityDiscovery,
@@ -92,7 +92,8 @@ interface ActivePollContext {
     readonly grantExpiresAtMs: number;
     readonly resyncRequired: boolean;
     readonly pictureBinding: string | null;
-    readonly displayJson: { avatarUrl?: string | null; coverUrl?: string | null };
+    readonly avatarBinding: string | null;
+    readonly coverBinding: string | null;
   } | null;
 }
 
@@ -293,15 +294,18 @@ async function loadEligibleCommunityPollContext(
     grant_expires_at_ms: string;
     resync_required: boolean;
     picture_binding: string | null;
-    display_json: { avatarUrl?: string | null; coverUrl?: string | null };
+    avatar_binding: string | null;
+    cover_binding: string | null;
   }>(
     `SELECT verified_origin, bound_config_rev::text AS bound_config_rev, bound_config_sha256,
             bound_controller_rev::text AS bound_controller_rev, bound_origin_rev::text AS bound_origin_rev,
             installation_id, generation, active_seq::text AS active_seq,
             response_version::text AS response_version,
             grant_expires_at_ms::text AS grant_expires_at_ms,
-            resync_required, display_json,
-            to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding
+            resync_required,
+            to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding,
+            to_jsonb(community_discovery_state)->>'avatar_binding' AS avatar_binding,
+            to_jsonb(community_discovery_state)->>'cover_binding' AS cover_binding
        FROM community_discovery_state
       WHERE deployment_id = $1 AND community_id = $2`,
     [deploymentId, communityId],
@@ -344,7 +348,8 @@ async function loadEligibleCommunityPollContext(
             grantExpiresAtMs: Number(existingRow.grant_expires_at_ms),
             resyncRequired: existingRow.resync_required,
             pictureBinding: existingRow.picture_binding,
-            displayJson: existingRow.display_json,
+            avatarBinding: existingRow.avatar_binding,
+            coverBinding: existingRow.cover_binding,
           }
         : null,
     },
@@ -979,7 +984,7 @@ export async function pollCommunityAuthors(
  * Fetches optional canonical community avatar.jpg / cover.jpg JPEGs through the SSRF-guarded
  * egress client, reauthorizing BEFORE EACH sequential request (avatar and cover), enforces
  * structural JPEG validation & dimension caps, fences writes on active grant/generation/
- * response_version/display_json with post-lock clock resampling, and clears refs when removed
+ * response_version and the latest reservation for each path, and clears refs when removed
  * (PR2-R2 #16, Findings 19 & 20).
  */
 export async function pollCommunityImages(
@@ -995,98 +1000,45 @@ export async function pollCommunityImages(
 ): Promise<{ readonly avatarUpdated: boolean; readonly coverUpdated: boolean }> {
   const nowFn = input.clock ?? Date.now;
 
-  const processOneSlot = async (
-    slot: "avatar" | "cover",
-    expectedPath: "/api/public/community/avatar.jpg" | "/api/public/community/cover.jpg",
-    ownerKind: "community_avatar" | "community_cover",
-  ): Promise<boolean> => {
-    // Reauthorize independently before EACH request so authority loss during avatar fetch
-    // immediately prevents fetching cover.jpg from the old origin (PR2-R2 #16).
+  const processOneSlot = async (slot: "avatar" | "cover"): Promise<boolean> => {
+    // A previous slot may have used up the original grant or lost authority.
     const loaded = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn);
     if (!loaded.ok) return false;
-    const { binding, existingState } = loaded.ctx;
-    if (
-      existingState === null ||
-      existingState.resyncRequired ||
-      !stateBindingMatches(existingState, binding) ||
-      Math.min(loaded.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs) <= nowFn()
-    ) {
-      return false;
-    }
-    const dispUrl = slot === "avatar" ? existingState.displayJson.avatarUrl : existingState.displayJson.coverUrl;
-    if (dispUrl === null) {
-      await clearCommunityImageBlob(pool, {
-        deploymentId: input.deploymentId,
-        communityId: input.communityId,
-        expectedReconciliationVersion: binding.reconciliationVersion,
-        expectedGeneration: existingState.generation,
-        expectedResponseVersion: existingState.responseVersion,
-        ownerKind,
-      }).catch(() => {});
-      return false;
-    }
-    if (dispUrl !== expectedPath) return false;
-
-    // A failed refresh cannot leave mutable bytes advertised indefinitely.
-    const clear = async () => {
-      await clearCommunityImageBlob(pool, {
-        deploymentId: input.deploymentId, communityId: input.communityId, ownerKind,
-        expectedReconciliationVersion: binding.reconciliationVersion,
-        expectedGeneration: existingState.generation, expectedResponseVersion: existingState.responseVersion,
-        failedBinding: existingState.pictureBinding,
-      });
-      return false;
-    };
+    const { binding, existingState, checkedAtMs, httpsDeadlineMs } = loaded.ctx;
+    if (!existingState || existingState.resyncRequired || !stateBindingMatches(existingState, binding)) return false;
+    const poll = await reserveCommunityImagePoll(pool, {
+      binding, slot, generation: existingState.generation, responseVersion: existingState.responseVersion,
+      pictureBinding: slot === "avatar" ? existingState.avatarBinding : existingState.coverBinding,
+      checkedAtMs, deadlineMs: Math.min(httpsDeadlineMs, existingState.grantExpiresAtMs), clock: nowFn,
+    });
+    if (!poll) return false;
+    const dispatch = nowFn();
+    if (!(poll.checkedAtMs <= dispatch && dispatch < poll.deadlineMs)) return false;
     const res = await input.egress.fetch({
-      url: `${binding.canonicalOrigin}${expectedPath}`,
+      url: `${binding.canonicalOrigin}/api/public/community/${slot}.jpg`,
       policy: { kind: "community", verifiedOrigin: binding.canonicalOrigin },
       maxBytes: MAX_COMMUNITY_IMAGE_BYTES,
       timeoutMs: input.timeoutMs ?? 5_000,
     }).catch(() => null);
-    const recvMs = nowFn();
+    const received = nowFn();
+    if (!(dispatch <= received && received < poll.deadlineMs)) return false;
+    const completion = { ...poll, checkedAtMs: received };
     if (!res || res.status !== 200 || res.body.length > MAX_COMMUNITY_IMAGE_BYTES ||
-        recvMs < loaded.ctx.checkedAtMs || recvMs >= Math.min(loaded.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs))
-      return clear();
-    const ct = (res.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
-    if (ct !== "image/jpeg") return clear();
+        (res.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase() !== "image/jpeg") {
+      return commitCommunityImageBlob(pool, completion, null);
+    }
     try {
       validateImageBytes(res.body, { allowedTypes: ["image/jpeg"] });
     } catch {
-      return clear();
+      return commitCommunityImageBlob(pool, completion, null);
     }
-    const digest = sha256Hex(res.body);
-    const storagePath = await input.blobStore.put(digest, res.body);
-    const committed = await commitCommunityImageBlob(pool, {
-      deploymentId: input.deploymentId,
-      communityId: input.communityId,
-      expectedReconciliationVersion: binding.reconciliationVersion,
-      expectedGeneration: existingState.generation,
-      expectedResponseVersion: existingState.responseVersion,
-      pictureBinding: existingState.pictureBinding,
-      originalDeadlineMs: Math.min(loaded.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs),
-      expectedDisplayUrl: expectedPath,
-      nowMs: recvMs,
-      clock: nowFn,
-      ownerKind,
-      configRevision: binding.configurationRevision,
-      storageKey: digest,
-      sha256: digest,
-      byteLength: res.body.byteLength,
-      storagePath,
-    });
-    return committed.applied;
+    const sha256 = sha256Hex(res.body);
+    const storagePath = await input.blobStore.put(sha256, res.body);
+    return commitCommunityImageBlob(pool, completion, { sha256, byteLength: res.body.byteLength, storagePath });
   };
 
-  const avatarUpdated = await processOneSlot(
-    "avatar",
-    "/api/public/community/avatar.jpg",
-    "community_avatar",
-  ).catch(() => false);
-  const coverUpdated = await processOneSlot(
-    "cover",
-    "/api/public/community/cover.jpg",
-    "community_cover",
-  ).catch(() => false);
+  const avatarUpdated = await processOneSlot("avatar").catch(() => false);
+  const coverUpdated = await processOneSlot("cover").catch(() => false);
   return { avatarUpdated, coverUpdated };
 }
 

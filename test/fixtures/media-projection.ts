@@ -89,11 +89,45 @@ export async function mediaProjection(pool: PgPool, root: string) {
     return file.sha256;
   }
   const digest = await publish(1);
-  return { blobStore, avatar, cover, audio, content, digest, publish,
-    setAvatar(bytes?: Buffer) {
-      if (bytes) objects.set(avatarPath,bytes);
-      else objects.delete(avatarPath);
-    },
+  function setPicture(slot: "avatar" | "cover", bytes?: Buffer) {
+    const path = slot === "avatar" ? avatarPath : coverPath;
+    if (bytes) objects.set(path,bytes);
+    else objects.delete(path);
+  }
+
+  // Delay a successful write after the file is on disk, or a failed fetch
+  // before the worker handles the response. A second poll uses its own I/O.
+  async function deferredPicture(slot: "avatar" | "cover", success: boolean) {
+    const path = slot === "avatar" ? avatarPath : coverPath;
+    const stale = jpeg(68);
+    const reached = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const pending = pollCommunityImages(pool,{
+      ...input,
+      egress: { async fetch(request) {
+        if (new URL(request.url).pathname !== path) return egress.fetch(request);
+        if (success) return { status: 200, headers: { "content-type": "image/jpeg" }, body: stale };
+        reached.resolve();
+        await resume.promise;
+        return { status: 404, headers: { "content-type": "image/jpeg" }, body: Buffer.alloc(0) };
+      } },
+      blobStore: { ...blobStore, async put(key,bytes) {
+        const stored = await blobStore.put(key,bytes);
+        if (key === sha256Hex(stale)) {
+          reached.resolve();
+          await resume.promise;
+        }
+        return stored;
+      } },
+    });
+    assert.ok(await Promise.race([reached.promise.then(() => true), pending.then(() => false)]),
+      "Missing deferred picture operation");
+    return async () => {
+      resume.resolve();
+      return pending;
+    };
+  }
+  return { blobStore, avatar, cover, audio, content, digest, publish, setPicture, deferredPicture,
     pictures: () => pollCommunityImages(pool,input),
     artwork: () => pollSongArtwork(pool,input) };
 }
