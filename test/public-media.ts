@@ -392,6 +392,45 @@ export async function publicMedia(t: TestContext) {
     }
   });
 
+  await t.test("terminal song events cannot restore artwork without a fresh poll", async () => {
+    const removal = { hasArtwork: false, artworkSha256: null };
+    for (const [mode,change] of [
+      ["single",removal], ["snapshot",removal], ["staged",removal], ["stagedSnapshot",removal],
+      ["single","removed"], ["snapshot",{ visible: false }],
+      ["single",{ artworkSha256: sha256Hex(cover) }],
+      ["snapshot",{ chainRevision: "2" }], ["single",{ manifestSha256: sha256Hex("replacement") }],
+      ["omitted",{}],
+    ] as const) {
+      const pending = await data.artwork(async () => {
+        await data.restoreArtwork(mode,change,checkArtworkWithheld);
+        await checkArtworkWithheld();
+      });
+      assert.deepEqual(pending,{ updated: false, reason: "artwork_commit_fenced" });
+      await checkArtworkWithheld();
+      await request(detail.replace(post,second),200);
+      await request(detail.replace(north,south),200);
+      await request(avatarUrl,200);
+      await request(coverUrl,200);
+      assert.equal((await data.artwork()).updated,true);
+      await checkPictures();
+    }
+  });
+
+  await t.test("unchanged song approval keeps only the verified active edition", async () => {
+    await pool.query(`INSERT INTO blob_refs (deployment_id,community_id,owner_kind,owner_id,owner_rev,
+        sha256,storage_key,picture_binding,picture_manifest,picture_web2_generation)
+      SELECT deployment_id,community_id,owner_kind,owner_id,2,sha256,storage_key,picture_binding,$4,picture_web2_generation
+      FROM blob_refs WHERE deployment_id=$1 AND community_id=$2 AND owner_kind='artwork' AND owner_id=$3`,
+      [deploymentId,north,post,sha256Hex("other edition")]);
+    for (const mode of ["single","snapshot"] as const) {
+      await data.restoreArtwork(mode,{ titleOverride: "Temporary" });
+      const refs = await pool.query(`SELECT owner_rev FROM blob_refs WHERE deployment_id=$1 AND community_id=$2
+        AND owner_kind='artwork' AND owner_id=$3`,[deploymentId,north,post]);
+      assert.deepEqual(refs.rows,[{ owner_rev: "1" }]);
+      await checkPictures();
+    }
+  });
+
   await t.test("metadata removal and restoration within discovery catch-up revoke one slot", async () => {
     for (const [slot,mode] of [["avatar","single"],["cover","staged"],["avatar","snapshot"]] as const) {
       const finish = await data.deferredPicture(slot,true);

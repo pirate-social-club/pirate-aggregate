@@ -1004,6 +1004,52 @@ async function applyImmediateNegativePostSuppression(
   }
 }
 
+// Promotion keeps only the last state of each post. Before collapsing the
+// events, revoke artwork that lost approval anywhere along the way. An
+// omitted snapshot song starts with no approval, even if the tail adds it.
+async function applyArtworkRemovals(
+  client: PgClient,
+  binding: ExpectedDiscoveryBinding,
+  generation: string,
+  events: readonly StagedDeltaEventPayload[],
+  snapshot?: ReadonlyMap<Hex, StagedPostPayload>,
+) {
+  const seen = new Map<Hex, StagedPostPayload>();
+  const revoked = new Set<Hex>();
+  for (const event of events) {
+    // A removal withdraws the post ID just as it does during partial staging.
+    if (event.type === "post_removed") revoked.add(event.postId);
+    if (event.type !== "post_upsert" || event.post.kind !== "song") continue;
+    const post = event.post;
+    const previous = seen.get(post.postId) ?? (snapshot ? snapshot.get(post.postId) : post);
+    if (!previous || previous.kind !== "song" || isNegativePost(previous) || !previous.hasArtwork ||
+        isNegativePost(post) || !post.hasArtwork || previous.artworkSha256 !== post.artworkSha256 ||
+        previous.chainRevision !== post.chainRevision || previous.manifestSha256 !== post.manifestSha256) {
+      revoked.add(post.postId);
+    }
+    seen.set(post.postId, post);
+  }
+  if (!snapshot && !seen.size && !revoked.size) return;
+
+  // A retained reference must also match the previously active edition.
+  // The final upsert checks the new edition. Neither check needs migration 0004.
+  await client.query(
+    `DELETE FROM blob_refs b
+      WHERE b.deployment_id=$1 AND b.community_id=$2 AND b.owner_kind='artwork'
+        AND (b.owner_id=ANY($5::text[]) OR (
+          ($4::text[] IS NULL OR b.owner_id=ANY($4)) AND NOT EXISTS (
+          SELECT 1 FROM community_post_overlays o
+           WHERE o.deployment_id=b.deployment_id AND o.community_id=b.community_id
+             AND o.post_id=b.owner_id AND o.kind='song' AND o.bound_generation=$3
+             AND o.visible AND NOT o.withdrawn AND NOT o.lost_files AND o.approved_for_display
+             AND o.catalog_state IN ('published','waiting') AND o.has_artwork AND o.artwork_sha256=b.sha256
+             AND o.chain_revision=b.owner_rev
+             AND o.manifest_sha256=COALESCE(to_jsonb(b)->>'picture_manifest', o.manifest_sha256)
+        )))`,
+    [binding.deploymentId, binding.communityId, generation, snapshot ? null : [...seen.keys()], [...revoked]],
+  );
+}
+
 // A canonical path can disappear and return before the next display is
 // published. Apply the negative evidence first so the binding trigger also
 // invalidates any outstanding poll, even when the final path is identical.
@@ -2195,6 +2241,7 @@ export async function stageDiscoveryDeltaPage(
       for (const row of stagedRes.rows) {
         effectivePosts.set(row.post_id, row.payload_json);
       }
+      await applyArtworkRemovals(client, binding, page.generation, allEvents, effectivePosts);
       for (const evt of allEvents) {
         if (evt.type === "post_removed") {
           effectivePosts.delete(evt.postId);
@@ -2422,6 +2469,7 @@ export async function stageDiscoveryDeltaPage(
         );
       }
     } else {
+      await applyArtworkRemovals(client, binding, page.generation, allEvents);
       // Reduce allEvents per postId into final resulting disposition so historical edit-then-remove
       // replays resolve cleanly to removal, while verifying resulting positive states against tombstones.
       const finalPostState = new Map<
@@ -2753,26 +2801,14 @@ async function upsertOverlayRow(
     ],
   );
   if (post.kind === "song") {
-    if (!post.hasArtwork || post.artworkSha256 === null) {
-      await client.query(
-        `DELETE FROM blob_refs
-          WHERE deployment_id = $1
-            AND community_id = $2
-            AND owner_kind = 'artwork'
-            AND owner_id = $3`,
-        [deploymentId, communityId, post.postId],
-      );
-    } else {
-      await client.query(
-        `DELETE FROM blob_refs
-          WHERE deployment_id = $1
-            AND community_id = $2
-            AND owner_kind = 'artwork'
-            AND owner_id = $3
-            AND sha256 <> $4`,
-        [deploymentId, communityId, post.postId, post.artworkSha256],
-      );
-    }
+    const digest = !isNegativePost(post) && post.hasArtwork ? post.artworkSha256 : null;
+    await client.query(
+      `DELETE FROM blob_refs b
+        WHERE deployment_id=$1 AND community_id=$2 AND owner_kind='artwork' AND owner_id=$3
+          AND (sha256 IS DISTINCT FROM $4::text OR owner_rev <> $5
+            OR COALESCE(to_jsonb(b)->>'picture_manifest', $6::text) <> $6)`,
+      [deploymentId, communityId, post.postId, digest, post.chainRevision, post.manifestSha256],
+    );
   }
 }
 

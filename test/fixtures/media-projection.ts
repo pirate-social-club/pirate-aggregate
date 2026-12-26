@@ -9,7 +9,7 @@ import { pins } from "../../packages/public-api/authority.ts";
 import { deploymentId } from "../../packages/public-api/contract.ts";
 import { createDiscoveryPoller, pollCommunityImages, pollSongArtwork } from "../../packages/worker/discovery-poller.ts";
 import { createFileBlobStorage, hydratePendingPostRevisions } from "../../packages/worker/hydrator.ts";
-import { anchor, author, block, north, post, seed, start } from "./public-projection.ts";
+import { anchor, author, block, north, post, second, seed, start } from "./public-projection.ts";
 
 // One grayscale block, a DC difference and end of block. The variant
 // changes the encoded DC coefficient without changing the file size.
@@ -161,35 +161,60 @@ export async function mediaProjection(pool: PgPool, root: string) {
     return { base, head, features, communityDisplay, wire, parse, record, activeVersion: state.response_version };
   }
 
-  async function restorePath(slot: "avatar" | "cover", mode: "single" | "staged" | "snapshot",
-    afterStaging: () => Promise<void>) {
-    const { base, head, features, communityDisplay, parse, record } = await discoveryPages();
+  type Promotion = "single" | "staged" | "snapshot" | "stagedSnapshot" | "omitted";
+
+  async function promotePair(pages: Awaited<ReturnType<typeof discoveryPages>>, mode: Promotion,
+    firstEvent: object, lastEvent: object, afterStaging?: () => Promise<void>) {
+    const { base, head, parse, record } = pages;
     let attemptId: string | undefined;
-    if (mode === "snapshot") {
-      const snapshot = parse({ mode: "snapshot", snapshotId: "pictures", baseSeq: String(base),
-        offset: 0, totalCount: 1, complete: true, nextCursor: null, posts: [record] });
+    if (mode === "snapshot" || mode === "stagedSnapshot" || mode === "omitted") {
+      const other = (await pool.query(`SELECT manifest_sha256 FROM community_post_overlays
+        WHERE deployment_id=$1 AND community_id=$2 AND post_id=$3`,[deploymentId,north,second])).rows[0];
+      const otherRecord = { ...record, postId: second, manifestSha256: other.manifest_sha256,
+        songKey: songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId: north, postId: second }),
+        hasArtwork: false, artworkSha256: null };
+      const posts = mode === "omitted" ? [otherRecord] : [record,otherRecord];
+      posts.sort((a,b) => a.postId < b.postId ? -1 : 1);
+      const snapshot = parse({ mode: "snapshot", snapshotId: "pictures-"+base, baseSeq: String(base),
+        offset: 0, totalCount: posts.length, complete: true, nextCursor: null, posts });
       assert.ok(snapshot.mode === "snapshot");
       ({ attemptId } = await stageDiscoverySnapshotPage(pool,snapshot,{ enforceEligibilityAtMs: start }));
     }
-    const removed = { seq: String(base+1n), type: "meta_replaced", features,
-      communityDisplay: { ...communityDisplay, [slot+"Url"]: null } };
-    const restored = { seq: String(head), type: "meta_replaced", features, communityDisplay };
+    const first = { ...firstEvent, seq: String(base+1n) };
+    const last = { ...lastEvent, seq: String(head) };
     let chainId: string | undefined;
-    if (mode === "staged") {
-      const first = parse({ mode: "delta", since: String(base), seq: removed.seq, hasMore: true,
-        features: null, communityDisplay: null, events: [removed] });
-      assert.ok(first.mode === "delta");
-      const staged = await stageDiscoveryDeltaPage(pool,{ page: first, nowMs: start, enforceEligibility: true });
+    if (mode === "staged" || mode === "stagedSnapshot") {
+      const page = parse({ mode: "delta", since: String(base), seq: first.seq, hasMore: true,
+        features: null, communityDisplay: null, events: [first] });
+      assert.ok(page.mode === "delta");
+      const staged = await stageDiscoveryDeltaPage(pool,{ page, attemptId, nowMs: start, enforceEligibility: true });
       assert.equal(staged.committed,false);
       chainId = staged.chainId;
-      await afterStaging();
+      await afterStaging?.();
     }
-    const page = parse({ mode: "delta", since: chainId ? removed.seq : String(base), seq: restored.seq,
-      hasMore: false, events: chainId ? [restored] : [removed,restored] });
+    const page = parse({ mode: "delta", since: chainId ? first.seq : String(base), seq: last.seq,
+      hasMore: false, events: chainId ? [last] : [first,last] });
     assert.ok(page.mode === "delta");
     const result = await stageDiscoveryDeltaPage(pool,{ page, chainId, attemptId, nowMs: start, enforceEligibility: true });
     assert.equal(result.committed,true);
     await alignReceipt();
+  }
+
+  async function restorePath(slot: "avatar" | "cover", mode: Promotion, afterStaging: () => Promise<void>) {
+    const pages = await discoveryPages();
+    const restored = { type: "meta_replaced", features: pages.features, communityDisplay: pages.communityDisplay };
+    const removed = { ...restored, communityDisplay: { ...pages.communityDisplay, [slot+"Url"]: null } };
+    await promotePair(pages,mode,removed,restored,afterStaging);
+  }
+
+  async function restoreArtwork(mode: Promotion, change: "removed" | Record<string,unknown>,
+    afterStaging?: () => Promise<void>) {
+    const pages = await discoveryPages();
+    const restored = { type: "post_upsert", ...pages.record };
+    const first = change === "removed"
+      ? { type: "post_removed", postId: post, kind: "song", reasonCode: "withdrawn" }
+      : { ...restored, ...change };
+    await promotePair(pages,mode,first,restored,afterStaging);
   }
 
   async function alignReceipt() {
@@ -252,5 +277,5 @@ export async function mediaProjection(pool: PgPool, root: string) {
 
   return { blobStore, avatar, cover, audio, content, digest, publish, setPicture, deferredPicture,
     pictures: () => pollCommunityImages(pool,input),
-    artwork, restorePath, stageSong };
+    artwork, restorePath, restoreArtwork, stageSong };
 }
