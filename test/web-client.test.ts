@@ -214,8 +214,7 @@ test("dropping a credit leaves time to renew a closely following item grant", ()
   assert.ok(renew.due(3000, 6000));
   renew.schedule(3100, 6000);
   assert.equal(renew.due(5999, 6000), false);
-  renew.afterExpiry(6000, 6400);
-  assert.equal(renew.wake(6000), 6000);
+  renew.defer();
   assert.ok(renew.due(6000, 6400));
   assert.equal(renew.due(6000, 6400), false);
   renew.schedule(6100, 6400);
@@ -223,4 +222,22 @@ test("dropping a credit leaves time to renew a closely following item grant", ()
   assert.ok(renew.due(6250, 6400));
   renew.schedule(6300, 30000);
   assert.equal(renew.wake(6300), 25000);
+});
+
+test("a shorter grant can advance a pending retry without looping on stale responses", () => {
+  const renew = new Renewal();
+  renew.defer(true);
+  assert.equal(renew.due(6000, 30000), false);
+  renew.schedule(6100, 6400, true);
+  assert.ok(renew.due(6100, 6400));
+  renew.defer(true);
+  assert.equal(renew.due(6100, 6400), false);
+  assert.ok(renew.wake(6100) <= 6250);
+  assert.equal(renew.due(6400, 6400), false);
+  renew.schedule(6500, 9000);
+  renew.defer(true);
+  assert.ok(renew.due(8700, 9000));
+  renew.reset();
+  renew.defer(true);
+  assert.equal(renew.due(0, Infinity), false);
 });

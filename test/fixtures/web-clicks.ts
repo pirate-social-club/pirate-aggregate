@@ -270,7 +270,7 @@ async function expiresBeforeHandoff(page: Page, { api, web, pool }: Site) {
   assert.equal(page.url(), location);
 }
 
-async function closeDeadlines(page: Page, { api, web, pool }: Site, playing: boolean) {
+async function closeDeadlines(page: Page, { api, web, pool }: Site, playing: boolean, held = false) {
   // This song has a visible credit, no artist override and no open draws.
   const name = "Static in Bloom";
   const url = api + base + "/posts/" + south + "/" + post;
@@ -312,33 +312,62 @@ async function closeDeadlines(page: Page, { api, web, pool }: Site, playing: boo
     assert.equal(await count(), 0);
     await advance(3000);
     assert.equal(await count(), 1);
-    const early = grant(await browserJson(page, await read(0, url)), 3000);
+    const location = page.url();
+    const click = held && !playing;
+    let navigations = 0;
+    if (click) {
+      page.on("request", request => {
+        if (request.isNavigationRequest()) navigations++;
+      });
+      // Open song supersedes the queued renewal before dispatch, still at
+      // 3000 ms. Only the check for this deliberate click reaches the API.
+      const open = view.getByTestId("open-song");
+      await open.click();
+      assert.ok(await open.isDisabled());
+      assert.equal(await count(), 2);
+    }
+    const index = click ? 1 : 0;
+    const early = grant(await browserJson(page, await read(index, url)), 3000);
     assert.deepEqual(early.item, first.item);
     assert.deepEqual(early.authors, first.authors);
-    await release(0);
+    if (!held) await release(index);
 
     await advance(4000);
     await item(null);
     await advance(5999);
     assert.ok(await label.isVisible());
-    assert.equal(await count(), 1);
+    assert.equal(await count(), index + 1);
     await advance(6000);
     assert.equal(await label.count(), 0);
     assert.ok(await view.getByText("Unknown artist", { exact: true }).isVisible());
-    assert.equal(await count(), 2, "Recheck while the recording still has 400 ms left");
+    if (held) {
+      // No competing check at credit expiry. The buffered 200 is now too
+      // old for its credit, but the recording still has 300 ms to renew.
+      await advance(6100);
+      assert.equal(await count(), index + 1);
+      await release(index);
+      assert.equal(await label.count(), 0);
+      assert.equal(await count(), index + 2, "Retry immediately after the credit expires in transit");
+      if (audio) assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused));
+    } else {
+      assert.equal(await count(), 2, "Recheck while the recording still has 400 ms left");
+    }
 
     // The service clock is fixed. Omit the expired credit from the real
     // response only after observing its removal in the browser.
     await credit(start);
-    const extended = grant(await browserJson(page, await read(1, url)), 6000);
+    const extended = grant(await browserJson(page, await read(index + 1, url)), held ? 6100 : 6000);
     assert.equal(extended.authors.length, 0);
     assert.ok(extended.item.kind === "song");
     assert.equal(extended.item.mediaUrl, first.item.mediaUrl);
     assert.equal(extended.item.manifestSha256, first.item.manifestSha256);
     assert.ok(extended.item.deadlineMs > start + 10000);
-    await release(1);
-    await advance(7000);
-    assert.equal(await count(), 2);
+    await release(index + 1);
+    // Cross the old item deadline before a separate Communities retry is due.
+    await advance(held ? 6500 : 7000);
+    assert.equal(await count(), index + 2);
+    assert.equal(navigations, 0);
+    assert.equal(page.url(), location);
     assert.equal(await label.count(), 0);
     assert.ok(await view.getByText(name, { exact: true }).isVisible());
     if (audio) {
@@ -361,6 +390,10 @@ export async function checkClicks(site: Site, scenario: Scenario) {
     page => closeDeadlines(page, site, true));
   await scenario("song detail renews at credit expiry before the recording expires",
     page => closeDeadlines(page, site, false));
+  await scenario("a player check losing its credit in transit retries before the recording expires",
+    page => closeDeadlines(page, site, true, true));
+  await scenario("an Open song check losing its credit in transit refreshes without replaying the click",
+    page => closeDeadlines(page, site, false, true));
   await scenario("an accepted detail expiring just before handoff refreshes without leaving",
     page => expiresBeforeHandoff(page, site));
   for (const group of [true, false]) {

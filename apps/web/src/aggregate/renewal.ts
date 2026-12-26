@@ -6,11 +6,13 @@ export class Renewal {
   private scheduledFor = 0;
   private retryAt = Infinity;
   private delay = 750;
+  private expedited = false;
 
   reset() {
     this.checked = this.scheduledFor = 0;
     this.early = this.retryAt = Infinity;
     this.delay = 750;
+    this.expedited = false;
   }
 
   schedule(time: number, deadline: number, keepEarlier = false) {
@@ -18,6 +20,7 @@ export class Renewal {
     if (!keepEarlier) {
       this.retryAt = Infinity;
       this.delay = 750;
+      this.expedited = false;
     }
     if (deadline === this.checked) {
       this.early = Infinity;
@@ -37,20 +40,28 @@ export class Renewal {
     if (expiredRead) this.delay = Math.min(this.delay * 2, 3000);
   }
 
-  afterExpiry(time: number, nextDeadline: number) {
-    // A credit, draw or count has just gone away. If waiting 500 ms
-    // would spend at least half the next grant, read again now. This
-    // consumes the old timer only, leaving the next early check intact.
-    this.defer();
-    if (nextDeadline - time <= 1000) this.retryAt = performance.now();
-  }
-
   due(time: number, deadline: number) {
-    if (performance.now() >= this.retryAt) {
+    if (time >= deadline) return false;
+    if (this.retryAt !== Infinity) {
+      // Use the remaining grant at dispatch. Another response may have
+      // shortened it during backoff, or a credit may have expired in flight.
+      const tick = performance.now();
+      const half = (deadline - time) / 2;
+      if (this.retryAt - tick >= half) {
+        // Allow one immediate retry between successful reads. Repeated
+        // stale answers still leave a gap, even at the end of a grant.
+        if (!this.expedited) {
+          this.expedited = true;
+          this.retryAt = tick;
+        } else {
+          this.retryAt = Math.min(this.retryAt, tick + Math.max(100, half));
+        }
+      }
+      if (tick < this.retryAt) return false;
       this.retryAt = this.early = Infinity;
       return true;
     }
-    if (time < this.early || time >= deadline) return false;
+    if (time < this.early) return false;
     this.checked = this.scheduledFor;
     this.early = Infinity;
     return true;
