@@ -37,8 +37,10 @@ export async function mediaProjection(pool: PgPool, root: string) {
   objects.set(avatarPath, avatar);
   objects.set(coverPath, cover);
   objects.set("/api/public/posts/" + post + "/artwork", avatar);
+  let fetches = 0;
   const egress: EgressClient = {
     async fetch({ url }) {
+      fetches++;
       const body = objects.get(new URL(url).pathname);
       return { status: body ? 200 : 404, headers: { "content-type": "image/jpeg" }, body: body ?? Buffer.alloc(0) };
     },
@@ -267,6 +269,43 @@ export async function mediaProjection(pool: PgPool, root: string) {
       hasMore: false, events: [] }),start);
   }
 
+  async function interruptDelta(body: string) {
+    let requests = 0;
+    const poller = createDiscoveryPoller({ egress: { async fetch() {
+      if (++requests === 1) return { status: 200, headers: {}, body: Buffer.from(body) };
+      return { status: 504, headers: {}, body: Buffer.alloc(0) };
+    } } });
+    const result = await poller.pollCommunity({ pool, deploymentId, communityId: north, clock: input.clock });
+    assert.equal(requests,2);
+    assert.ok(result.status === "error" && result.code === "discovery_http_error");
+  }
+
+  async function stageDisplay(slot: "avatar" | "cover") {
+    const { base, head, wire, record, features, communityDisplay } = await discoveryPages(3);
+    const first = { type: "post_upsert", seq: String(base+1n), ...record };
+    const removed = { ...communityDisplay, name: "Pending", [slot+"Url"]: null };
+    await interruptDelta(wire({ mode: "delta", since: String(base), seq: first.seq, hasMore: true,
+      features: null, communityDisplay: removed, events: [first] }));
+    return () => refresh(north,wire({ mode: "delta", since: String(base), seq: String(head), hasMore: false,
+      events: [first,{ type: "meta_replaced", seq: String(base+2n), features, communityDisplay: removed },
+        { type: "meta_replaced", seq: String(head), features, communityDisplay }] }),start);
+  }
+
+  async function rebindDiscovery() {
+    const { base, wire, record } = await discoveryPages(0);
+    const pages = [
+      wire({ mode: "snapshot", snapshotId: "rebind", baseSeq: String(base), offset: 0,
+        totalCount: 1, complete: true, nextCursor: null, posts: [record] }),
+      wire({ mode: "delta", since: String(base), seq: String(base), hasMore: false, events: [] }),
+    ];
+    const poller = createDiscoveryPoller({ egress: { async fetch() {
+      return { status: 200, headers: {}, body: Buffer.from(pages.shift()!) };
+    } } });
+    const result = await poller.pollCommunity({ pool, deploymentId, communityId: north, clock: input.clock });
+    assert.ok(result.status === "ok" && result.mode === "snapshot");
+    await alignReceipt();
+  }
+
   // Stop before promotion. Retry from the active sequence with the identical
   // events and a later positive upsert only when the caller requests recovery.
   async function stageSong(mode: "delta" | "snapshot", ...changes: ("removed" | Record<string,unknown>)[]) {
@@ -297,14 +336,7 @@ export async function mediaProjection(pool: PgPool, root: string) {
       assert.ok(page.mode === "snapshot");
       await stageDiscoverySnapshotPage(pool,page,{ enforceEligibilityAtMs: start });
     } else {
-      let requests = 0;
-      const poller = createDiscoveryPoller({ egress: { async fetch() {
-        if (++requests === 1) return { status: 200, headers: {}, body: Buffer.from(wire(partial)) };
-        return { status: 504, headers: {}, body: Buffer.alloc(0) };
-      } } });
-      const result = await poller.pollCommunity({ pool, deploymentId, communityId: north, clock: input.clock });
-      assert.equal(requests,2);
-      assert.ok(result.status === "error" && result.code === "discovery_http_error");
+      await interruptDelta(wire(partial));
     }
     return async (nowMs: number = start) => {
       await refresh(north,wire({ mode: "delta", since: String(base), seq: String(head), hasMore: false,
@@ -322,5 +354,5 @@ export async function mediaProjection(pool: PgPool, root: string) {
 
   return { blobStore, avatar, cover, audio, content, digest, publish, setPicture, deferredPicture,
     pictures: () => pollCommunityImages(pool,input),
-    artwork, restorePath, restoreArtwork, stageSong, refreshSouth };
+    artwork, restorePath, restoreArtwork, stageSong, stageDisplay, refreshSouth, rebindDiscovery, fetchCount: () => fetches };
 }

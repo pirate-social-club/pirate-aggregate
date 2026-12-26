@@ -40,6 +40,7 @@ import {
   AggregateError,
   canonicalJson,
   HEX_ADDRESS_RE,
+  LOWER_UUID_V4_RE,
   hashJson,
   insist,
   requireBytes32,
@@ -2108,7 +2109,7 @@ export async function stageDiscoveryDeltaPage(
 
       // Immediately apply negative evidence to matching active state without extending grant or publishing positives.
       if (active !== null && !active.resync_required && active.generation === page.generation && activeMatchesLive(active, live)) {
-        await applyPictureRemovals(client, binding, serializedEvents, null);
+        await applyPictureRemovals(client, binding, serializedEvents, page.communityDisplay);
         let curFeatures: DiscoveryFeatures = { ...active.features_json };
         let featuresRestricted = false;
         for (const evt of serializedEvents) {
@@ -10551,6 +10552,56 @@ export async function upsertCommunityAuthors(
   });
 }
 
+interface PollDiscoveryRow extends ActiveDiscoveryRow {
+  readonly bound_config_sha256: Hex;
+  readonly installation_id: Hex;
+  readonly grant_expires_at_ms: string;
+  readonly max_local_grant_seconds: number;
+  readonly receipt_ms: string;
+  readonly needs_snapshot: boolean;
+  readonly picture_binding: string | null;
+  readonly avatar_binding: string | null;
+  readonly cover_binding: string | null;
+  readonly avatar_poll: string | null;
+  readonly cover_poll: string | null;
+}
+
+// Keep the old state visible to discovery so it can replace an unusable grant.
+export async function readDiscoveryPollState(
+  client: PgPool | PgClient, deploymentId: string, communityId: Hex, lock?: "share" | "update",
+): Promise<PollDiscoveryRow | undefined> {
+  const result = await client.query<PollDiscoveryRow>(
+    `SELECT s.*, d.max_local_grant_seconds, floor(extract(epoch FROM s.last_ok_at)*1000) AS receipt_ms,
+            (s.resync_required OR s.pending_generation IS NOT NULL
+             OR s.bound_reconciliation_version <> d.reconciliation_version
+             OR s.active_seq <> s.highest_head_seq OR s.compaction_floor_seq > s.active_seq
+             OR EXISTS (SELECT FROM community_generation_watermarks w
+               WHERE w.deployment_id=s.deployment_id AND w.community_id=s.community_id
+                 AND w.generation=s.generation AND w.retired)) AS needs_snapshot
+       FROM community_discovery_state s JOIN deployments d USING (deployment_id)
+      WHERE s.deployment_id=$1 AND s.community_id=$2
+      ${lock === "update" ? "FOR UPDATE OF s" : lock === "share" ? "FOR SHARE OF s" : ""}`,
+    [deploymentId, communityId],
+  );
+  const row = result.rows[0];
+  if (!row) return;
+  // Worker-only schemas before 0004 have no picture bindings or reservations.
+  return { ...row, picture_binding: row.picture_binding ?? null, avatar_binding: row.avatar_binding ?? null,
+    cover_binding: row.cover_binding ?? null, avatar_poll: row.avatar_poll ?? null, cover_poll: row.cover_poll ?? null };
+}
+
+export function pictureGrantDeadline(state: PollDiscoveryRow, nowMs: number): number {
+  const issued = Number(state.issued_at_ms), grant = Number(state.grant_expires_at_ms);
+  // Legacy workers rely on the receipt cap already applied by the wire validator.
+  const receipt = state.picture_binding === null ? issued : Number(state.receipt_ms);
+  const span = state.max_local_grant_seconds * 1000;
+  if (state.needs_snapshot || !LOWER_UUID_V4_RE.test(state.generation) ||
+      ![issued,receipt,grant].every(Number.isSafeInteger) || issued <= 0 || issued > nowMs ||
+      receipt <= 0 || receipt > nowMs || issued >= grant ||
+      span < 1000 || span > MAX_PRODUCTION_LOCAL_GRANT_SECONDS * 1000) return 0;
+  return Math.min(grant, issued + span, receipt + span);
+}
+
 interface ImageRequest {
   readonly web2Generation: bigint;
   readonly binding: ExpectedDiscoveryBinding;
@@ -10574,21 +10625,10 @@ async function lockImageSlot(client: PgClient, input: ImageRequest) {
   const { deploymentId, communityId } = binding;
   const { matches, live } = await lockAndCheckLiveBinding(client, binding);
   if (!matches) return;
-  const result = await client.query<ActiveDiscoveryRow & {
-    grant_expires_at_ms: string;
-    slot_binding: string | null;
-    slot_poll: string | null;
-  }>(
-    `SELECT s.*, to_jsonb(s)->>($3::text || '_binding') AS slot_binding,
-            to_jsonb(s)->>($3::text || '_poll') AS slot_poll
-       FROM community_discovery_state s
-      WHERE deployment_id=$1 AND community_id=$2 FOR UPDATE`,
-    [deploymentId, communityId, slot],
-  );
-  const state = result.rows[0];
-  if (!state || !activeMatchesLive(state, live) || state.resync_required || state.pending_generation !== null ||
-      state.generation !== input.generation || BigInt(state.response_version) !== input.responseVersion ||
-      state.slot_binding !== input.pictureBinding) return;
+  const state = await readDiscoveryPollState(client, deploymentId, communityId, "update");
+  if (!state || !activeMatchesLive(state, live) || state.generation !== input.generation ||
+      BigInt(state.response_version) !== input.responseVersion ||
+      state[slot === "avatar" ? "avatar_binding" : "cover_binding"] !== input.pictureBinding) return;
 
   const checkedAtMs = input.clock();
   if (!(input.checkedAtMs <= checkedAtMs && checkedAtMs < input.deadlineMs)) return;
@@ -10596,10 +10636,10 @@ async function lockImageSlot(client: PgClient, input: ImageRequest) {
     client, deploymentId, communityId, checkedAtMs, true,
   );
   if (input.web2Generation !== web2Generation) return;
-  const deadlineMs = Math.min(input.deadlineMs, httpsDeadlineMs ?? 0, Number(state.grant_expires_at_ms));
+  const deadlineMs = Math.min(input.deadlineMs, httpsDeadlineMs ?? 0, pictureGrantDeadline(state, checkedAtMs));
   if (!(checkedAtMs < deadlineMs)) return;
   const path = slot === "avatar" ? state.display_json.avatarUrl : state.display_json.coverUrl;
-  return { path, token: state.slot_poll, checkedAtMs, deadlineMs };
+  return { path, token: slot === "avatar" ? state.avatar_poll : state.cover_poll, checkedAtMs, deadlineMs };
 }
 
 async function deleteImageSlot(client: PgClient, input: ImageRequest) {
@@ -10809,34 +10849,12 @@ async function evaluateSongArtworkEligibilityInTx(
   }
   const pr = revRes.rows[0]!;
 
-  const stateRes = await client.query<{
-    verified_origin: string;
-    bound_config_rev: string;
-    bound_config_sha256: Hex;
-    bound_controller_rev: string;
-    bound_origin_rev: string;
-    installation_id: Hex;
-    generation: string;
-    response_version: string;
-    grant_expires_at_ms: string;
-    resync_required: boolean;
-    picture_binding: string | null;
-    features_json: DiscoveryFeatures;
-  }>(
-    `SELECT verified_origin, bound_config_rev::text AS bound_config_rev, bound_config_sha256,
-            bound_controller_rev::text AS bound_controller_rev, bound_origin_rev::text AS bound_origin_rev,
-            installation_id, generation, response_version::text AS response_version,
-            grant_expires_at_ms::text AS grant_expires_at_ms, resync_required, features_json,
-            to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding
-       FROM community_discovery_state
-      WHERE deployment_id = $1 AND community_id = $2
-      ${input.forCommit ? "FOR SHARE" : ""}`,
-    [input.deploymentId, input.communityId],
-  );
-  if (stateRes.rowCount !== 1 || stateRes.rows[0]!.resync_required) {
+  const s = await readDiscoveryPollState(client, input.deploymentId, input.communityId, input.forCommit ? "share" : undefined);
+  if (!s || BigInt(s.bound_reconciliation_version) !== liveRecVer) {
     return { eligible: false, reason: "discovery_not_ready" };
   }
-  const s = stateRes.rows[0]!;
+  const grantDeadline = pictureGrantDeadline(s, input.nowMs);
+  if (!(input.nowMs < grantDeadline)) return { eligible: false, reason: "discovery_not_ready" };
   if (input.expectedGeneration !== undefined && s.generation !== input.expectedGeneration) {
     return { eligible: false, reason: "generation_changed" };
   }
@@ -10930,7 +10948,7 @@ async function evaluateSongArtworkEligibilityInTx(
     overlayKind: ov.kind,
     overlayChainRev: BigInt(ov.chain_revision),
     overlayManifestSha256: ov.manifest_sha256,
-    discoveryGrantExpiresAtMs: Number(s.grant_expires_at_ms),
+    discoveryGrantExpiresAtMs: grantDeadline,
     features: s.features_json,
     kind: "song",
     rating: pr.rating,

@@ -10,13 +10,13 @@ import type { TestContext } from "node:test";
 import pg from "pg";
 import { sha256Hex } from "../packages/core/identity.ts";
 import { computeIpfsUnixfsUri, MAX_AUDIO_BYTES } from "../packages/core/manifests.ts";
-import { withTransaction } from "../packages/db/store.ts";
+import { freezeDeployment, updateTipWatcherState, withTransaction } from "../packages/db/store.ts";
 import { deploymentId, parseCommunity, parsePost, parseSongs } from "../packages/public-api/contract.ts";
 import { createReadHandler } from "../packages/public-api/http.ts";
 import { createReadService } from "../services/public-api.ts";
 import { openIsolatedTestDatabase } from "./fixtures/isolated-deployments.ts";
 import { jpeg, mediaProjection } from "./fixtures/media-projection.ts";
-import { anchor, generation, north, post, second, south, start } from "./fixtures/public-projection.ts";
+import { anchor, block, generation, north, post, second, south, start } from "./fixtures/public-projection.ts";
 
 async function listen(server: Server) {
   server.listen(0,"localhost");
@@ -502,6 +502,33 @@ export async function publicMedia(t: TestContext) {
     }
   });
 
+  await t.test("an interrupted delta display revokes a slot before its metadata event", async () => {
+    for (const slot of ["avatar","cover"] as const) {
+      const before = await display();
+      const finish = await data.deferredPicture(slot,true);
+      let promote!: () => Promise<void>;
+      try {
+        promote = await data.stageDisplay(slot);
+        const state = (await pool.query(`SELECT avatar_poll,cover_poll,display_json FROM community_discovery_state
+          WHERE deployment_id=$1 AND community_id=$2`,[deploymentId,north])).rows[0];
+        assert.equal(state[slot+"_poll"],null);
+        assert.equal(state.display_json[slot+"Url"],null);
+        assert.equal((await display())?.name,before?.name);
+        assert.equal((await pool.query(`SELECT 1 FROM blob_refs WHERE deployment_id=$1 AND community_id=$2
+          AND owner_kind=$3`,[deploymentId,north,"community_"+slot])).rowCount,0);
+        await checkPictures(slot);
+      } finally {
+        const result = await finish();
+        assert.equal(slot === "avatar" ? result.avatarUpdated : result.coverUpdated,false);
+      }
+      await checkPictures(slot);
+      await promote();
+      await checkPictures(slot);
+      await data.pictures();
+      await checkPictures();
+    }
+  });
+
   await t.test("metadata removal and restoration within discovery catch-up revoke one slot", async () => {
     for (const [slot,mode] of [["avatar","single"],["cover","staged"],["avatar","snapshot"]] as const) {
       const finish = await data.deferredPicture(slot,true);
@@ -626,6 +653,67 @@ export async function publicMedia(t: TestContext) {
     }
     await data.pictures();
     await data.artwork();
+    await checkPictures();
+  });
+
+  await t.test("picture polls require the current discovery grant after same-head recovery", async () => {
+    async function noPictures() {
+      const before = data.fetchCount();
+      assert.deepEqual(await data.artwork(),{ updated: false, reason: "discovery_not_ready" });
+      assert.deepEqual(await data.pictures(),{ avatarUpdated: false, coverUpdated: false });
+      assert.equal(data.fetchCount(),before);
+      assert.equal(await display(),null);
+      for (const path of [art,avatarUrl,coverUrl]) await request(path,404,conditional);
+    }
+
+    // Sequence loss does not rotate a picture binding. Completion must recheck the grant itself.
+    const late = await data.artwork(async () => {
+      await pool.query(`UPDATE community_discovery_state SET highest_head_seq=active_seq+1
+        WHERE deployment_id=$1 AND community_id=$2`,[deploymentId,north]);
+    });
+    assert.deepEqual(late,{ updated: false, reason: "artwork_commit_fenced" });
+    await noPictures();
+    await pool.query(`UPDATE community_discovery_state SET highest_head_seq=active_seq,
+      last_ok_at=to_timestamp($3) WHERE deployment_id=$1 AND community_id=$2`,[deploymentId,north,start/1000-30]);
+    await noPictures();
+    await pool.query(`UPDATE community_discovery_state SET last_ok_at=to_timestamp($3)
+      WHERE deployment_id=$1 AND community_id=$2`,[deploymentId,north,start/1000]);
+    const retire = (value: boolean) => pool.query(`UPDATE community_generation_watermarks SET retired=$4
+      WHERE deployment_id=$1 AND community_id=$2 AND generation=$3`,[deploymentId,north,generation,value]);
+    assert.equal((await retire(true)).rowCount,1);
+    try {
+      await noPictures();
+    } finally {
+      await retire(false);
+    }
+    await checkPictures();
+
+    const pending = await data.artwork(async () => {
+      const frozen = await freezeDeployment(pool,deploymentId,"source_unavailable");
+      assert.equal(frozen.frozen,true);
+      // Model the scanner clearing the freeze at the same served head. The old grant stays in place.
+      const restored = await pool.query(`UPDATE deployments SET freeze_reason=NULL WHERE deployment_id=$1
+        AND served_block=$2 AND served_block_hash=$3 AND reconciliation_version=$4`,
+        [deploymentId,block,anchor,frozen.reconciliationVersion.toString()]);
+      assert.equal(restored.rowCount,1);
+      const watcher = await updateTipWatcherState(pool,{ deploymentId,
+        expectedReconciliationVersion: frozen.reconciliationVersion, expectedServedBlock: BigInt(block),
+        expectedServedBlockHash: anchor, observedTipBlock: BigInt(block), observedTipHash: anchor,
+        coveredFromBlock: BigInt(block), ok: true, lastError: null, observedAtMs: start });
+      assert.equal(watcher.updated,true);
+    });
+    assert.deepEqual(pending,{ updated: false, reason: "artwork_commit_fenced" });
+    const stale = await pool.query(`SELECT 1 FROM community_discovery_state s JOIN deployments d USING (deployment_id)
+      WHERE s.deployment_id=$1 AND s.community_id=$2 AND s.bound_reconciliation_version<>d.reconciliation_version
+        AND NOT s.resync_required AND s.grant_expires_at_ms>$3`,[deploymentId,north,start]);
+    assert.equal(stale.rowCount,1);
+    await noPictures();
+    await data.rebindDiscovery();
+    await request(media,200);
+    assert.equal((await song()).artworkUrl,null);
+    for (const path of [art,avatarUrl,coverUrl]) await request(path,404);
+    assert.equal((await data.artwork()).updated,true);
+    assert.deepEqual(await data.pictures(),{ avatarUpdated: true, coverUpdated: true });
     await checkPictures();
   });
 

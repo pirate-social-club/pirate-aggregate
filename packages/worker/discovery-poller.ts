@@ -34,6 +34,8 @@ import { validateImageBytes } from "../core/media-probe.ts";
 import {
   allocateAuthorPollSeq,
   checkSongArtworkEligible,
+  readDiscoveryPollState,
+  pictureGrantDeadline,
   reserveCommunityImagePoll,
   commitCommunityImageBlob,
   commitSongArtworkBlob,
@@ -82,6 +84,7 @@ interface ActivePollContext {
   readonly binding: ExpectedDiscoveryBinding;
   readonly existingState: {
     readonly verifiedOrigin: string;
+    readonly boundReconciliationVersion: bigint;
     readonly boundConfigRev: bigint;
     readonly boundConfigSha256: Hex;
     readonly boundControllerRev: bigint;
@@ -91,6 +94,7 @@ interface ActivePollContext {
     readonly activeSeq: bigint;
     readonly responseVersion: bigint;
     readonly grantExpiresAtMs: number;
+    readonly pictureDeadlineMs: number;
     readonly resyncRequired: boolean;
     readonly pictureBinding: string | null;
     readonly avatarBinding: string | null;
@@ -282,35 +286,7 @@ async function loadEligibleCommunityPollContext(
     return { ok: false, reason: elig.status };
   }
 
-  const stateRes = await pool.query<{
-    verified_origin: string;
-    bound_config_rev: string;
-    bound_config_sha256: Hex;
-    bound_controller_rev: string;
-    bound_origin_rev: string;
-    installation_id: Hex;
-    generation: string;
-    active_seq: string;
-    response_version: string;
-    grant_expires_at_ms: string;
-    resync_required: boolean;
-    picture_binding: string | null;
-    avatar_binding: string | null;
-    cover_binding: string | null;
-  }>(
-    `SELECT verified_origin, bound_config_rev::text AS bound_config_rev, bound_config_sha256,
-            bound_controller_rev::text AS bound_controller_rev, bound_origin_rev::text AS bound_origin_rev,
-            installation_id, generation, active_seq::text AS active_seq,
-            response_version::text AS response_version,
-            grant_expires_at_ms::text AS grant_expires_at_ms,
-            resync_required,
-            to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding,
-            to_jsonb(community_discovery_state)->>'avatar_binding' AS avatar_binding,
-            to_jsonb(community_discovery_state)->>'cover_binding' AS cover_binding
-       FROM community_discovery_state
-      WHERE deployment_id = $1 AND community_id = $2`,
-    [deploymentId, communityId],
-  );
+  const existingRow = await readDiscoveryPollState(pool, deploymentId, communityId);
 
   const binding: ExpectedDiscoveryBinding = {
     deploymentId,
@@ -328,7 +304,6 @@ async function loadEligibleCommunityPollContext(
     canonicalOrigin: comm.origin_url,
   };
 
-  const existingRow = stateRes.rowCount === 1 ? stateRes.rows[0]! : null;
   return {
     ok: true,
     ctx: {
@@ -339,6 +314,7 @@ async function loadEligibleCommunityPollContext(
       existingState: existingRow
         ? {
             verifiedOrigin: existingRow.verified_origin,
+            boundReconciliationVersion: BigInt(existingRow.bound_reconciliation_version),
             boundConfigRev: BigInt(existingRow.bound_config_rev),
             boundConfigSha256: existingRow.bound_config_sha256,
             boundControllerRev: BigInt(existingRow.bound_controller_rev),
@@ -348,7 +324,8 @@ async function loadEligibleCommunityPollContext(
             activeSeq: BigInt(existingRow.active_seq),
             responseVersion: BigInt(existingRow.response_version),
             grantExpiresAtMs: Number(existingRow.grant_expires_at_ms),
-            resyncRequired: existingRow.resync_required,
+            pictureDeadlineMs: pictureGrantDeadline(existingRow, checkedAtMs),
+            resyncRequired: existingRow.needs_snapshot,
             pictureBinding: existingRow.picture_binding,
             avatarBinding: existingRow.avatar_binding,
             coverBinding: existingRow.cover_binding,
@@ -364,6 +341,7 @@ function stateBindingMatches(
 ): boolean {
   return (
     existing.verifiedOrigin === binding.canonicalOrigin &&
+    existing.boundReconciliationVersion === binding.reconciliationVersion &&
     existing.boundConfigRev === binding.configurationRevision &&
     existing.boundConfigSha256 === binding.configurationSha256 &&
     existing.boundControllerRev === binding.controllerRevision &&
@@ -1012,7 +990,7 @@ export async function pollCommunityImages(
       binding, slot, web2Generation: loaded.ctx.web2Generation,
       generation: existingState.generation, responseVersion: existingState.responseVersion,
       pictureBinding: slot === "avatar" ? existingState.avatarBinding : existingState.coverBinding,
-      checkedAtMs, deadlineMs: Math.min(httpsDeadlineMs, existingState.grantExpiresAtMs), clock: nowFn,
+      checkedAtMs, deadlineMs: Math.min(httpsDeadlineMs, existingState.pictureDeadlineMs), clock: nowFn,
     });
     if (!poll) return false;
     const dispatch = nowFn();
@@ -1103,7 +1081,7 @@ export async function pollSongArtwork(
     existingState.generation !== pre.expectedGeneration || existingState.responseVersion !== pre.expectedResponseVersion ||
     live.ctx.web2Generation !== pre.web2Generation || existingState.pictureBinding !== pre.pictureBinding ||
     pre.deadlineMs === undefined || !Number.isFinite(pre.deadlineMs) ||
-    !(dispatchAtMs < Math.min(pre.deadlineMs, live.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs))
+    !(dispatchAtMs < Math.min(pre.deadlineMs, live.ctx.httpsDeadlineMs, existingState.pictureDeadlineMs))
   ) {
     return { updated: false, reason: "eligibility_lost" };
   }
@@ -1115,7 +1093,7 @@ export async function pollSongArtwork(
     timeoutMs: input.timeoutMs ?? 5_000,
   });
   const recvMs = nowFn();
-  const originalDeadlineMs = Math.min(pre.deadlineMs, live.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs);
+  const originalDeadlineMs = Math.min(pre.deadlineMs, live.ctx.httpsDeadlineMs, existingState.pictureDeadlineMs);
   if (!(dispatchAtMs <= recvMs && recvMs < originalDeadlineMs)) return { updated: false, reason: "eligibility_lost" };
   if (res.status !== 200 || res.body.length > MAX_SONG_ARTWORK_BYTES)
     return { updated: false, reason: "artwork_http_error" };
