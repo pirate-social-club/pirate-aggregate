@@ -13,7 +13,7 @@ import { createReadService } from "../../services/public-api.ts";
 import { openIsolatedTestDatabase } from "./isolated-deployments.ts";
 import { seedFeedCatalog, seedWebCatalog } from "./web-catalog.ts";
 
-async function listen(server: Server) {
+export async function listen(server: Server) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return "http://127.0.0.1:" + (server.address() as AddressInfo).port;
@@ -53,8 +53,8 @@ export async function browserJson(page: Page, response: BrowserResponse) {
 }
 
 // Run after the HTTP suites. Migration 0003 reserves cluster-wide roles.
-export async function withSite(browser: Browser, clock: () => number, run: (site: Site) => Promise<void>,
-  catalog?: "feed" | "share") {
+export async function withDatabase(clock: () => number, run: (pool: PgPool,
+  config: Parameters<typeof createReadService>[0], root: string) => Promise<void>) {
   const db = await openIsolatedTestDatabase(process.env.DATABASE_URL);
   const { pool, schemaName: schema } = db;
   const roles = [schema + "_reader", schema + "_writer"];
@@ -79,9 +79,25 @@ export async function withSite(browser: Browser, clock: () => number, run: (site
     });
     created = true;
     const blobRoot = join(root, "blobs");
-    const seed = catalog ? seedFeedCatalog : seedWebCatalog;
-    await seed(pool, blobRoot, browser);
     const config = { schema, blobRoot, clock, readerUrl: urls[0].href, snapshotWriterUrl: urls[1].href };
+    await run(pool, config, root);
+  } finally {
+    try {
+      if (created) {
+        await db.adminPool.query(`DROP SCHEMA ${schema} CASCADE`);
+        await db.adminPool.query(`DROP ROLE ${roles.join(",")},aggregate_reader,aggregate_snapshot_writer`);
+      }
+    } finally {
+      await Promise.all([db.close(), root && rm(root, { recursive: true, force: true })]);
+    }
+  }
+}
+
+export async function withSite(browser: Browser, clock: () => number, run: (site: Site) => Promise<void>,
+  catalog?: "feed" | "share") {
+  await withDatabase(clock, async (pool, config, root) => {
+    const seed = catalog ? seedFeedCatalog : seedWebCatalog;
+    await seed(pool, config.blobRoot, browser);
     const outdir = join(root, "web");
     if (catalog === "share") {
       // Only Chromium sees this synthetic origin. The suite maps it to
@@ -124,14 +140,5 @@ export async function withSite(browser: Browser, clock: () => number, run: (site
       if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
       await service.close();
     }
-  } finally {
-    try {
-      if (created) {
-        await db.adminPool.query(`DROP SCHEMA ${schema} CASCADE`);
-        await db.adminPool.query(`DROP ROLE ${roles.join(",")},aggregate_reader,aggregate_snapshot_writer`);
-      }
-    } finally {
-      await Promise.all([db.close(), root && rm(root, { recursive: true, force: true })]);
-    }
-  }
+  });
 }

@@ -2,92 +2,20 @@ import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { chromium, type Browser, type Page } from "playwright";
+import { chromium, type Page } from "playwright";
 import { deploymentId, parseCommunity, parsePost } from "../packages/public-api/contract.ts";
 import { base, scope } from "./fixtures/feed-journey.ts";
 import { selectBacking, video } from "./fixtures/mixed-projection.ts";
 import { north, post, start } from "./fixtures/public-projection.ts";
 import { artist, community } from "./fixtures/web-catalog.ts";
-import { installClock } from "./fixtures/web-clicks.ts";
+import { documents, firstDetails, imagesReady, isolated, mirror, type Size } from "./fixtures/isolated-web.ts";
 import { withSite, type Site } from "./fixtures/web-site.ts";
 
-const screens = { desktop: { width: 1440, height: 960 }, phone: { width: 390, height: 844 } };
-type Size = keyof typeof screens;
 type Kind = "community" | "song" | "video";
-const mirror = "https://mirror.invalid";
 const song = scope + "/p/" + post;
 const songApi = base + "/posts/" + north + "/" + post;
 const request = { deploymentId, communityId: north, nowMs: start };
 const preview = 'meta[property^="og:"], link[rel="canonical"], [data-initial-route]';
-
-// A same-document navigation can discard a body from Chromium's network
-// inspector. Save the exact bytes the isolated router hands to the browser.
-const documents = new WeakMap<Page, string>();
-const firstDetails = new WeakMap<Page, { url: string; body: unknown }>();
-
-async function isolated(browser: Browser, site: Site, size: Size, run: (page: Page) => Promise<void>,
-  afterHtml?: () => Promise<void>, mirrorEntry = false) {
-  const { web, api } = site;
-  assert.equal(web, "https://aggregate.invalid");
-  assert.match(api, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/);
-  const context = await browser.newContext({
-    viewport: screens[size], isMobile: size === "phone", hasTouch: size === "phone",
-    serviceWorkers: "block", timezoneId: "UTC", permissions: ["clipboard-read", "clipboard-write"],
-  });
-  try {
-    context.setDefaultTimeout(10_000);
-    const page = await context.newPage();
-    await page.addInitScript(() => Object.defineProperty(window, "entryLength", { value: history.length }));
-    await installClock(page);
-    const errors: Error[] = [];
-    page.on("pageerror", error => errors.push(error));
-    let blocked = 0;
-    await context.route("**/*", async route => {
-      const req = route.request();
-      const url = new URL(req.url());
-      const headers = await req.allHeaders();
-      // The mirror can serve only the three static files. All data still
-      // comes from the configured aggregate, including the artwork.
-      const staticFile = mirrorEntry && url.origin === mirror &&
-        ["/index.html", "/styles.css", "/app.js"].includes(url.pathname);
-      if ((!staticFile && url.origin !== web) || url.username || url.password || req.method() !== "GET" ||
-          headers.cookie || headers.authorization || headers.referer) {
-        blocked++;
-        return route.abort();
-      }
-      // Hold the first detail read until the already delivered preview is out of date.
-      if (url.pathname === songApi && afterHtml) {
-        const edit = afterHtml;
-        afterHtml = undefined;
-        await edit();
-      }
-      const response = await route.fetch({ url: api + url.pathname + url.search, maxRedirects: 0 });
-      assert.equal(response.headers()["set-cookie"], undefined);
-      if (req.isNavigationRequest()) documents.set(page, await response.text());
-      // Rejecting a superseded edition cancels the fetch and its clones.
-      // Capture the first actual JSON response before handing it to the app.
-      if (url.pathname.startsWith(base + "/") && !firstDetails.has(page) &&
-          response.headers()["content-type"]?.startsWith("application/json")) {
-        firstDetails.set(page, { url: req.url(), body: await response.json() });
-      }
-      await route.fulfill({ response });
-    });
-    await run(page);
-    assert.equal(blocked, 0, "Unexpected origin, method, credentials or referrer");
-    assert.deepEqual(errors, []);
-    assert.deepEqual(await context.cookies(), []);
-    assert.equal(context.pages().length, 1);
-    assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
-  } finally {
-    // A renewal can leave a reauthorized picture in flight. Finish its
-    // real HTTP read before closing the context, even on assertion failure.
-    try {
-      await context.unrouteAll({ behavior: "wait" });
-    } finally {
-      await context.close();
-    }
-  }
-}
 
 async function open(page: Page, web: string, path: string, detail: string, suffix = "") {
   const canonical = web + path.slice(1);
@@ -129,16 +57,6 @@ async function open(page: Page, web: string, path: string, detail: string, suffi
   assert.equal(response.status(), 200);
   assert.equal(first.url, response.url());
   return { tags, canonical, data: first.body };
-}
-
-// Do not leave a view or advance its permission clock while the browser
-// is still waiting for an intercepted picture from that view.
-async function imagesReady(page: Page) {
-  await page.evaluate(async () => {
-    await document.fonts.ready;
-    for (const image of Array.from(document.images)) image.loading = "eager";
-  });
-  await page.waitForFunction(() => Array.from(document.images).every(i => i.complete && i.naturalWidth > 0));
 }
 
 async function capture(page: Page, name: string) {
