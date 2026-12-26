@@ -30,12 +30,13 @@ function configuration(height: number, [origin, config]: readonly Log[], first: 
   return { height, revision: Number(revision), publisher, configUri: uri(file), configSha256: word(hash) };
 }
 
-export function suffix(input: Evidence, histories: History[], nowMs: number): { configs: Config[]; songs: Song[] } {
+export function suffix(input: Evidence, histories: History[], nowMs: number, configOnly = false): { configs: Config[]; songs: Song[] } {
   const { pins } = input;
   const [first] = reduceHistory(pins, input.histories, nowMs);
   assert(Array.isArray(histories) && histories.length === 2 &&
     histories[0].providerGroup !== histories[1].providerGroup, "Independent providers");
   const { safe, tip, blocks } = histories[0];
+  if (configOnly) assert.equal(safe, 104n);
   assert([100n, 102n, 104n, 106n, 108n].includes(safe) && tip === safe + 1n, "Safe pin");
   for (const source of histories) {
     const original = input.histories.find(h => h.providerGroup === source.providerGroup);
@@ -53,7 +54,7 @@ export function suffix(input: Evidence, histories: History[], nowMs: number): { 
     assert(block.number === BigInt(height) && block.hash === blockHash(height) &&
       block.parentHash === blocks[i - 1].hash && block.timestampSec === blocks[i - 1].timestampSec + 1 &&
       block.timestampSec * 1000 <= nowMs, "Extension header");
-    const events = schedule[height] ?? [];
+    const events = (schedule[height] ?? []).filter(e => !configOnly || e === "config");
     assert(Array.isArray(block.receipts) && block.receipts.length === events.length, "Receipt count");
     let index = 0;
     for (const [tx, event] of events.entries()) {

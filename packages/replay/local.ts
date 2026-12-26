@@ -56,7 +56,7 @@ function drawCutoff(raw: unknown, edition: Verified, atMs: number, enabled: bool
 }
 
 // One complete song snapshot, an empty catch-up, then optionally one withdrawal.
-export function reduceLocal(pins: Pins, edition: Verified, pages: Page[], nowMs: number): Local {
+export function reduceLocal(pins: Pins, edition: Verified, pages: Page[], nowMs: number, config = "1"): Local {
   const { communityId, installationId, origin, postId, songKey, manifestSha256, revision } = edition;
   requirePage(pins.chainId === 6343 && revision === "1" && origin.startsWith("https://")
     && new URL(origin).origin === origin);
@@ -69,7 +69,7 @@ export function reduceLocal(pins: Pins, edition: Verified, pages: Page[], nowMs:
   const binding = {
     chainId: pins.chainId, directoryAddress: pins.directory.address, postsAddress: pins.posts.address,
     communityId, installationId, canonicalOrigin: origin, configurationSha256: edition.configSha256,
-    configurationRevision: "1", controllerRevision: "1", originRevision: "1",
+    configurationRevision: config, controllerRevision: "1", originRevision: "1",
   };
   const { name } = record(snapshot.communityDisplay);
   requirePage(typeof name === "string" && name.trim().length > 0 && name.length <= 120);

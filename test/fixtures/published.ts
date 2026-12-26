@@ -49,8 +49,8 @@ async function archive(name: string, input: Evidence, links: Awaited<ReturnType<
   const { files, pictures, ...raw } = input;
   const inventory: { key: string; sha256: string; length: number }[] = [];
   const root = process.env.REPLAY_OUTPUT!;
-  async function retain(objects: [string, Buffer][]) {
-    for (const [key, bytes] of objects.sort(([a], [b]) => a < b ? -1 : 1)) {
+  async function retain(objects: readonly [string, Buffer][]) {
+    for (const [key, bytes] of objects.toSorted(([a], [b]) => a < b ? -1 : 1)) {
       const sha256 = digest(bytes);
       await writeFile(join(root, sha256), bytes);
       inventory.push({ key, sha256, length: bytes.length });
