@@ -5,8 +5,9 @@ ALTER TABLE community_discovery_state
   ADD COLUMN cover_binding uuid NOT NULL DEFAULT gen_random_uuid(),
   ADD COLUMN avatar_poll uuid,
   ADD COLUMN cover_poll uuid;
-ALTER TABLE blob_refs ADD COLUMN picture_binding uuid, ADD COLUMN picture_manifest text;
-GRANT SELECT (picture_binding, picture_manifest) ON blob_refs TO aggregate_reader;
+ALTER TABLE blob_refs ADD COLUMN picture_binding uuid, ADD COLUMN picture_manifest text,
+  ADD COLUMN picture_web2_generation numeric(20,0);
+GRANT SELECT (picture_binding, picture_manifest, picture_web2_generation) ON blob_refs TO aggregate_reader;
 GRANT SELECT (audio_duration_samples_48k) ON post_revisions TO aggregate_reader;
 
 -- Keep verified references across ordinary renewals. Each mutable path
@@ -52,7 +53,11 @@ SELECT b.deployment_id, b.community_id, b.owner_kind, b.owner_id, b.owner_rev,
    AND b.sha256 <> '0x' || repeat('0',64) AND v.byte_length > 0 AND (
     (b.owner_kind='audio' AND b.cid=v.cid AND v.media_type='audio/mpeg' AND v.byte_length<=26214400)
     OR (b.owner_kind='post_manifest' AND b.cid=v.cid AND v.media_type='application/json' AND v.byte_length<=1048576)
-    OR (b.cid IS NULL AND b.picture_binding=CASE b.owner_kind
+    OR (b.cid IS NULL AND EXISTS (
+          SELECT 1 FROM proof_authorities a
+           WHERE a.deployment_id=b.deployment_id AND a.proof_type='web2'
+             AND a.generation=b.picture_web2_generation
+        ) AND b.picture_binding=CASE b.owner_kind
           WHEN 'community_avatar' THEN s.avatar_binding
           WHEN 'community_cover' THEN s.cover_binding
           WHEN 'artwork' THEN s.picture_binding

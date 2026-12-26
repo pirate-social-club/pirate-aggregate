@@ -76,6 +76,7 @@ export interface CommunityDiscoveryPoller {
 }
 
 interface ActivePollContext {
+  readonly web2Generation: bigint;
   readonly checkedAtMs: number;
   readonly httpsDeadlineMs: number;
   readonly binding: ExpectedDiscoveryBinding;
@@ -332,6 +333,7 @@ async function loadEligibleCommunityPollContext(
     ok: true,
     ctx: {
       checkedAtMs,
+      web2Generation: BigInt(web2Auth.generation),
       httpsDeadlineMs: elig.httpsDeadlineMs,
       binding,
       existingState: existingRow
@@ -1007,7 +1009,8 @@ export async function pollCommunityImages(
     const { binding, existingState, checkedAtMs, httpsDeadlineMs } = loaded.ctx;
     if (!existingState || existingState.resyncRequired || !stateBindingMatches(existingState, binding)) return false;
     const poll = await reserveCommunityImagePoll(pool, {
-      binding, slot, generation: existingState.generation, responseVersion: existingState.responseVersion,
+      binding, slot, web2Generation: loaded.ctx.web2Generation,
+      generation: existingState.generation, responseVersion: existingState.responseVersion,
       pictureBinding: slot === "avatar" ? existingState.avatarBinding : existingState.coverBinding,
       checkedAtMs, deadlineMs: Math.min(httpsDeadlineMs, existingState.grantExpiresAtMs), clock: nowFn,
     });
@@ -1073,6 +1076,7 @@ export async function pollSongArtwork(
   });
   if (
     !pre.eligible ||
+    pre.web2Generation === undefined ||
     pre.displayedRev === undefined ||
     pre.expectedArtworkSha256 === undefined ||
     pre.pictureManifest === undefined ||
@@ -1097,7 +1101,7 @@ export async function pollSongArtwork(
     existingState === null || existingState.resyncRequired || !stateBindingMatches(existingState, binding) ||
     binding.reconciliationVersion !== pre.expectedReconciliationVersion || binding.canonicalOrigin !== pre.canonicalOrigin ||
     existingState.generation !== pre.expectedGeneration || existingState.responseVersion !== pre.expectedResponseVersion ||
-    existingState.pictureBinding !== pre.pictureBinding ||
+    live.ctx.web2Generation !== pre.web2Generation || existingState.pictureBinding !== pre.pictureBinding ||
     pre.deadlineMs === undefined || !Number.isFinite(pre.deadlineMs) ||
     !(dispatchAtMs < Math.min(pre.deadlineMs, live.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs))
   ) {
@@ -1142,6 +1146,7 @@ export async function pollSongArtwork(
     communityId: input.communityId,
     postId,
     pictureBinding: existingState.pictureBinding,
+    web2Generation: pre.web2Generation,
     pictureManifest: pre.pictureManifest,
     originalDeadlineMs,
     displayedRev: pre.displayedRev,

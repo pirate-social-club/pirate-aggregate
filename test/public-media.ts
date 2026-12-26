@@ -311,6 +311,106 @@ export async function publicMedia(t: TestContext) {
     }
   });
 
+  await t.test("metadata removal and restoration within discovery catch-up revoke one slot", async () => {
+    for (const [slot,mode] of [["avatar","single"],["cover","staged"],["avatar","snapshot"]] as const) {
+      const finish = await data.deferredPicture(slot,true);
+      try {
+        await data.restorePath(slot,mode,() => checkPictures(slot));
+        const state = (await pool.query(`SELECT avatar_poll,cover_poll,display_json
+          FROM community_discovery_state WHERE community_id=$1`,[north])).rows[0];
+        assert.equal(state.display_json[slot+"Url"],"/api/public/community/"+slot+".jpg");
+        assert.equal(state[slot+"_poll"],null);
+        await checkPictures(slot);
+      } finally {
+        const result = await finish();
+        assert.equal(slot === "avatar" ? result.avatarUpdated : result.coverUpdated,false);
+      }
+      await checkPictures(slot);
+      await data.pictures();
+      await checkPictures();
+    }
+  });
+
+  await t.test("only the same Web2 generation can retain or finish a picture", async () => {
+    async function replaceAuthority(generation: number) {
+      await withTransaction(pool,async client => {
+        await client.query(`UPDATE proof_authorities SET generation=$1,invalidated_at=$2
+          WHERE deployment_id=$3 AND proof_type='web2'`,[generation,start/1000-16+generation,deploymentId]);
+        await client.query(`UPDATE communities SET web2_accepted_gen=$1,web2_observed_at=$2
+          WHERE deployment_id=$3 AND community_id=$4`,[generation,start/1000-15+generation,deploymentId,north]);
+      });
+    }
+    async function checkRevoked() {
+      const pictures = await display();
+      assert.equal(pictures?.avatar,null);
+      assert.equal(pictures?.cover,null);
+      assert.equal((await song()).artworkUrl,null);
+      for (const path of [avatarUrl,coverUrl,art]) await request(path,404,conditional);
+      await request(media,200);
+    }
+
+    const same = await data.deferredPicture("cover",true);
+    try {
+      await pool.query(`UPDATE proof_authorities SET verifier=$1 WHERE deployment_id=$2 AND proof_type='web2'`,
+        ["0x"+"5".repeat(40),deploymentId]);
+      await checkPictures();
+    } finally {
+      assert.equal((await same()).coverUpdated,true);
+    }
+    await data.pictures();
+
+    const late = await data.deferredPicture("cover",true);
+    try {
+      assert.deepEqual(await data.artwork(() => replaceAuthority(2)),{ updated: false, reason: "artwork_commit_fenced" });
+      await checkRevoked();
+    } finally {
+      assert.equal((await late()).coverUpdated,false);
+    }
+    await checkRevoked();
+    await data.pictures();
+    assert.equal((await song()).artworkUrl,null);
+    await data.artwork();
+    await checkPictures();
+
+    const failed = await data.deferredPicture("cover",false);
+    try {
+      await replaceAuthority(3);
+    } finally {
+      await failed();
+    }
+    // A stale failure must leave the prior reference untouched, even though
+    // the reader now excludes it by generation.
+    const retained = await pool.query(`SELECT picture_web2_generation FROM blob_refs
+      WHERE deployment_id=$1 AND community_id=$2 AND owner_kind='community_cover'`,[deploymentId,north]);
+    assert.deepEqual(retained.rows,[{ picture_web2_generation: "2" }]);
+    await checkRevoked();
+    await data.artwork();
+    assert.equal((await display())?.avatar,null);
+    await data.pictures();
+    await checkPictures();
+  });
+
+  await t.test("artwork writes roll back on clock regression or either deadline", async () => {
+    const grant = (offset: number) => pool.query(`UPDATE community_discovery_state SET grant_expires_at_ms=$1
+      WHERE deployment_id=$2 AND community_id=$3`,[start+offset,deploymentId,north]);
+    await pool.query(`DELETE FROM blob_refs WHERE deployment_id=$1 AND community_id=$2
+      AND owner_kind='artwork' AND owner_id=$3`,[deploymentId,north,post]);
+    for (const [fresh,finish] of [[28000,27000],[1000,1000],[27000,-1]] as const) {
+      let stored = false, samples = 0;
+      const result = await data.artwork(async () => {
+        await grant(fresh);
+        stored = true;
+      }, () => stored && ++samples > 1 ? start+finish : start);
+      assert.equal(samples,2);
+      assert.deepEqual(result,{ updated: false, reason: "artwork_commit_fenced" });
+      await grant(27000);
+      assert.equal((await song()).artworkUrl,null);
+      await request(art,404);
+    }
+    assert.equal((await data.artwork()).updated,true);
+    await checkPictures();
+  });
+
   await t.test("picture replacement, failed refresh, resync and generation rotation", async () => {
     data.setPicture("avatar",jpeg(51));
     await data.pictures();

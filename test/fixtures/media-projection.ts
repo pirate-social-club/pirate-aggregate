@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { canonicalJson, sha256Hex } from "../../packages/core/identity.ts";
+import { validateDiscoveryResponse } from "../../packages/core/discovery.ts";
+import { canonicalJson, sha256Hex, songKeyOf } from "../../packages/core/identity.ts";
 import { computeIpfsUnixfsUri, UNREGISTERED_OWNER_POLICY_HASH as policyHash,
   UNREGISTERED_OWNER_POLICY_VERSION as policyVersion } from "../../packages/core/manifests.ts";
-import { admitDeployment, withTransaction, type PgPool } from "../../packages/db/store.ts";
+import { admitDeployment, stageDiscoveryDeltaPage, stageDiscoverySnapshotPage, withTransaction, type PgPool } from "../../packages/db/store.ts";
 import type { EgressClient } from "../../packages/net/egress.ts";
 import { pins } from "../../packages/public-api/authority.ts";
 import { deploymentId } from "../../packages/public-api/contract.ts";
@@ -127,7 +128,72 @@ export async function mediaProjection(pool: PgPool, root: string) {
       return pending;
     };
   }
+  // Use the wire validator and the same page staging and promotion as the poller.
+  async function restorePath(slot: "avatar" | "cover", mode: "single" | "staged" | "snapshot",
+    afterStaging: () => Promise<void>) {
+    const state = (await pool.query(`SELECT * FROM community_discovery_state
+      WHERE deployment_id=$1 AND community_id=$2`,[deploymentId,north])).rows[0];
+    const binding = { chainId: 6343, directoryAddress: pins.directory.address, postsAddress: pins.posts.address,
+      communityId: north, installationId: state.installation_id, configurationRevision: "1",
+      configurationSha256: configHash, controllerRevision: "1", originRevision: "1", canonicalOrigin: state.verified_origin };
+    const expectedBinding = { ...binding, deploymentId, isTestnet: true, reconciliationVersion: 0n,
+      configurationRevision: 1n, controllerRevision: 1n, originRevision: 1n };
+    const base = BigInt(state.active_seq), head = base+2n;
+    let version = BigInt(state.response_version);
+    const features = state.features_json, communityDisplay = state.display_json;
+    function parse(fields: object) {
+      return validateDiscoveryResponse(JSON.stringify({
+        schema: "pirate.community-discovery/1", binding, generation: state.generation,
+        headSeq: String(head), compactionFloorSeq: "0", responseVersion: String(++version),
+        issuedAtMs: start-500, expiresAtMs: start+27000, features, communityDisplay,
+        livePostsComplete: true, livePosts: [], openDrawsComplete: true, openDraws: [], ...fields,
+      }), { expectedBinding, expectedGeneration: state.generation, receivedAtMs: start, expectedOffset: 0 });
+    }
+    let attemptId: string | undefined;
+    if (mode === "snapshot") {
+      const songKey = songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId: north, postId: post });
+      const snapshot = parse({ mode: "snapshot", snapshotId: "pictures", baseSeq: String(base),
+        offset: 0, totalCount: 1, complete: true, nextCursor: null, posts: [{
+          kind: "song", postId: post, songKey, chainRevision: "1", manifestSha256: digest,
+          visible: true, withdrawn: false, lostFiles: false, catalogState: "published",
+          titleOverride: null, artistOverride: null, hasArtwork: true, artworkSha256: sha256Hex(avatar),
+          approvedForDisplay: true, activities: { study: true, karaoke: true, dance: true }, expiresAtMs: null,
+        }] });
+      assert.ok(snapshot.mode === "snapshot");
+      ({ attemptId } = await stageDiscoverySnapshotPage(pool,snapshot,{ enforceEligibilityAtMs: start }));
+    }
+    const removed = { seq: String(base+1n), type: "meta_replaced", features,
+      communityDisplay: { ...communityDisplay, [slot+"Url"]: null } };
+    const restored = { seq: String(head), type: "meta_replaced", features, communityDisplay };
+    let chainId: string | undefined;
+    if (mode === "staged") {
+      const first = parse({ mode: "delta", since: String(base), seq: removed.seq, hasMore: true,
+        features: null, communityDisplay: null, events: [removed] });
+      assert.ok(first.mode === "delta");
+      const staged = await stageDiscoveryDeltaPage(pool,{ page: first, nowMs: start, enforceEligibility: true });
+      assert.equal(staged.committed,false);
+      chainId = staged.chainId;
+      await afterStaging();
+    }
+    const page = parse({ mode: "delta", since: chainId ? removed.seq : String(base), seq: restored.seq,
+      hasMore: false, events: chainId ? [restored] : [removed,restored] });
+    assert.ok(page.mode === "delta");
+    const result = await stageDiscoveryDeltaPage(pool,{ page, chainId, attemptId, nowMs: start, enforceEligibility: true });
+    assert.equal(result.committed,true);
+    // Promotion uses database time. Align the receipt with the fixture clock.
+    await pool.query(`UPDATE community_discovery_state SET last_ok_at=to_timestamp($1)
+      WHERE deployment_id=$2 AND community_id=$3`,[start/1000,deploymentId,north]);
+  }
+
+  async function artwork(afterStorage?: () => Promise<void>, clock: () => number = input.clock) {
+    return pollSongArtwork(pool,{ ...input, clock, blobStore: { ...blobStore, async put(key,bytes) {
+      const stored = await blobStore.put(key,bytes);
+      await afterStorage?.();
+      return stored;
+    } } });
+  }
+
   return { blobStore, avatar, cover, audio, content, digest, publish, setPicture, deferredPicture,
     pictures: () => pollCommunityImages(pool,input),
-    artwork: () => pollSongArtwork(pool,input) };
+    artwork, restorePath };
 }
