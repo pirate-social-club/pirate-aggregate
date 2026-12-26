@@ -8,6 +8,8 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { withTransaction } from "../packages/db/store.ts";
 import { deploymentId, parseAuthor, parseFeed, parseLive, parsePost, type FeedItem } from "../packages/public-api/contract.ts";
+import { videoHttp } from "./video-http.ts";
+import { videoRace } from "./video-race.ts";
 import { createReadService } from "../services/public-api.ts";
 import { openIsolatedTestDatabase } from "./fixtures/isolated-deployments.ts";
 import { empty, live, mixedProjection, uuid, video } from "./fixtures/mixed-projection.ts";
@@ -124,6 +126,9 @@ export async function publicMixed(t: TestContext) {
       clip.replace(video,live),session.replace(live,video)]) await request(path,404);
   });
 
+  await videoHttp(t, pool, base, data);
+  await videoRace(t, pool, schema, urls[0].href, urls[1].href, data);
+
   await t.test("chain log order wins ties with Live and references are scoped to the returned items",async () => {
     const all = await feed();
     assert.deepEqual(all.items.map(i => [i.kind,i.communityId,i.postId]),[
@@ -140,7 +145,7 @@ export async function publicMixed(t: TestContext) {
     assert.ok(item.kind === "video");
     assert.deepEqual(item,all.items[0]);
     assert.deepEqual([item.manifestSha256,item.videoUuid,item.mediaUrl,item.deadlineMs],
-      [data.digest,uuid,null,start+12000]);
+      [data.digest,uuid,"/v1/"+deploymentId+clip+"/r/1/"+data.digest+"/media",start+12000]);
     assert.deepEqual([item.backingSongPostId,item.backingSongRev,item.backingSongManifestSha256,item.backingSongTitle],
       [post,"1",data.backing,"Backing track"]);
     const card = await readLive();

@@ -78,6 +78,11 @@ jobs:
         run: npm test
       - name: Install the isolated browser
         run: ./node_modules/.bin/playwright install chromium --only-shell
+      - name: Decode and seek the isolated video on desktop and mobile
+        env:
+          DATABASE_URL: postgres://pirate:pirate_test_password@127.0.0.1:5432/pirate_aggregate_test
+          PIRATE_AGGREGATE_TEST_SCHEMA_ALLOWED: "1"
+        run: node --test test/video.browser.ts
       - name: Exercise the browser build against the isolated public API
         env:
           DATABASE_URL: postgres://pirate:pirate_test_password@127.0.0.1:5432/pirate_aggregate_test

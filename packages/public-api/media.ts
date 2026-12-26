@@ -1,15 +1,16 @@
 import type { Hex } from "viem";
 import { HEX_BYTES32_RE, parseStrictJson, requireNonZeroBytes32, requireUint64String,
   sha256Hex } from "../core/identity.ts";
-import { MAX_AUDIO_BYTES, MAX_CONFIG_MANIFEST_BYTES, MAX_POST_MANIFEST_BYTES,
+import { MAX_AUDIO_BYTES, MAX_CONFIG_MANIFEST_BYTES, MAX_POST_MANIFEST_BYTES, MAX_VIDEO_BYTES,
   parseAndVerifySongManifest, probeMp3Audio48k, verifyIpfsBytes } from "../core/manifests.ts";
-import { validateImageBytes } from "../core/media-probe.ts";
+import { validateImageBytes, validateMp4Bytes } from "../core/media-probe.ts";
 import type { PgClient, PgPool } from "../db/store.ts";
 import { extractIssuingPolicy } from "../worker/hydrator.ts";
 import { authority, directory, pins } from "./authority.ts";
 import { catalog } from "./catalog.ts";
 import { deploymentId, type Song } from "./contract.ts";
 import { transaction } from "./database.ts";
+import { resolveVideos, type VideoStream } from "./videos.ts";
 import type { BlobReader } from "./lyrics.ts";
 
 export type MediaRoute = { endpoint: "bytes"; communityId: string; digest: string } & (
@@ -39,6 +40,7 @@ type FileRef = {
   length: number;
   type: string;
   audio?: { uri: string; samples: number };
+  video?: VideoStream["video"];
 };
 
 // Call only for an already authorized card. No file paths or parsed projections
@@ -116,24 +118,44 @@ async function authorize(client: PgClient, route: MediaRoute, now: number) {
     SELECT generation,verified_origin,bound_config_rev,bound_config_sha256,bound_controller_rev,
       bound_origin_rev,installation_id,bound_reconciliation_version,resync_epoch,
       CASE $3::text WHEN 'avatar' THEN avatar_binding WHEN 'cover' THEN cover_binding
-        WHEN 'artwork' THEN picture_binding END AS picture_binding
-    FROM community_discovery_state WHERE deployment_id=$1 AND community_id=$2`, [deploymentId,communityId,role]);
+        WHEN 'artwork' THEN picture_binding END AS picture_binding,
+      (SELECT r.backing_song_post_id FROM posts p
+          JOIN post_revisions r USING (deployment_id,community_id,post_id)
+          WHERE p.deployment_id=$1 AND p.community_id=$2 AND p.post_id=$4 AND p.kind='video'
+            AND r.revision=1) AS backing
+    FROM community_discovery_state WHERE deployment_id=$1 AND community_id=$2`,
+    [deploymentId, communityId, role, "postId" in route ? route.postId : null]);
   if (state.rowCount !== 1) throw new MissingMedia();
-  const { picture_binding, ...binding } = state.rows[0];
+  const { backing, picture_binding, ...binding } = state.rows[0];
   let file: FileRef, current: boolean, edition: unknown;
   let deadline = community.deadlineMs;
   if ("postId" in route) {
     const target = { community_id: communityId, post_id: route.postId };
-    const { songs } = await catalog(client, head, communities, [target], communityId);
-    const song = songs[0];
-    if (!song || song.postId !== route.postId || song.communityId !== communityId) throw new MissingMedia();
-    const files = await songFiles(client, song);
-    const selected = files?.[route.role];
-    if (!files || !selected) throw new MissingMedia();
-    file = selected;
-    current = route.revision === song.displayedRevision && route.digest === song.manifestSha256;
-    edition = [song.displayedRevision, song.manifestSha256, files.author, files.config, files.revision];
-    deadline = song.deadlineMs;
+    const { songs } = await catalog(client, head, communities, [
+      { ...target, post_id: backing ?? route.postId },
+    ], communityId);
+    if (backing) {
+      if (route.role !== "media") throw new MissingMedia();
+      const dependencies = new Map(songs.map(s => [s.communityId + s.postId, s]));
+      const [clip] = await resolveVideos(client, head, communities, [target], dependencies, new Map());
+      if (!clip?.stream || clip.item.postId !== route.postId || clip.item.communityId !== communityId) {
+        throw new MissingMedia();
+      }
+      file = clip.stream;
+      current = route.revision === clip.item.displayedRevision && route.digest === clip.item.manifestSha256;
+      edition = [clip.item.displayedRevision, clip.item.manifestSha256, clip.stream.identity];
+      deadline = clip.item.deadlineMs;
+    } else {
+      const song = songs[0];
+      if (!song || song.postId !== route.postId || song.communityId !== communityId) throw new MissingMedia();
+      const files = await songFiles(client, song);
+      const selected = files?.[route.role];
+      if (!files || !selected) throw new MissingMedia();
+      file = selected;
+      current = route.revision === song.displayedRevision && route.digest === song.manifestSha256;
+      edition = [song.displayedRevision, song.manifestSha256, files.author, files.config, files.revision];
+      deadline = song.deadlineMs;
+    }
   } else {
     const image = community.display?.[route.role];
     if (!image) throw new MissingMedia();
@@ -152,11 +174,24 @@ async function authorize(client: PgClient, route: MediaRoute, now: number) {
 
 async function verifiedBytes(reader: BlobReader, file: FileRef, role: MediaRoute["role"]) {
   try {
-    const cap = role === "media" ? MAX_AUDIO_BYTES : role === "artwork" ? 2097152 : 1048576;
+    const cap = file.video ? MAX_VIDEO_BYTES :
+      role === "media" ? MAX_AUDIO_BYTES : role === "artwork" ? 2097152 : 1048576;
     if (!Number.isSafeInteger(file.length) || file.length < 1 || file.length > cap) return;
     const bytes = await reader.get(file.sha256, cap, file.length);
     if (!bytes || bytes.length !== file.length) return;
-    if (file.audio) {
+    if (file.video) {
+      await verifyIpfsBytes({ bytes, expectedSha256: file.sha256, uri: file.video.uri,
+        expectedByteLength: file.length, maxBytes: MAX_VIDEO_BYTES });
+      validateMp4Bytes(bytes);
+      // Verify even when the requested range covers only a few bytes.
+      const { backing } = file.video;
+      if (!Number.isSafeInteger(backing.length) || backing.length < 1 || backing.length > MAX_AUDIO_BYTES) return;
+      const audio = await reader.get(backing.sha256, MAX_AUDIO_BYTES, backing.length);
+      if (!audio || audio.length !== backing.length) return;
+      await verifyIpfsBytes({ bytes: audio, expectedSha256: backing.sha256, uri: backing.uri,
+        expectedByteLength: backing.length, maxBytes: MAX_AUDIO_BYTES });
+      if (probeMp3Audio48k(audio).samples48k !== backing.samples) return;
+    } else if (file.audio) {
       await verifyIpfsBytes({ bytes, expectedSha256: file.sha256, uri: file.audio.uri,
         expectedByteLength: file.length, maxBytes: cap });
       if (probeMp3Audio48k(bytes).samples48k !== file.audio.samples) return;

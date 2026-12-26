@@ -1,4 +1,5 @@
 import type { QueryResultRow } from "pg";
+import type { Hex } from "viem";
 import { HEX_BYTES32_RE, parseStrictJson, requireNonZeroBytes32, requireUint64String,
   sha256Hex, videoPostIdOf } from "../core/identity.ts";
 import { MAX_CONFIG_MANIFEST_BYTES, MAX_POST_MANIFEST_BYTES, MAX_SONG_DURATION_MS,
@@ -9,13 +10,31 @@ import { extractIssuingPolicy } from "../worker/hydrator.ts";
 import { pins, scope, type Authority } from "./authority.ts";
 import { deploymentId, parsePost, type Community, type Credit, type Song, type Video } from "./contract.ts";
 
+export type VideoStream = {
+  sha256: Hex;
+  length: number;
+  type: "video/mp4";
+  video: { uri: string; backing: { sha256: Hex; length: number; uri: string; samples: number } };
+  identity: string;
+};
+
+type ResolvedVideo = { item: Video; stream?: VideoStream };
+type VerifiedBacking = BackingSongFacts & {
+  authorId: Hex;
+  configRevision: string;
+  configHash: Hex;
+  manifestUri: string;
+  audio: VideoStream["video"]["backing"];
+};
+
 // The caller supplies the directory, catalog and credits from this same read.
 // Any successor withholds revision one, even before hydration or pointer repair.
 const videoSql = `
   SELECT p.community_id,p.post_id,p.author_id,p.first_block_ts,o.video_uuid,o.item_expires_at_ms,
     r.config_revision,r.manifest_sha256,r.manifest_uri,r.raw_manifest_bytes,
     r.backing_song_post_id,r.backing_song_rev,r.backing_song_manifest_sha256,r.backing_audio_sha256,
-    r.backing_start_sample,r.backing_duration_samples,f.sha256,f.cid,f.byte_length
+    r.backing_start_sample,r.backing_duration_samples,f.sha256,f.cid,f.byte_length,
+    cfg.manifest_sha256 AS config_hash,mods.suppressed
   FROM unnest($5::text[],$6::text[]) WITH ORDINALITY AS wanted(community_id,post_id,position)
   JOIN posts p ON p.deployment_id=$1 AND p.community_id=wanted.community_id AND p.post_id=wanted.post_id
   JOIN communities c ON c.deployment_id=p.deployment_id AND c.community_id=p.community_id
@@ -48,6 +67,12 @@ const videoSql = `
       AND b.storage_key=b.sha256
     HAVING count(*)=1
   ) f ON true
+  JOIN LATERAL (
+    SELECT bool_or(x.action='hide') AS hidden,bool_or(x.action='suppress_media') AS suppressed
+    FROM moderation_overrides x WHERE x.deployment_id=p.deployment_id AND x.community_id=p.community_id
+      AND x.cleared_at IS NULL AND (x.scope_kind='community' OR (x.scope_kind='post' AND x.target_id=p.post_id)
+        OR (x.scope_kind='author' AND x.target_id=p.author_id))
+  ) mods ON mods.hidden IS NOT TRUE
   WHERE p.kind='video' AND p.chain_latest_rev=1 AND p.displayed_rev=1 AND p.recovery_state='ok'
     AND NOT EXISTS (SELECT FROM post_revisions n WHERE n.deployment_id=p.deployment_id
       AND n.community_id=p.community_id AND n.post_id=p.post_id AND n.revision>1)
@@ -59,10 +84,6 @@ const videoSql = `
     AND NOT EXISTS (SELECT FROM discovery_post_tombstones t WHERE t.deployment_id=p.deployment_id
       AND t.community_id=p.community_id AND t.post_id=p.post_id AND t.generation=s.generation
       AND (t.restored_at_seq IS NULL OR t.restored_at_seq<=t.removed_at_seq OR t.restored_at_seq>s.active_seq))
-    AND NOT EXISTS (SELECT FROM moderation_overrides x WHERE x.deployment_id=p.deployment_id
-      AND x.community_id=p.community_id AND x.cleared_at IS NULL AND x.action='hide'
-      AND (x.scope_kind='community' OR (x.scope_kind='post' AND x.target_id=p.post_id)
-        OR (x.scope_kind='author' AND x.target_id=p.author_id)))
   ORDER BY wanted.position`;
 
 // Verify the retained edition independently of permission to stream its audio.
@@ -93,7 +114,7 @@ const songSql = `
     HAVING count(*)=1
   ) a ON true`;
 
-async function songFacts(r: QueryResultRow, song: Song): Promise<BackingSongFacts | undefined> {
+async function songFacts(r: QueryResultRow, song: Song): Promise<VerifiedBacking | undefined> {
   if (sha256Hex(r.config) !== r.config_hash) return;
   const issuingConfig = extractIssuingPolicy(parseStrictJson(r.config, MAX_CONFIG_MANIFEST_BYTES));
   if (!issuingConfig) return;
@@ -114,11 +135,13 @@ async function songFacts(r: QueryResultRow, song: Song): Promise<BackingSongFact
   return { communityId: song.communityId, postId: song.postId, revision: manifest.revision,
     manifestSha256: song.manifestSha256, audioSha256: audio.sha256, rating: manifest.rating,
     allowsDerivatives: manifest.allowsDerivatives, durationSamples48k: samples,
-    hydrationState: "ok", quarantined: false };
+    hydrationState: "ok", quarantined: false, authorId: manifest.authorId,
+    configRevision: manifest.configurationRevision.toString(), configHash: r.config_hash, manifestUri: r.manifest_uri,
+    audio: { sha256: audio.sha256, length: audio.byteLength, uri: audio.uri, samples } };
 }
 
 async function candidate(r: QueryResultRow, head: Authority, community: Community, song: Song,
-  facts: BackingSongFacts, credit?: Credit): Promise<Video | undefined> {
+  facts: VerifiedBacking, credit?: Credit): Promise<ResolvedVideo | undefined> {
   const { snapshot } = head;
   const communityId = community.communityId, postId = requireNonZeroBytes32(r.post_id);
   const authorId = requireNonZeroBytes32(r.author_id);
@@ -137,21 +160,35 @@ async function candidate(r: QueryResultRow, head: Authority, community: Communit
   if (video.sha256 !== r.sha256 || video.uri !== "ipfs://" + r.cid || video.byteLength !== Number(r.byte_length) ||
       String(clip.startSample) !== r.backing_start_sample || String(clip.durationSamples) !== r.backing_duration_samples) return;
   const deadlineMs = Math.min(community.deadlineMs, song.deadlineMs, Number(r.item_expires_at_ms ?? community.deadlineMs));
+  // The catalog checks backing post and author moderation even without a public credit.
+  const mediaUrl = song.mediaUrl && !r.suppressed
+    ? `/v1/${deploymentId}/posts/${communityId}/${postId}/r/1/${manifestSha256}/media` : null;
   const item = {
     kind: "video", communityId, postId, authorId: credit ? authorId : null, sortTsMs: Number(r.first_block_ts)*1000,
-    deadlineMs, chainRevision: "1", displayedRevision: "1", recoveryState: "ok", manifestSha256, mediaUrl: null,
+    deadlineMs, chainRevision: "1", displayedRevision: "1", recoveryState: "ok", manifestSha256, mediaUrl,
     backingSongPostId: song.postId, backingSongRev: song.displayedRevision, backingSongManifestSha256: song.manifestSha256,
     backingSongTitle: song.titleOverride ?? song.originalTitle, videoUuid: r.video_uuid,
     videoUrl: community.canonicalOrigin + "/#video-" + r.video_uuid,
   };
   const parsed = parsePost({ ...scope, snapshot, communities: [community], authors: credit ? [credit] : [], item },
     { deploymentId, communityId, postId, nowMs: snapshot.evaluatedAtMs });
-  if (parsed.item.kind === "video") return parsed.item;
+  if (parsed.item.kind !== "video") return;
+  if (!mediaUrl) return { item: parsed.item };
+  const identity = JSON.stringify([
+    deploymentId, communityId, postId, "1", authorId, configurationRevision.toString(), r.config_hash,
+    manifestSha256, r.manifest_uri, r.video_uuid, video, clip.startSample, clip.durationSamples,
+    song.postId, song.displayedRevision, facts.authorId, facts.configRevision, facts.configHash,
+    song.manifestSha256, facts.manifestUri, facts.audio,
+  ]);
+  return { item: parsed.item, stream: {
+    sha256: video.sha256, length: video.byteLength, type: video.mediaType,
+    video: { uri: video.uri, backing: facts.audio }, identity,
+  } };
 }
 
-export async function videos(client: PgClient, head: Authority, communities: Map<string, Community>,
+export async function resolveVideos(client: PgClient, head: Authority, communities: Map<string, Community>,
   targets: { community_id: string; post_id: string }[], backing: Map<string, Song>,
-  credits: Map<string, Credit>): Promise<Video[]> {
+  credits: Map<string, Credit>): Promise<ResolvedVideo[]> {
   if (targets.length > 256) throw new RangeError("Too many video targets");
   const pairs = new Map<string, typeof targets[number]>();
   for (const t of targets) {
@@ -172,7 +209,7 @@ export async function videos(client: PgClient, head: Authority, communities: Map
     songs.set(key, song);
     return true;
   });
-  const facts = new Map<string, BackingSongFacts>();
+  const facts = new Map<string, VerifiedBacking>();
   const dependencies = [...songs.values()];
   for (let i = 0; i < dependencies.length; i += 16) {
     const batch = dependencies.slice(i, i + 16);
@@ -186,7 +223,7 @@ export async function videos(client: PgClient, head: Authority, communities: Map
       } catch { continue; }
     }
   }
-  const items: Video[] = [];
+  const items: ResolvedVideo[] = [];
   for (const r of candidates) {
     const key = r.community_id + r.backing_song_post_id;
     const song = songs.get(key), verified = facts.get(key);
@@ -198,4 +235,8 @@ export async function videos(client: PgClient, head: Authority, communities: Map
     } catch { continue; }
   }
   return items;
+}
+
+export async function videos(...args: Parameters<typeof resolveVideos>): Promise<Video[]> {
+  return (await resolveVideos(...args)).map(entry => entry.item);
 }

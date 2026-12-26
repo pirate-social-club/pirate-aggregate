@@ -65,7 +65,8 @@ export async function mixedProjection(pool: PgPool, root: string) {
     objects.set("/ipfs/"+ref.cid,bytes);
     return { uri: ref.uri, sha256: ref.sha256, byteLength: bytes.length };
   }
-  const clip = await offer(await silentClip(root));
+  const frame = await silentClip(root);
+  const clip = await offer(frame);
   async function stage(revision: 1 | 2) {
     const identity = { schema: "pirate.community-video/1", chainId: 6343, postsContract: pins.posts.address,
       communityId: north, postId: video, authorId: author, kind: 1, revision, configurationRevision: 1 };
@@ -131,6 +132,7 @@ export async function mixedProjection(pool: PgPool, root: string) {
         card.startedAtMs,card.endedAtMs,card.replayUntilMs,card.replayLostAtMs,card.replayState,start+21000]);
     return version;
   }
-  return { digest, backing: data.digest, session, version: await session(false),
+  return { frame, audio: data.audio, blobStore: data.blobStore, videoHash: clip.sha256, audioHash: data.content.sha256,
+    digest, backing: data.digest, session, version: await session(false),
     stageHide: () => stage(2), hydrate };
 }
