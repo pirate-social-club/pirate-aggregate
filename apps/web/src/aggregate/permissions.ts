@@ -1,4 +1,4 @@
-import { communityPath, nextDeadline, songPath, type Community, type Page, type Song, type Track } from "./library.ts";
+import { nextDeadline, songPath, type Community, type Page, type Song, type Track } from "./library.ts";
 import { intersects, limitSong, observeSong, type Read } from "./edition-grants.ts";
 import type { Credit } from "../../../../packages/public-api/contract.ts";
 
@@ -181,22 +181,4 @@ export function limitTrack(item: Track, time: number, until = Infinity) {
     item.credit = undefined;
   }
   return !!item.song.mediaUrl;
-}
-
-export type Membership = { cursor: string; paths: Set<string> };
-export function windowPaths(value: Page): Membership | undefined {
-  if (!("items" in value)) return;
-  const paths = "authors" in value ? value.items.map(songPath) : value.items.map(communityPath);
-  return { cursor: value.pageCursor, paths: new Set(paths) };
-}
-
-export function removeMissing(evidence: Page, prior?: Membership, view?: Page, playing?: Track) {
-  const current = windowPaths(evidence);
-  if (!current || !prior || current.cursor !== prior.cursor) return false;
-  const missing = (path: string) => prior.paths.has(path) && !current.paths.has(path);
-  if (view && "items" in view && view.pageCursor === prior.cursor) {
-    if ("authors" in view) view.items = view.items.filter(song => !missing(songPath(song)));
-    else view.items = view.items.filter(c => !missing(communityPath(c)));
-  }
-  return !!playing && (missing(songPath(playing.song)) || missing(communityPath(playing.song)));
 }

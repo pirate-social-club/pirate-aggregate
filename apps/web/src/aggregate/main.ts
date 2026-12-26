@@ -4,9 +4,9 @@ import {
   type Action, type Page,
 } from "./library.ts";
 import {
-  canConfirm, checkpoint, communitiesOf, readExpired, observe, removeMissing, restrict, windowPaths,
-  type Loss, type Membership,
+  canConfirm, checkpoint, communitiesOf, readExpired, observe, restrict, type Loss,
 } from "./permissions.ts";
+import { WindowMembership } from "./window-membership.ts";
 import { makePlayer } from "./player.ts";
 import { view } from "./views.ts";
 import { ApiError, ExpiredRead, now, reportUrl, suspend, type Options } from "./transport.ts";
@@ -40,7 +40,7 @@ const vetoed = new WeakSet<AbortController>();
 let previous: string[] = [];
 const renewal = new Renewal();
 let deferredWindow: Pick<Options, "cursor" | "snapshotExpiresAtMs"> | undefined;
-let membership: Membership | undefined;
+const membership = new WindowMembership();
 let expiry = Infinity;
 let floor = 0;
 let active = false;
@@ -62,7 +62,7 @@ function cancelRead() {
 
 function unavailable() {
   cancelRead();
-  membership = undefined;
+  membership.leave();
   player.stop();
   suspend();
   clearPage();
@@ -82,14 +82,13 @@ function applyLoss({ evidence, upper, sent }: Loss, time: number) {
   upper = Math.max(time, upper);
   observe(evidence, sent, { time, upper });
   const deadline = time + (evidence.snapshot.deadlineMs - upper);
-  const missing = removeMissing(evidence, membership, page, player.current());
+  const missing = membership.removeMissing(evidence, page, player.current());
   if (missing || time >= deadline) player.stop();
   else player.limit(time, deadline);
   if (!page) return;
   page.snapshot.deadlineMs = Math.min(page.snapshot.deadlineMs, deadline);
   if (time >= page.snapshot.deadlineMs || (!restrict(page, time) && !("items" in page))) {
-    clearPage();
-    status("Refreshing…");
+    clearForRenewal(time);
   } else {
     paint(time);
   }
@@ -199,6 +198,20 @@ function clearPage() {
   main.replaceChildren();
 }
 
+function clearForRenewal(time: number) {
+  const list = page && "items" in page ? page : undefined;
+  clearPage();
+  if (list) {
+    if (time >= list.snapshotExpiresAtMs) {
+      previous = [];
+      membership.leave(player.current());
+    } else if (!request) {
+      deferredWindow = { cursor: list.pageCursor, snapshotExpiresAtMs: list.snapshotExpiresAtMs };
+    }
+  }
+  status("Refreshing…");
+}
+
 function paint(time: number) {
   if (!page) return;
   const source = page;
@@ -236,7 +249,6 @@ function paint(time: number) {
 function reconcilePlayer(value: Page, time: number) {
   const playing = player.current();
   if (!playing) return;
-  if (removeMissing(value, membership, page, playing)) return player.stop();
   if (!("authors" in value) || playing.evaluated > value.snapshot.evaluatedAtMs) return;
   const path = songPath(playing.song);
   const match = "items" in value ? value.items.find(s => songPath(s) === path) :
@@ -254,7 +266,7 @@ function accept(value: Page, time: number) {
       return editionChanged();
     }
   }
-  membership = windowPaths(value);
+  membership.remember(value, time);
   floor = value.snapshot.evaluatedAtMs;
   page = value;
   paint(time);
@@ -275,7 +287,7 @@ function deferRead(action: boolean, options?: Options) {
     if (options?.cursor) {
       deferredWindow = { cursor: options.cursor, snapshotExpiresAtMs: options.snapshotExpiresAtMs };
     }
-    status("Refreshing…", true);
+    status("Refreshing…", true, () => void load());
   }
   if (action) notice.textContent = "The check expired. Review the details and try again.";
   renewal.defer(true);
@@ -341,9 +353,11 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}) {
       throw new ApiError(409);
     }
     if (readExpired(result, time, sent)) return lost(time, { evidence: result, upper: time });
+    // A valid removal takes effect before a conflicting positive response
+    // is retried. A retry can be slow or never finish.
+    if (membership.removeMissing(result, page, player.current())) player.stop();
     observe(result, sent);
-    // Even a page that needs a fresh read can restrict an independent player.
-    player.limit(time);
+    player.limit(time, result.snapshot.deadlineMs);
     if (("items" in result && vetoed.has(controller)) || !restrict(result, time, sent)) {
       return refreshConflict(retry, time, options);
     }
@@ -404,7 +418,7 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}) {
     clearPage();
     if (code === 409 && !retry.invalidated && (hash === "#/communities" || hash.endsWith("/songs"))) {
       previous = [];
-      membership = undefined;
+      membership.leave(player.current());
       void load(undefined, undefined, { ...retry, invalidated: true });
       return;
     }
@@ -428,7 +442,7 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}) {
 
 function pause() {
   active = false;
-  membership = undefined;
+  membership.leave();
   window.clearTimeout(timer);
   suspend();
   cancelRead();
@@ -467,16 +481,7 @@ function clock(): number | null {
     const invalid = time >= page.snapshot.deadlineMs || ("item" in page && time >= page.item.deadlineMs);
     const restart = "items" in page && time >= page.snapshotExpiresAtMs;
     if (invalid || restart) {
-      const retained = !restart && "items" in page ? {
-        cursor: page.pageCursor, snapshotExpiresAtMs: page.snapshotExpiresAtMs,
-      } : undefined;
-      if (restart) {
-        previous = [];
-        membership = undefined;
-      }
-      clearPage();
-      if (!request) deferredWindow = retained;
-      status("Refreshing…");
+      clearForRenewal(time);
     } else {
       paint(time);
     }
@@ -491,7 +496,7 @@ function clock(): number | null {
 
 function navigate() {
   cancelRead();
-  membership = undefined;
+  membership.leave(player.current());
   previous = [];
   if (!location.hash) history.replaceState(null, "", "#/songs");
   if (hash !== location.hash) floor = 0;
