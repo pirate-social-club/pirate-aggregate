@@ -295,7 +295,7 @@ function deferRead(action: boolean, options?: Options) {
   renewal.defer(true);
 }
 
-type Retry = { conflict?: boolean; invalidated?: boolean };
+type Retry = { conflict?: boolean; invalidated?: boolean; rechecked?: boolean };
 
 function refreshConflict(retry: Retry, time: number, options: Options) {
   // Resolve the active route without carrying the click through a binding change.
@@ -314,7 +314,7 @@ function refreshConflict(retry: Retry, time: number, options: Options) {
   else void load(undefined, undefined, { ...retry, conflict: true });
 }
 
-async function load(action?: Action, cursor?: string, retry: Retry = {}) {
+async function load(action?: Action, cursor?: string, retry: Retry = {}): Promise<void> {
   const read = route(hash);
   if (!active || !read || hash !== location.hash) return;
   request?.abort();
@@ -404,8 +404,13 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}) {
       if (readExpired(result, atClick, sent)) return lost(atClick, { evidence: result, upper: atClick });
       const url = unchanged(before, result, action, atClick);
       if (url && "item" in before && !player.pendingChecks(before.item.communityId).length &&
-          !vetoed.has(controller) && canConfirm(before, result, sent, action === "lottery")) handoff(url);
-      else notice.textContent = "The destination or availability changed. Check the details before continuing.";
+          !vetoed.has(controller) && canConfirm(before, result, sent, action === "lottery")) {
+        if (!overlap.length) return handoff(url);
+        // The target could have been withdrawn while another check finished.
+        // Fetch it once more. A second wait requires a new deliberate click.
+        if (!retry.rechecked) return void load(action, undefined, { rechecked: true });
+      }
+      notice.textContent = "The destination or availability changed. Check the details before continuing.";
     }
   } catch (error) {
     if (controller.signal.aborted || hash !== location.hash) return;

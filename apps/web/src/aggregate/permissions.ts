@@ -12,6 +12,7 @@ type Scope = Grant & {
   seen: number; key: string | null; origin: string | null; text: string | null;
   avatar: string | null; cover: string | null; web2: boolean; hns: boolean;
   count: number | null; countUntil: number; countChanged: number;
+  noDraws: boolean; lastClosure: number;
 };
 const observed = new WeakMap<Page, number>();
 const bindings = new Map<string, Scope>();
@@ -33,7 +34,7 @@ export function canConfirm(before: Page, after: Page, sent: number, lottery: boo
   const b = communitiesOf(after)[0];
   const scope = bindings.get(a.communityId);
   return !!scope && a.communityId === b.communityId && key(a) === key(b) && text(a) === text(b) &&
-    scope.key === key(b) && scope.changed <= sent && (!lottery || scope.countChanged <= sent);
+    scope.key === key(b) && scope.changed <= sent && (!lottery || (!scope.noDraws && scope.lastClosure <= sent));
 }
 
 // When concurrent evaluations tie, keep only what both allow. A later read
@@ -55,8 +56,13 @@ function observeCommunity(c: Community, read: Read) {
   const countUntil = Math.min(read.cap(c.countDeadlineMs ?? 0), overlap?.countUntil ?? Infinity);
   const countChanged = old && (old.count !== count || countUntil < old.countUntil)
     ? sequence : old?.countChanged ?? 0;
+  // A zero rules out every offer. An expired or conflicting positive count
+  // says nothing about which individual offer closed.
+  const noDraws = c.openDrawCount === 0 || !!overlap?.noDraws;
+  const lastClosure = c.openDrawCount === 0 ? sequence : old?.lastClosure ?? 0;
   bindings.set(c.communityId, {
     at: Math.max(at, old?.at ?? 0), seen: sequence, key: binding, origin, changed, until, count, countUntil, countChanged,
+    noDraws, lastClosure,
     avatar: overlap && overlap.avatar !== avatar ? null : avatar,
     cover: overlap && overlap.cover !== cover ? null : cover,
     text: overlap && overlap.text !== label ? null : label,
@@ -182,8 +188,8 @@ export function restrict(page: Page, time: number, sent = sequence, playback = f
     const allowed = (song: Song) => {
       const local = page.communities.find(c => c.communityId === song.communityId);
       if (!local || lost.has(song.communityId)) return false;
-      const countUntil = local.openDrawCount ? local.countDeadlineMs ?? 0 : 0;
-      return limitSong(song, time, local.deadlineMs, countUntil);
+      const scope = bindings.get(song.communityId);
+      return !!scope && limitSong(song, time, local.deadlineMs, scope.noDraws || sent < scope.lastClosure);
     };
     if ("items" in page) page.items = page.items.filter(allowed);
     else if (page.item.kind === "song" && !allowed(page.item)) return false;
@@ -197,7 +203,7 @@ export function limitTrack(item: Track, time: number, until = Infinity) {
   const scope = bindings.get(item.song.communityId);
   if (!scope?.web2 || scope.origin !== new URL(item.song.songUrl).origin) return false;
   const bound = Math.min(until, scope.until, deployment.until);
-  if (!limitSong(item.song, time, bound, scope.count ? scope.countUntil : 0)) return false;
+  if (!limitSong(item.song, time, bound, scope.noDraws)) return false;
   if (item.credit && (item.credit.authorId !== item.song.authorId || !limitCredit(item.credit))) {
     item.credit = undefined;
   }

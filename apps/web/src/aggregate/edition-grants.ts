@@ -62,7 +62,7 @@ export function observeSong(song: Song, read: Read) {
   });
 }
 
-export function limitSong(song: Song, time: number, until: number, countUntil: number) {
+export function limitSong(song: Song, time: number, until: number, noDraws: boolean) {
   const grant = editions.get(songPath(song));
   if (!grant || grant.pin !== edition(song)) return false;
   song.deadlineMs = Math.min(song.deadlineMs, grant.until, until);
@@ -82,8 +82,8 @@ export function limitSong(song: Song, time: number, until: number, countUntil: n
     }
   }
   if (song.openDraw) {
-    const end = Math.min(song.openDraw.deadlineMs, grant.drawUntil, countUntil, song.deadlineMs);
-    if (time >= end || !song.karaokeUrl || grant.draw !== interval(song)) song.openDraw = null;
+    const end = Math.min(song.openDraw.deadlineMs, grant.drawUntil, song.deadlineMs);
+    if (noDraws || time >= end || !song.karaokeUrl || grant.draw !== interval(song)) song.openDraw = null;
     else song.openDraw.deadlineMs = end;
   }
   return true;
