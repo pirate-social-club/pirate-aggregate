@@ -223,6 +223,23 @@ async function stale(page: Page, site: Site, change: Change) {
   }
 }
 
+async function profilePractice(page: Page, site: Site) {
+  // The built site must still load on engines without this newer Promise API.
+  await page.addInitScript(() => { Reflect.deleteProperty(Promise, "withResolvers"); });
+  const card = await openCard(page, site);
+  assert.equal(await page.evaluate(() => "withResolvers" in Promise), false);
+  await card.row.getByTestId("author-detail").click();
+  await page.getByTestId("open-author").waitFor();
+  assert.equal(new URL(page.url()).hash, scope + "/a/" + author);
+  const [response] = await Promise.all([
+    page.waitForResponse(site.api + detail),
+    page.getByTestId("feed-lottery").click(),
+  ]);
+  assert.equal(response.status(), 200);
+  await page.waitForURL(destination);
+  assert.deepEqual(card.navigations, [destination]);
+}
+
 async function expiredCredit(page: Page, site: Site) {
   const creditUntil = (at: number) => site.pool.query(`UPDATE community_authors SET expires_at_ms=$1
     WHERE deployment_id=$2 AND community_id=$3 AND author_id=$4`, [at, deploymentId, north, author]);
@@ -284,6 +301,8 @@ export async function checkLottery(site: Site, scenario: Scenario) {
   for (const change of ["withdrawal", "early closure", "replacement cutoff", "host change", "edition change"] as const) {
     await scenario("lottery refuses a stale click after " + change, page => stale(page, site, change));
   }
+  await scenario("feed to author to practice works without Promise.withResolvers",
+    page => profilePractice(page, site), { destination });
   await scenario("a lottery click after the byline expires keeps the current offer",
     page => expiredCredit(page, site), { destination });
   await scenario("changing the feed filter cancels a held lottery check", page => leave(page, site));

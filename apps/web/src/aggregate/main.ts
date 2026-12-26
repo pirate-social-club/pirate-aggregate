@@ -524,8 +524,8 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
   if (!active || !read || hash !== location.hash) return;
   if (cursor) cancelRead();
   else request?.abort();
-  const done = Promise.withResolvers<void>();
-  readFinished = done.promise;
+  let finishRead!: () => void;
+  readFinished = new Promise<void>(resolve => { finishRead = resolve; });
   const controller = new AbortController();
   request = controller;
   const sent = checkpoint();
@@ -674,7 +674,7 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     status(code === 404 ? "This page is no longer available." : code === 429 ?
       "The library is busy. Try again shortly." : "Couldn’t load this page. Check your connection and retry.", true);
   } finally {
-    done.resolve();
+    finishRead();
     if (controller === request) {
       request = undefined;
       pending = undefined;
