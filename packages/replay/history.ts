@@ -7,23 +7,23 @@ function requireHistory(ok: unknown, reason: string): asserts ok {
   if (!ok) throw new Error("Replay history rejected: " + reason);
 }
 
-function word(value: unknown): Hex {
+export function word(value: unknown): Hex {
   requireHistory(typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value) && value !== zeroHash, "identifier");
   return value as Hex;
 }
 
-function address(value: unknown): Hex {
+export function address(value: unknown): Hex {
   requireHistory(typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value) && value !== zeroAddress, "address");
   return value.toLowerCase() as Hex;
 }
 
-function uri(value: unknown): string {
+export function uri(value: unknown): string {
   requireHistory(typeof value === "string" && /^ipfs:\/\/b[a-z2-7]{58}$/.test(value), "file URI");
   return value;
 }
 
 // The synthetic journey has a deterministic anchor, safe hash and empty successor.
-function blockHash(height: number): Hex {
+export function blockHash(height: number): Hex {
   return `0x${height.toString(16).padStart(64, "0")}`;
 }
 
@@ -75,7 +75,7 @@ function checkSource(pins: Pins, source: History, nowMs: number, replacing: bool
 
 // Only the three static tuples in these signatures are supported. Their ABI
 // payloads are consecutive words. Keep tuple delimiters in the topic hash.
-function unpack(log: Log, name: string, fields: string, indexed = "bytes32") {
+export function unpack(log: Log, name: string, fields: string, indexed = "bytes32") {
   const signature = `${name}(${indexed},${fields})`;
   requireHistory(log.topics.length === indexed.split(",").length + 1 &&
     log.topics[0] === keccak256(toBytes(signature)), name);

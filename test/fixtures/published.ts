@@ -47,13 +47,16 @@ async function archive(name: string, input: Evidence, links: Awaited<ReturnType<
   const tree = process.env.REPLAY_TREE!;
   assert.match(tree, /^[0-9a-f]{40}$/);
   const { files, pictures, ...raw } = input;
-  const inventory = [];
+  const inventory: { key: string; sha256: string; length: number }[] = [];
   const root = process.env.REPLAY_OUTPUT!;
-  for (const [key, bytes] of [...files, ...pictures].sort(([a], [b]) => a < b ? -1 : 1)) {
-    const sha256 = digest(bytes);
-    await writeFile(join(root, sha256), bytes);
-    inventory.push({ key, sha256, length: bytes.length });
+  async function retain(objects: [string, Buffer][]) {
+    for (const [key, bytes] of objects.sort(([a], [b]) => a < b ? -1 : 1)) {
+      const sha256 = digest(bytes);
+      await writeFile(join(root, sha256), bytes);
+      inventory.push({ key, sha256, length: bytes.length });
+    }
   }
+  await retain([...files, ...pictures]);
   const checkpoints: unknown[] = [];
   const extra: Record<string, unknown> = {};
   const record = { extra, schema: "aggregate." + name + "/1", tree, confirmation: "safe", ...raw, inventory, links, checkpoints };
@@ -63,5 +66,5 @@ async function archive(name: string, input: Evidence, links: Awaited<ReturnType<
     await writeFile(join(root, name + ".json"), json + "\n");
   }
   await save();
-  return { checkpoints, save, extra };
+  return { checkpoints, save, extra, retain };
 }
