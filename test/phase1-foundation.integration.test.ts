@@ -46,6 +46,7 @@ import {
   applyProofVerifierRotationInTx,
   commitFencedConfigHydration,
   commitFencedHydration,
+  commitScannedBlockBatch,
   commitSnapshotAttemptWithDeltaChain,
   initializeProofAuthorityBaseline,
   invalidateCommunityDiscovery,
@@ -6358,13 +6359,23 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
     // Asymmetric splits across Directory ([baseB+3..baseB+6]) vs Posts ([baseB+3..baseB+4], [baseB+5..baseB+6]):
     // Fork at ancestor baseB+4 clamps common cursor to baseB+2 AND aligns Posts' surviving [baseB+3..baseB+4]
     // cleanly so reopening with a brand-new unsplit Posts [baseB+3..baseB+4] never overlaps (PR2-R3 #2)!
+    const posts34LogCount = Number(
+      (
+        await pool.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt FROM raw_logs
+            WHERE deployment_id = $1 AND contract_address = $2 AND canonical = TRUE
+              AND block_number BETWEEN $3 AND $4`,
+          [dep6343.deploymentId, dep6343.posts.address, String(baseB + 3), String(baseB + 4)],
+        )
+      ).rows[0]!.cnt,
+    );
     await pool.query(
       `INSERT INTO scan_ranges (deployment_id, contract_address, from_block, to_block, from_block_hash, to_block_hash, log_count)
        VALUES
          ($1,$2,$3,$4,$5,$6,0),
          ($1,$2,$7,$8,$9,$10,3),
          ($1,$11,$12,$4,$13,$6,0),
-         ($1,$11,$7,$14,$9,$15,1),
+         ($1,$11,$7,$14,$9,$15,$18),
          ($1,$11,$16,$8,$17,$10,1)`,
       [
         dep6343.deploymentId,
@@ -6384,6 +6395,7 @@ test("Phase 1 foundation integration suite against isolated PostgreSQL 17 schema
         hb(4),
         String(baseB + 5),
         hb(5),
+        posts34LogCount,
       ],
     );
     const rolledCrossing = await rollbackDeploymentToAncestor(pool, {
