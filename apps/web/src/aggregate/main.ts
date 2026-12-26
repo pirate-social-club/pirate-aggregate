@@ -40,7 +40,7 @@ let page: Page | undefined;
 let request: AbortController | undefined;
 let pending: Action | undefined;
 let readFinished = Promise.resolve();
-let cardCheck: AbortController | undefined;
+let cardCheck: { controller: AbortController; pin: string; eligible: (at: number) => boolean } | undefined;
 const vetoed = new WeakSet<AbortController>();
 let previous: string[] = [];
 const renewal = new Renewal();
@@ -65,11 +65,18 @@ function unchanged(before: Page, after: Page, action: Action, time: number) {
 }
 
 function cancelRead() {
-  cardCheck?.abort();
+  cardCheck?.controller.abort();
   cardCheck = undefined;
   request?.abort();
   request = undefined;
   pending = undefined;
+}
+
+// A list may contain every community. Its pending answer must not restore
+// any missing row. A card check reads just one post, so use the displayed
+// offer itself to decide whether the click can survive each update.
+function vetoPageRead() {
+  if (request && request !== cardCheck?.controller) vetoed.add(request);
 }
 
 function unavailable() {
@@ -116,7 +123,7 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
     const global = result.evidence.snapshot.deadlineMs <= Math.max(time, result.upper);
     const affected = global || samePost(hash, song) || listsSong(hash, song) ||
       (page && communitiesOf(page).some(c => c.communityId === song.communityId));
-    if (affected && request && (!result.detached || pending)) vetoed.add(request);
+    if (affected && (!result.detached || pending)) vetoPageRead();
     const refresh = affected && page && !request;
     applyLoss(result, time);
     if (refresh && (!result.detached || !page) && !request && route(hash)) renewal.defer(true);
@@ -140,7 +147,7 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
   if (detail && page && communitiesOf(page).some(c => c.communityId === song.communityId)) {
     const valid = restrict(page, time);
     if (!valid) {
-      if (request) vetoed.add(request);
+      vetoPageRead();
       if (!actionScope(page)) paint(time);
       // A profile can lose its display grant while its page window
       // remains valid. Keep the cursor and Previous history together.
@@ -207,7 +214,7 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
   // On withdrawal, invalidate that read even if the row isn't on screen.
   const restricted = revoked || (!!fresh && (fresh.deadlineMs < song.deadlineMs ||
     (!!song.artworkUrl && !fresh.artworkUrl)));
-  if (restricted && request) vetoed.add(request);
+  if (restricted) vetoPageRead();
   if (page && "items" in page && "authors" in page) {
     const row = page.items.find(s => s.kind === "song" && songPath(s) === songPath(song));
     if (row?.kind === "song" && (!fresh || edition(row) !== edition(fresh) || (revoked && detail && detail.snapshot.evaluatedAtMs < floor))) {
@@ -234,6 +241,7 @@ function status(text: string, retry = false, onRetry: () => void = start) {
 }
 
 function clearPage() {
+  if (cardCheck) vetoed.add(cardCheck.controller);
   clips.stop();
   page = undefined;
   expiry = Infinity;
@@ -250,7 +258,7 @@ function clearForRenewal(time: number) {
     if (time >= list.snapshotExpiresAtMs) {
       previous = [];
       membership.leave(player.current());
-    } else if (!request || request === cardCheck) {
+    } else if (!request || request === cardCheck?.controller) {
       deferredWindow = { cursor: list.pageCursor, snapshotExpiresAtMs: list.snapshotExpiresAtMs };
     }
   }
@@ -259,6 +267,9 @@ function clearForRenewal(time: number) {
 
 function paint(time: number) {
   if (!page) return;
+  // Record any interruption immediately. A later list can restore a pill
+  // for a new click, even when its edition, interval and host are identical.
+  if (cardCheck && !cardCheck.eligible(time)) vetoed.add(cardCheck.controller);
   if (time >= pageDeadline(page)) {
     clearForRenewal(time);
     // A request can still be settling after its last deadline check.
@@ -298,6 +309,7 @@ function paint(time: number) {
       void load(undefined, cursor);
     },
     checking: !!pending || !!cardCheck,
+    checkingCard: cardCheck?.pin,
   });
   clips.paint(content, page, time);
   player.syncButtons();
@@ -366,32 +378,36 @@ async function practice(source: Page, song: Song, time: number) {
   if (!shown) return;
   const { pageCursor, snapshotExpiresAtMs } = source;
   const { key: approved } = shown;
-  const end = Math.min(pageDeadline(source), song.openDraw.deadlineMs, song.openDraw.cutoffAtMs);
+  let end = Math.min(pageDeadline(source), song.openDraw.deadlineMs, song.openDraw.cutoffAtMs);
   const controller = new AbortController();
   const { signal } = controller;
   const scope = song.communityId;
-  cardCheck = controller;
-  notice.textContent = "";
-  paint(time);
   let sent = checkpoint();
   let refresh = false;
   let leaving = false;
-  function eligible(value: Page | undefined, at: number) {
-    return value && "items" in value && value.pageCursor === pageCursor &&
-      value.snapshotExpiresAtMs === snapshotExpiresAtMs && at < end &&
-      !vetoed.has(controller) && target(value, "lottery", at, pin)?.key === approved;
+  let busy = false;
+  function eligible(at: number) {
+    if (vetoed.has(controller) || !page || !("items" in page) || !("authors" in page) ||
+        page.pageCursor !== pageCursor || page.snapshotExpiresAtMs !== snapshotExpiresAtMs) return false;
+    const row = page.items.find(item => item.kind === "song" && edition(item) === pin);
+    if (row?.kind !== "song" || !row.openDraw) return false;
+    end = Math.min(end, pageDeadline(page), row.deadlineMs, row.openDraw.deadlineMs);
+    return at < end && target(page, "lottery", at, pin)?.key === approved;
   }
+  cardCheck = { controller, pin, eligible };
+  notice.textContent = "";
+  paint(time);
   try {
     // Do not cancel a renewal that may already have observed a withdrawal.
-    if (request) await readFinished;
-    if (signal.aborted || request) return;
+    while (request && !signal.aborted && !vetoed.has(controller)) await readFinished;
+    if (signal.aborted || request || vetoed.has(controller)) return;
     request = controller;
     pending = "lottery";
     for (let attempt = 0; attempt < 2; attempt++) {
       const checks = player.pendingChecks(scope);
       if (checks.length) await Promise.all(checks);
       const at = clock();
-      if (signal.aborted || at === null || !eligible(page, at)) return;
+      if (signal.aborted || at === null || !eligible(at)) return;
       const completed = player.completedChecks(scope);
       const playing = player.current();
       const minimum = playing && songPath(playing.song) === songPath(song) ? Math.max(floor, playing.evaluated) : floor;
@@ -419,7 +435,7 @@ async function practice(source: Page, song: Song, time: number) {
       renewal.schedule(now, expiry, true);
       const click = clock();
       if (signal.aborted || click === null || !page) return;
-      if (!confirmed || !valid || !visible || !eligible(page, click) ||
+      if (!confirmed || !valid || !eligible(click) ||
           target(result, "lottery", click)?.key !== shown.key ||
           !canConfirm(page, result, sent, true)) {
         refresh = true;
@@ -439,13 +455,19 @@ async function practice(source: Page, song: Song, time: number) {
     } else if (error instanceof ApiError && error.status === 404) {
       const playing = player.current();
       if (playing && songPath(playing.song) === songPath(song)) player.stop();
-      clearForRenewal(at);
+      if (page && "items" in page && "authors" in page) {
+        page.items = page.items.filter(row => row.communityId !== scope || row.kind === "live" ||
+          (row.kind === "song" ? row.postId : row.backingSongPostId) !== song.postId);
+      }
+    } else if (error instanceof ApiError && error.status === 429) {
+      busy = true;
+      return;
     } else if (!(error instanceof ApiError) || !error.status || error.status === 503) {
       return unavailable();
     }
     refresh = true;
   } finally {
-    if (controller === cardCheck) {
+    if (controller === cardCheck?.controller) {
       cardCheck = undefined;
       if (request === controller) {
         request = undefined;
@@ -453,7 +475,10 @@ async function practice(source: Page, song: Song, time: number) {
       }
       const at = clock();
       if (at !== null && !leaving && !signal.aborted) {
-        notice.textContent = "The offer or destination changed. Check the details before continuing.";
+        const reason = busy ? "The library is busy. Try again shortly." :
+          "Practice didn’t open. Check the current offer and community before trying again.";
+        notice.replaceChildren(el("span", "practice-message", reason),
+          button("", "Dismiss", () => notice.replaceChildren()));
         paint(at);
         if ((refresh || !page) && !request) void load();
       }
@@ -622,6 +647,10 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     }
     const code = error instanceof ApiError ? error.status : 0;
     if (!code || code === 503) return unavailable();
+    // A card waiting for a failed list read must leave its error and
+    // pagination recovery to the list, without initiating another read.
+    cardCheck?.controller.abort();
+    cardCheck = undefined;
     clearPage();
     if (code === 409 && !retry.invalidated && isList(hash)) {
       previous = [];

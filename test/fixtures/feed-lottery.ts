@@ -57,6 +57,13 @@ async function openCard(page: Page, site: Site) {
 async function success(page: Page, site: Site, size: string) {
   const { row, button, routes } = await openCard(page, site);
   if (process.env.WEB_SCREENSHOTS) {
+    await row.evaluate(async node => {
+      await document.fonts.ready;
+      await Promise.all(Array.from(node.querySelectorAll("img"), img => {
+        img.loading = "eager";
+        return img.decode();
+      }));
+    });
     await row.screenshot({ path: join(process.env.WEB_SCREENSHOTS, "feed-" + size + "-lottery.png") });
   }
   const events: string[] = [];
@@ -89,6 +96,9 @@ async function heldClick(page: Page, site: Site, card: Awaited<ReturnType<typeof
   });
   await card.button.click();
   assert.equal(await card.button.count(), 0);
+  const wait = card.row.getByTestId("checking-offer");
+  assert.ok(await wait.isVisible() && await wait.isDisabled());
+  assert.ok(await wait.evaluate(node => node === document.activeElement));
   assert.equal(await card.offer.locator("time").count(), 0);
   const response = await gates.read(0, site.api + detail);
   assert.equal(response.request().method(), "GET");
@@ -164,7 +174,7 @@ async function expiry(page: Page, site: Site, held: boolean) {
   }
 }
 
-type Change = "withdrawal" | "early closure" | "host change" | "edition change";
+type Change = "withdrawal" | "early closure" | "replacement cutoff" | "host change" | "edition change";
 
 async function stale(page: Page, site: Site, change: Change) {
   const card = await openCard(page, site);
@@ -172,6 +182,7 @@ async function stale(page: Page, site: Site, change: Change) {
     if (change === "host change") return bindHost(site.pool, north, changed ? newHost : host);
     if (change === "edition change") return selectBacking(site.pool, changed ? 2 : 1);
     if (change === "early closure") return cutoff(site, changed ? start : originalCutoff);
+    if (change === "replacement cutoff") return cutoff(site, changed ? originalCutoff - 5000 : originalCutoff);
     const result = await site.pool.query(`UPDATE community_post_overlays SET withdrawn=$1
       WHERE deployment_id=$2 AND community_id=$3 AND post_id=$4`, [changed, deploymentId, north, post]);
     assert.equal(result.rowCount, 1);
@@ -185,6 +196,9 @@ async function stale(page: Page, site: Site, change: Change) {
       const song = await checkedSong(page, click.response);
       if (change === "early closure") {
         assert.ok(song.karaokeUrl && !song.openDraw);
+      } else if (change === "replacement cutoff") {
+        assert.equal(song.openDraw?.rewardPillUrl, destination);
+        assert.equal(song.openDraw?.cutoffAtMs, originalCutoff - 5000);
       } else if (change === "host change") {
         assert.equal(song.openDraw?.rewardPillUrl, "https://" + newHost + "/?sing=" + post);
       } else {
@@ -195,7 +209,9 @@ async function stale(page: Page, site: Site, change: Change) {
       }
     }
     await click.finish();
-    if (change === "host change" && await card.offer.count()) {
+    if (change === "replacement cutoff" && await card.offer.count()) {
+      assert.equal(await card.offer.locator("time").getAttribute("datetime"), new Date(originalCutoff - 5000).toISOString());
+    } else if (change === "host change" && await card.offer.count()) {
       const text = await card.offer.innerText();
       assert.ok(text.includes(newHost) && !text.includes(host));
     } else {
@@ -230,7 +246,7 @@ export async function checkLottery(site: Site, scenario: Scenario) {
   }
   await scenario("lottery disappears at cutoff while the song stays", page => expiry(page, site, false));
   await scenario("lottery expires with a positive check in flight", page => expiry(page, site, true));
-  for (const change of ["withdrawal", "early closure", "host change", "edition change"] as const) {
+  for (const change of ["withdrawal", "early closure", "replacement cutoff", "host change", "edition change"] as const) {
     await scenario("lottery refuses a stale click after " + change, page => stale(page, site, change));
   }
   await scenario("changing the feed filter cancels a held lottery check", page => leave(page, site));

@@ -4,6 +4,7 @@ import { chromium, type Page } from "playwright";
 import { backingChange } from "./fixtures/feed-edition.ts";
 import { anonymousLive, renewedTitle, titleFromSong, titleFromVideo } from "./fixtures/feed-labels.ts";
 import { checkLottery } from "./fixtures/feed-lottery.ts";
+import { checkOverlap } from "./fixtures/feed-overlap.ts";
 import { profileRefresh } from "./fixtures/feed-profile.ts";
 import { profileWithdrawal } from "./fixtures/feed-races.ts";
 import { base, browse, credit, filters, playClip, profile, readFeed, released, scope } from "./fixtures/feed-journey.ts";
@@ -131,7 +132,8 @@ async function withdraw(page: Page, site: Site, id: string) {
 test("For You in the built anonymous site", { timeout: 180_000 }, async t => {
   const browser = await chromium.launch({ args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] });
   try {
-    await withSite(browser, () => start, async site => {
+    let serviceTime: number = start;
+    await withSite(browser, () => serviceTime, async site => {
       const { api, web, pool } = site;
       async function scenario(name: string, run: (page: Page) => Promise<void>, options: Options = {}) {
         await t.test(name, async () => {
@@ -322,6 +324,7 @@ test("For You in the built anonymous site", { timeout: 180_000 }, async t => {
       await checkLottery(site, scenario);
       await scenario("a video-only page can disprove the edition playing in the audio bar",
         page => backingChange(page, site), { playback: true });
+      await checkOverlap(site, scenario, at => { serviceTime = at; });
     }, "feed");
   } finally {
     await browser.close();

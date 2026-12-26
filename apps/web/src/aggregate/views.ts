@@ -13,6 +13,7 @@ export interface Controls {
   move: (next: boolean) => void;
   previous: boolean;
   checking: boolean;
+  checkingCard?: string;
 }
 
 function heading(text: string) {
@@ -302,7 +303,14 @@ function feedCard(page: LibraryList, item: FeedItem, c: Community, time: number,
     card.append(sleeve);
     meta.append(item.catalogState === "waiting" ? "Song · Listen only" : "Song");
     const closing = practiceClosing(item, time, controls);
-    if (closing && c.display && c.canonicalOrigin && c.httpsVerified && c.proofs.web2 && c.discoveryFresh) {
+    if (controls.checkingCard === edition(item)) {
+      // Keep focus on the same card while the link and cutoff are hidden.
+      footer.classList.add("feed-offer");
+      const wait = button("action checking", "Checking offer…", () => {}, "checking-offer");
+      wait.dataset.key = "practice-" + edition(item);
+      wait.setAttribute("aria-disabled", "true");
+      footer.append(wait);
+    } else if (closing && c.display && c.canonicalOrigin && c.httpsVerified && c.proofs.web2 && c.discoveryFresh) {
       footer.classList.add("feed-offer");
       footer.dataset.testid = "feed-offer";
       const host = new URL(c.canonicalOrigin).host;
