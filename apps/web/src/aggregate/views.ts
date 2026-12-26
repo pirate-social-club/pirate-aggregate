@@ -4,8 +4,10 @@ import {
   artist, authorPath, communityPath, draw, edition, feedPath, itemPath, songPath, title, track,
   type Action, type Community, type LibraryList, type Page, type Track,
 } from "./library.ts";
+import type { createDetailBar } from "./share.ts";
 
 export interface Controls {
+  detailBar: ReturnType<typeof createDetailBar>;
   play: (item: Track) => void;
   watch: (item: Video) => void;
   practice: (song: Song) => void;
@@ -150,7 +152,8 @@ function communityView(c: Community, time: number, controls: Controls) {
   const name = el("h1", "", communityName(c));
   name.dir = "auto";
   body.append(art(c.communityId, c.display?.avatar?.url, "avatar"), proofs(c, time), name, description(c));
-  view.append(link("#/communities", "back", "← Communities"), art(c.communityId, c.display?.cover?.url, "banner"), body);
+  const back = link("#/communities", "back", "← Communities");
+  view.append(controls.detailBar(back, c), art(c.communityId, c.display?.cover?.url, "banner"), body);
   if (c.communityUrl) {
     const browse = link(feedPath("all", c.communityId), "primary", "Browse feed");
     browse.dataset.testid = "browse-feed";
@@ -191,7 +194,7 @@ function songView(item: Track, c: Community, lyrics: string | null, time: number
   if (song.mediaUrl) text.append(playable(item, controls));
   else text.append(el("p", "", "Audio unavailable"));
   top.append(art(song.postId, song.artworkUrl), text);
-  view.append(link("#/songs", "back", "← Songs"), top);
+  view.append(controls.detailBar(link("#/songs", "back", "← Songs"), song), top);
 
   const box = destination(c, controls);
   const actions = el("div", "actions");
@@ -368,7 +371,8 @@ function postView(item: Video | Live, c: Community, credit: Credit | undefined, 
   }
   meta.append(published(item.sortTsMs));
   top.append(text);
-  view.append(link(feedPath(), "back", "← For You"), top, box);
+  const back = link(feedPath(), "back", "← For You");
+  view.append(item.kind === "video" ? controls.detailBar(back, item) : back, top, box);
   return view;
 }
 

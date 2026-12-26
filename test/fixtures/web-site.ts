@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -53,7 +54,7 @@ export async function browserJson(page: Page, response: BrowserResponse) {
 
 // Run after the HTTP suites. Migration 0003 reserves cluster-wide roles.
 export async function withSite(browser: Browser, clock: () => number, run: (site: Site) => Promise<void>,
-  catalog?: "feed") {
+  catalog?: "feed" | "share") {
   const db = await openIsolatedTestDatabase(process.env.DATABASE_URL);
   const { pool, schemaName: schema } = db;
   const roles = [schema + "_reader", schema + "_writer"];
@@ -78,9 +79,26 @@ export async function withSite(browser: Browser, clock: () => number, run: (site
     });
     created = true;
     const blobRoot = join(root, "blobs");
-    const seed = catalog === "feed" ? seedFeedCatalog : seedWebCatalog;
+    const seed = catalog ? seedFeedCatalog : seedWebCatalog;
     await seed(pool, blobRoot, browser);
-    const service = createReadService({ schema, blobRoot, clock, readerUrl: urls[0].href, snapshotWriterUrl: urls[1].href });
+    const config = { schema, blobRoot, clock, readerUrl: urls[0].href, snapshotWriterUrl: urls[1].href };
+    const outdir = join(root, "web");
+    if (catalog === "share") {
+      // Only Chromium sees this synthetic origin. The suite maps it to
+      // the real loopback listener before the first navigation.
+      const web = "https://aggregate.invalid";
+      await buildWeb({ origin: web, reportUrl: null, outdir });
+      assert.throws(() => createReadService({ ...config, aggregateOrigin: "https://other.invalid", webRoot: outdir }),
+        /Build and aggregate origins must agree/);
+      const site = createReadService({ ...config, aggregateOrigin: web, webRoot: outdir });
+      try {
+        await run({ pool, api: await listen(site.server), web });
+      } finally {
+        await site.close();
+      }
+      return;
+    }
+    const service = createReadService(config);
     const files = new Map<string, { type: string; body: Buffer }>();
     const server = createServer((req, res) => {
       const path = req.url?.split("?")[0];
@@ -94,7 +112,6 @@ export async function withSite(browser: Browser, clock: () => number, run: (site
     });
     try {
       const api = await listen(service.server);
-      const outdir = join(root, "web");
       await buildWeb({ origin: api, reportUrl: null, outdir, testOnly: true });
       for (const [file, type] of Object.entries({
         "index.html": "text/html", "app.js": "text/javascript", "styles.css": "text/css",
