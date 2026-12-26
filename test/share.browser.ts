@@ -131,16 +131,21 @@ async function open(page: Page, web: string, path: string, detail: string, suffi
   return { tags, canonical, data: first.body };
 }
 
-async function capture(page: Page, name: string) {
-  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  const output = process.env.WEB_SCREENSHOTS;
-  if (!output) return;
-  await mkdir(output, { recursive: true });
+// Do not leave a view or advance its permission clock while the browser
+// is still waiting for an intercepted picture from that view.
+async function imagesReady(page: Page) {
   await page.evaluate(async () => {
     await document.fonts.ready;
     for (const image of Array.from(document.images)) image.loading = "eager";
   });
   await page.waitForFunction(() => Array.from(document.images).every(i => i.complete && i.naturalWidth > 0));
+}
+
+async function capture(page: Page, name: string) {
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const output = process.env.WEB_SCREENSHOTS;
+  if (!output) return;
+  await mkdir(output, { recursive: true });
   await page.mouse.move(0, 0);
   await page.screenshot({ path: join(output, "share-" + name + ".png"), fullPage: true, animations: "disabled" });
 }
@@ -155,6 +160,7 @@ async function manualCopy(page: Page, canonical: string) {
   const input = page.getByTestId("share-link").and(page.locator("input[readonly]"));
   await input.waitFor();
   assert.equal(await input.inputValue(), canonical);
+  await imagesReady(page);
 }
 
 async function journey(page: Page, web: string, size: Size, kind: Kind) {
@@ -183,6 +189,7 @@ async function journey(page: Page, web: string, size: Size, kind: Kind) {
   const visible = async () => {
     await page.getByTestId("open-" + kind).waitFor();
     await page.locator("main").filter({ hasText: kind === "community" ? community : "Backing track" }).waitFor();
+    await imagesReady(page);
     assert.equal(page.url(), current);
     assert.equal(await page.locator(preview).count(), 0);
   };
@@ -198,11 +205,13 @@ async function journey(page: Page, web: string, size: Size, kind: Kind) {
   await page.locator('header nav a[href="#/feed"]').click();
   await page.getByTestId("feed-video").waitFor();
   assert.equal(page.url(), web + "/#/feed");
+  await imagesReady(page);
   await page.goBack();
   await visible();
   await page.goForward();
   await page.getByTestId("feed-video").waitFor();
   assert.equal(page.url(), web + "/#/feed");
+  await imagesReady(page);
   const link = kind === "community" ? page.getByTestId("feed-video").locator('a[href="' + scope + '"]') :
     page.getByTestId(kind + "-detail").and(page.locator('a[href="' + hash + '"]'));
   await link.click();
@@ -238,6 +247,7 @@ async function keepManualLink(page: Page, { web, pool }: Site) {
     assert.equal(result.status(), 200);
     await page.waitForFunction(node => !node.isConnected, prior);
     await page.getByTestId("open-song").waitFor();
+    await imagesReady(page);
   }
   try {
     await set(4000);
@@ -250,6 +260,7 @@ async function keepManualLink(page: Page, { web, pool }: Site) {
       return () => reject();
     });
     await page.getByTestId("copy-link").click();
+    await imagesReady(page);
     await renew(2000, 8000);
     await deny.evaluate(finish => finish());
     const input = page.getByTestId("share-link");
@@ -262,6 +273,7 @@ async function keepManualLink(page: Page, { web, pool }: Site) {
     await page.locator('header nav a[href="#/feed"]').click();
     await page.getByTestId("feed-video").waitFor();
     assert.equal(await input.count(), 0);
+    await imagesReady(page);
   } finally {
     await set(26000);
   }
