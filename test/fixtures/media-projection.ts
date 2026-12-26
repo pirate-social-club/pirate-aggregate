@@ -24,11 +24,21 @@ export function jpeg(variant: number) {
   ]);
 }
 
-export async function mediaProjection(pool: PgPool, root: string) {
+interface Track {
+  communityId: typeof north;
+  postId: typeof post;
+  logIndex: number;
+  title: string;
+  artwork: Buffer;
+  lyrics?: Buffer;
+}
+
+export async function mediaProjection(pool: PgPool, root: string,
+  options?: { frames: number; communities: (typeof north)[] }) {
   await admitDeployment(pool, pins);
-  await seed(pool);
+  const { publish: addSong } = await seed(pool);
   const blobStore = createFileBlobStorage(root);
-  const audio = Buffer.alloc(384 * 12);
+  const audio = Buffer.alloc(384 * (options?.frames ?? 12));
   for (let i = 0; i < audio.length; i += 384) audio.set([255,251,148,0],i);
   const content = await computeIpfsUnixfsUri(audio);
   const objects = new Map<string, Uint8Array>([["/ipfs/" + content.cid, audio]]);
@@ -48,23 +58,33 @@ export async function mediaProjection(pool: PgPool, root: string) {
   const input = { deploymentId, communityId: north, postId: post, egress, blobStore, clock: () => start };
   const config = canonicalJson({ policies: { admission: { version: policyVersion, sha256: policyHash } } });
   const configHash = sha256Hex(config);
+  const communities = options?.communities ?? [north];
   await pool.query(`UPDATE config_revisions SET manifest_sha256=$1,raw_manifest_bytes=$2,parsed_manifest_json=$3
-    WHERE community_id=$4`,[configHash,Buffer.from(config),config,north]);
-  await pool.query("UPDATE communities SET config_sha256=$1 WHERE community_id=$2",[configHash,north]);
+    WHERE community_id=ANY($4)`,[configHash,Buffer.from(config),config,communities]);
+  await pool.query("UPDATE communities SET config_sha256=$1 WHERE community_id=ANY($2)",[configHash,communities]);
   await pool.query(`UPDATE community_discovery_state SET bound_config_sha256=$1,display_json=display_json || $2::jsonb
-    WHERE community_id=$3`,[configHash,{ avatarUrl: avatarPath, coverUrl: coverPath },north]);
+    WHERE community_id=ANY($3)`,[configHash,{ avatarUrl: avatarPath, coverUrl: coverPath },communities]);
 
-  async function publish(revision: number, betweenHydrations?: (digest: string, cid: string) => Promise<void>) {
+  async function publish(revision: number, betweenHydrations?: (digest: string, cid: string) => Promise<void>,
+    track?: Track) {
+    const communityId = track?.communityId ?? north, postId = track?.postId ?? post;
+    const logIndex = track?.logIndex ?? revision;
     const embedded = betweenHydrations && await computeIpfsUnixfsUri(avatar);
     const media = [{ role: "audio", uri: content.uri, sha256: content.sha256, byteLength: audio.length, mediaType: "audio/mpeg" }];
+    if (track?.lyrics) {
+      const lyrics = await computeIpfsUnixfsUri(track.lyrics);
+      objects.set("/ipfs/" + lyrics.cid,track.lyrics);
+      media.push({ role: "lyrics", uri: lyrics.uri, sha256: lyrics.sha256,
+        byteLength: track.lyrics.length, mediaType: "application/json" });
+    }
     if (embedded) {
       objects.set("/ipfs/" + embedded.cid,avatar);
       media.push({ role: "artwork", uri: embedded.uri, sha256: embedded.sha256, byteLength: avatar.length, mediaType: "image/jpeg" });
     }
     const raw = Buffer.from(canonicalJson({
       schema: "pirate.community-post/3", chainId: 6343, postsContract: pins.posts.address,
-      communityId: north, postId: post, authorId: author, kind: "song", revision,
-      configurationRevision: 1, publishedAt: start/1000-10, title: "Audio", language: "en", rating: "general",
+      communityId, postId, authorId: author, kind: "song", revision,
+      configurationRevision: 1, publishedAt: start/1000-10, title: track?.title ?? "Audio", language: "en", rating: "general",
       registration: { status: "absent", reason: "deferred_for_launch" },
       admission: { policyVersion, policySha256: policyHash, decision: "publish", rating: "general",
         coverDisplayed: !!embedded, evidenceSha256: anchor, automatedContent: "deferred", declarationSource: "operator_declared" },
@@ -76,23 +96,23 @@ export async function mediaProjection(pool: PgPool, root: string) {
       await client.query(`INSERT INTO raw_logs
         (deployment_id,contract_address,block_hash,tx_hash,log_index,block_number,parent_hash,tx_index,topic0,topics_json,data_hex)
         VALUES($1,$2,$3,$3,$4,$5,$6,1,$3,'[]','0x')`,
-        [deploymentId,pins.posts.address,anchor,revision,block,sha256Hex("parent")]);
+        [deploymentId,pins.posts.address,anchor,logIndex,block,sha256Hex("parent")]);
       await client.query(`INSERT INTO projection_applied_events
         (deployment_id,contract_address,block_hash,tx_hash,log_index,block_number,tx_index,event_kind,community_id,
           target_id,effect_json,reconciliation_version)
         VALUES($1,$2,$3,$3,$4,$5,1,'post_revision_applied',$6,$7,$8,0)`,
-        [deploymentId,pins.posts.address,anchor,revision,block,north,post,{ revision }]);
+        [deploymentId,pins.posts.address,anchor,logIndex,block,communityId,postId,{ revision }]);
       await client.query(`INSERT INTO post_revisions (deployment_id,community_id,post_id,revision,config_revision,
           block_number,block_hash,tx_hash,tx_index,log_index,manifest_uri,manifest_sha256,hydration_state)
-        VALUES($1,$2,$3,$4::integer,1,$5,$6,$6,1,$4::integer,$7,$8,'pending')
+        VALUES($1,$2,$3,$4::integer,1,$5,$6,$6,1,$9,$7,$8,'pending')
         ON CONFLICT (deployment_id,community_id,post_id,revision) DO UPDATE SET
           manifest_uri=$7,manifest_sha256=$8,log_index=EXCLUDED.log_index,hydration_state='pending'`,
-        [deploymentId,north,post,revision,block,anchor,file.uri,file.sha256]);
+        [deploymentId,communityId,postId,revision,block,anchor,file.uri,file.sha256,logIndex]);
       await client.query(`UPDATE posts SET chain_latest_rev=$1,displayed_rev=NULL,recovery_state='pending'
-        WHERE community_id=$2 AND post_id=$3`,[revision,north,post]);
+        WHERE community_id=$2 AND post_id=$3`,[revision,communityId,postId]);
       await client.query(`UPDATE community_post_overlays SET chain_revision=$1,manifest_sha256=$2,
         has_artwork=true,artwork_sha256=$3 WHERE community_id=$4 AND post_id=$5`,
-        [revision,file.sha256,sha256Hex(avatar),north,post]);
+        [revision,file.sha256,sha256Hex(track?.artwork ?? avatar),communityId,postId]);
     });
     const hydrate = async (storage = blobStore) => {
       assert.equal((await hydratePendingPostRevisions(pool,{ ...input, blobStore: storage })).hydrated,1);
@@ -369,7 +389,7 @@ export async function mediaProjection(pool: PgPool, root: string) {
     } } });
   }
 
-  return { blobStore, avatar, cover, audio, content, digest, publish, setPicture, deferredPicture,
+  return { blobStore, avatar, cover, audio, content, digest, publish, addSong, setPicture, deferredPicture,
     pictures: () => pollCommunityImages(pool,input),
     artwork, restorePath, restoreArtwork, stageSong, stageFeatures, stageDisplay, refreshSouth, rebindDiscovery, fetchCount: () => fetches };
 }
