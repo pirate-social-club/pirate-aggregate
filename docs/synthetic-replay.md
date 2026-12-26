@@ -135,3 +135,25 @@ feed, directory freshness, detail and original byte ranges at each step.
 The intentional difference models a stale tip overwriting its replacement.
 This is a single fork with one retained and one removed song. It does not
 cover listing changes, revocations, deeper forks or arbitrary worker races.
+
+## Publisher rotation and recovery
+
+The publisher replay appends two independently checked histories to the
+two-song fixture. At block 102 the first community rotates its publisher
+and publishes revision 2 in the next transaction. Configuration 3 at 104
+revokes that publisher from 102 inclusive. The worker must select revision
+1 for recovery but may serve it only with approval for its exact revision
+and digest. Block 106 restores at revision 3. A fourth configuration drops
+the revocation at 108. The reader checks cumulative policy and the issuer
+of each event using its own configuration revision.
+
+Read `publisher.json` beside the digest-named objects. The original
+histories end at 100. Replay the extension in `extra.histories` through
+each safe height and its empty tip, and take only the recorded prefix of
+`extra.attempts`. Each checkpoint retains every tested route in order,
+including superseded editions. The peer stays playable. The injected
+mismatch models a leaked audio range after a wrong-digest approval.
+
+This covers a single song update series with successful file retrieval,
+one cutoff, two rotations and one omitted revocation. It does not exercise
+partial delta delivery, video dependencies or concurrent publishers.
