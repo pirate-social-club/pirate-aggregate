@@ -10,7 +10,8 @@ import type { BlobStorageAdapter } from "../../packages/worker/hydrator.ts";
 import type { Publication } from "./journey-inputs.ts";
 
 export async function discover(setup: PgPool, schema: string, blobStore: BlobStorageAdapter, pins: AdmittedDeploymentConfig,
-  publications: Publication[], clock: () => number): Promise<() => Promise<number>> {
+  publications: Publication[], clock: () => number,
+  capture?: (response: { origin: string; atMs: number; body: string }) => void): Promise<() => Promise<number>> {
   assert.equal(publications.length, 2);
   const start = clock();
   const expiresAtMs = start + 26_000;
@@ -69,9 +70,11 @@ export async function discover(setup: PgPool, schema: string, blobStore: BlobSto
     const egress: EgressClient = {
       async fetch({ url, policy }) {
         assert.deepEqual(policy, { kind: "community", verifiedOrigin: origin });
-        const json = (value: object) => ({
-          status: 200, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify(value)),
-        });
+        const json = (value: object) => {
+          const body = JSON.stringify(value);
+          if (url.startsWith(api + "/discovery/")) capture?.({ origin, atMs: clock(), body });
+          return { status: 200, headers: { "content-type": "application/json" }, body: Buffer.from(body) };
+        };
         if (url === `${api}/discovery/v1?mode=delta&generation=${generation}&since=1&limit=200`) {
           return json({
             ...page, mode: "delta", responseVersion: removing ? "3" : "2", since: "1", seq, hasMore: false,
