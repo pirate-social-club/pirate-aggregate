@@ -130,7 +130,10 @@ export function target(page: Page, action: Action, time: number, pin?: string) {
   if (!c) return null;
   const credit = page.authors.find(a => a.communityId === item.communityId && a.authorId === item.authorId &&
     time < a.deadlineMs);
-  const key = [itemPath(item), item.authorId, credit && [authorPath(credit), credit.displayName]];
+  // A card can outlive its credit. Capture only the identity still visible
+  // when clicked. Its stored key still detects a loss during the check.
+  const authorId = "items" in page ? credit?.authorId ?? null : item.authorId;
+  const key = [itemPath(item), authorId, credit && [authorPath(credit), credit.displayName]];
   if (item.kind === "live") {
     if (action !== "live" || !c.features?.live) return null;
     return destination(c, item.liveUrl, key, item.title, item.state, item.replayState);

@@ -471,6 +471,9 @@ async function practice(source: Page, song: Song, time: number) {
         pending = undefined;
       }
       const at = clock();
+      // The visitor can cancel a slow top-level navigation in the browser.
+      // The offer check has finished, so restore the current controls.
+      if (at !== null && leaving && !signal.aborted) paint(at);
       if (at !== null && !leaving && !signal.aborted) {
         const reason = busy ? "The library is busy. Try again shortly." :
           "Practice didn’t open. Check the current offer and community before trying again.";

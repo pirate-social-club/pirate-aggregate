@@ -170,9 +170,9 @@ const closingDate = new Intl.DateTimeFormat("en", {
   minute: "2-digit", second: "2-digit", timeZoneName: "short",
 });
 
-function practiceClosing(song: Song, time: number, controls: Controls) {
+function practiceClosing(song: Song, time: number) {
   const offer = draw(song, time);
-  if (!offer || offer.cutoffAtMs > 8.64e15 || (controls.checking && !controls.checkingCard)) return null;
+  if (!offer || offer.cutoffAtMs > 8.64e15) return null;
   const closing = el("time", "", "Closes " + closingDate.format(offer.cutoffAtMs));
   closing.dateTime = new Date(offer.cutoffAtMs).toISOString();
   return closing;
@@ -200,7 +200,7 @@ function songView(item: Track, c: Community, lyrics: string | null, time: number
   if (song.studyUrl) actions.append(outbound("study", "Study", controls));
   if (song.danceUrl) actions.append(outbound("dance", "Dance", controls));
   box.append(actions);
-  const closing = practiceClosing(song, time, controls);
+  const closing = controls.checking ? null : practiceClosing(song, time);
   if (closing) {
     const lottery = outbound("lottery", practiceLabel, controls);
     lottery.classList.add("lottery");
@@ -302,7 +302,7 @@ function feedCard(page: LibraryList, item: FeedItem, c: Community, time: number,
     else sleeve.append(el("span", "unavailable", "Audio unavailable"));
     card.append(sleeve);
     meta.append(item.catalogState === "waiting" ? "Song · Listen only" : "Song");
-    const closing = practiceClosing(item, time, controls);
+    const closing = practiceClosing(item, time);
     if (controls.checkingCard === edition(item)) {
       // Keep focus on the same card while the link and cutoff are hidden.
       footer.classList.add("feed-offer");

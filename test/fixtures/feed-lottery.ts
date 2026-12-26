@@ -4,7 +4,7 @@ import type { Page, Response } from "playwright";
 import { deploymentId, parsePost } from "../../packages/public-api/contract.ts";
 import { base, readFeed, scope } from "./feed-journey.ts";
 import { selectBacking } from "./mixed-projection.ts";
-import { north, post, start } from "./public-projection.ts";
+import { author, north, post, start } from "./public-projection.ts";
 import { bindHost, community, host, newHost } from "./web-catalog.ts";
 import { gateReads } from "./web-checks.ts";
 import { browserJson, type Site } from "./web-site.ts";
@@ -223,6 +223,41 @@ async function stale(page: Page, site: Site, change: Change) {
   }
 }
 
+async function expiredCredit(page: Page, site: Site) {
+  const creditUntil = (at: number) => site.pool.query(`UPDATE community_authors SET expires_at_ms=$1
+    WHERE deployment_id=$2 AND community_id=$3 AND author_id=$4`, [at, deploymentId, north, author]);
+  const prior = await site.pool.query(`SELECT expires_at_ms FROM community_authors
+    WHERE deployment_id=$1 AND community_id=$2 AND author_id=$3`, [deploymentId, north, author]);
+  try {
+    assert.equal((await creditUntil(start + 4000)).rowCount, 1);
+    const card = await openCard(page, site);
+    const byline = card.row.getByTestId("author-detail");
+    assert.ok(await byline.isVisible());
+    const gates = await gateReads(page);
+    await page.evaluate(() => window.clickClock.advance(2000));
+    const pageUrl = site.api + base + "/feed?limit=30&cursor=" + card.cursor + "&kind=all";
+    assert.equal((await gates.read(0, pageUrl)).status(), 200);
+    await gates.release(0);
+
+    // The browser has removed the byline locally. No replacement feed
+    // has arrived, and the post still grants the same edition and draw.
+    await creditUntil(start);
+    await page.evaluate(() => window.clickClock.advance(4000));
+    assert.equal(await byline.count(), 0);
+    assert.equal(await gates.count(), 1);
+    await card.button.click();
+    const checked = await checkedSong(page, await gates.read(1, site.api + detail));
+    assert.equal(checked.authorId, null);
+    assert.equal(checked.manifestSha256, card.song.manifestSha256);
+    assert.deepEqual(checked.openDraw, card.song.openDraw);
+    await Promise.all([page.waitForURL(destination), gates.deliver(1)]);
+    assert.deepEqual(card.routes, [destination]);
+    assert.deepEqual(card.navigations, [destination]);
+  } finally {
+    await creditUntil(Number(prior.rows[0].expires_at_ms));
+  }
+}
+
 async function leave(page: Page, site: Site) {
   const card = await openCard(page, site);
   const { response, gates, aborted } = await heldClick(page, site, card);
@@ -249,5 +284,7 @@ export async function checkLottery(site: Site, scenario: Scenario) {
   for (const change of ["withdrawal", "early closure", "replacement cutoff", "host change", "edition change"] as const) {
     await scenario("lottery refuses a stale click after " + change, page => stale(page, site, change));
   }
+  await scenario("a lottery click after the byline expires keeps the current offer",
+    page => expiredCredit(page, site), { destination });
   await scenario("changing the feed filter cancels a held lottery check", page => leave(page, site));
 }
