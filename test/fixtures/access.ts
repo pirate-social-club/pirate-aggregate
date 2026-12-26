@@ -69,19 +69,23 @@ export async function access(api: string, nowMs: number, links: Awaited<ReturnTy
     assert.equal(artworkUrl, mediaUrl.replace(/\/media$/, "/artwork"));
 
     const row = page?.items.find(item => item.communityId === communityId);
-    const card = cards.find(item => item.communityId === communityId && item.postId === postId);
-    assert.ok(!card || card.kind === "song");
+    const found = cards.find(item => item.communityId === communityId && item.postId === postId);
+    const card = found?.kind === "song" ? found : null;
+    assert(!found || card);
     if (card) checkLinks(card, link);
     const detail = await get(path);
+    let detailMedia = false, detailArtwork = false;
     if (detail.status === 200) {
       const { item } = parsePost(await detail.json(), { ...context, communityId, postId });
       assert.ok(item.kind === "song");
       checkLinks(item, link);
+      detailMedia = !!item.mediaUrl;
+      detailArtwork = !!item.artworkUrl;
     }
     // Probe the original URLs even after the card or its links disappear.
     items.push({
       communityId, fresh: row?.discoveryFresh ?? null, card: !!card,
-      media: !!card?.mediaUrl, artwork: !!card?.artworkUrl, detail: detail.status,
+      media: !!card?.mediaUrl, artwork: !!card?.artworkUrl, detail: detail.status, detailMedia, detailArtwork,
       oldMedia: await rangeStatus(mediaUrl), oldArtwork: await rangeStatus(artworkUrl),
     });
   }

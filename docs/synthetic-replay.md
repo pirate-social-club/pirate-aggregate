@@ -93,3 +93,22 @@ completeness if both sources omit an entire transaction, or test arbitrary
 range splitting or reordering across windows, archive failover, an already
 served deployment freezing, provider independence in deployment,
 reorgs or concurrent writers.
+
+## Discovery loss and recovery
+
+The same job runs `test/discovery.integration.ts` in a fresh schema. Read
+`discovery.json` and the objects named by digest beside it. The first grant
+lasts twelve seconds. A producer withdraws the first song at eleven seconds.
+Only the delivery after expiry enters the reader. Both original range URLs
+and the detail and feed links are checked for each song throughout.
+
+The reader replays the raw response prefix for each checkpoint. An interrupted
+delta must apply the removal but keep its earlier, shorter grant and cursor.
+Retry must complete before extending permission. A reset followed by a failed
+snapshot catch-up blocks the first community until a full retry. Restoring an
+artwork digest still requires fetching its bytes. The second song stays
+available. One intentional mismatch models leaked audio at grant expiry.
+
+This covers part of section 10 cases 2 and 8. It uses single-page snapshots,
+one song per origin and one generation change. It does not compare profiles,
+video, Live, moderation, clock jumps or return holds.

@@ -15,7 +15,7 @@ export function discoveryPages(initial: string) {
   }
 
   function delta(atMs: number, version: number, generation: string, since: number, head: number,
-    actions: ("remove" | "allow" | "no-art")[]) {
+    actions: ("remove" | "allow" | "no-art")[], expiresAtMs = start + 26_000) {
     const last = since + actions.length;
     if (last > head || (!actions.length && last < head)) throw new RangeError("Invalid delta range");
     const events = actions.map((action, index) => {
@@ -26,7 +26,7 @@ export function discoveryPages(initial: string) {
       return { seq, type: "post_upsert", ...(action === "no-art" ? withoutArtwork : song) };
     });
     return JSON.stringify({
-      ...page(atMs, version, generation, head), mode: "delta", since: String(since),
+      ...page(atMs, version, generation, head), expiresAtMs, mode: "delta", since: String(since),
       seq: String(last), hasMore: last < head, events,
     });
   }

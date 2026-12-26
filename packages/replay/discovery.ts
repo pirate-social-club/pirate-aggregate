@@ -49,7 +49,7 @@ export async function discovery(input: Evidence, origin: string, attempts: Attem
     }
     let since = number(state.seq), generation = state.generation;
     let snapshot = state.resync, restoring = false;
-    let positive = approved, artwork = allowed;
+    let positive: boolean = approved, artwork: boolean = allowed;
     for (const [i, raw] of attempt.responses.entries()) {
       const end = i === attempt.responses.length - 1;
       requests.push(root + "discovery/v1?mode=" + (snapshot ? "snapshot&limit=100" :
@@ -140,7 +140,7 @@ export async function discovery(input: Evidence, origin: string, attempts: Attem
     const card = fresh && (affected ? approved && now < song.expiresAtMs : now < l.card!.deadlineMs);
     const artwork = card && (!affected || (allowed && verified));
     return { communityId: l.communityId, fresh, card, media: card, artwork,
-      detail: card ? 200 : 404, oldMedia: card ? 206 : 404, oldArtwork: artwork ? 206 : 404 };
+      detail: card ? 200 : 404, detailMedia: card, detailArtwork: artwork, oldMedia: card ? 206 : 404, oldArtwork: artwork ? 206 : 404 };
   });
   const order = initial.feed.map(c => c.communityId).filter(id => items.some(i => i.communityId === id && i.card));
   return { state, requests, result, access: { hash: initial.blockHash, feedStatus: 200, directoryStatus: 200, order, items } };

@@ -16,7 +16,7 @@ import { listen, withDatabase } from "./web-site.ts";
 
 type Run = Parameters<typeof withDatabase>[1];
 export async function published(pool: Parameters<Run>[0], config: Parameters<Run>[1], root: string,
-  clock: () => number, firstGrantMs = 26_000) {
+  clock: () => number, name: string, firstGrantMs = 26_000) {
   const { deployment: pins, create } = await fixtureService(root);
   const blobs = createFileBlobStorage(config.blobRoot);
   const media = await prepareMedia(pins, inputs, inputs.map(() => progressive), clock);
@@ -25,20 +25,25 @@ export async function published(pool: Parameters<Run>[0], config: Parameters<Run
   const pictures = new Map(publications.map(p => [p.origin, Buffer.from(p.artwork)] as const));
   const evidence: Evidence = { pins, histories, watcherAtMs: start, files, pictures,
     policy: UNREGISTERED_OWNER_POLICY_HASH, holds: [], overrides: [], pages: [] };
-  await media.hydrate(pool, blobs);
-  await discover(pool, config.schema, blobs, pins, publications, clock, p => evidence.pages.push(p), firstGrantMs);
+  const links: Awaited<ReturnType<typeof originalLinks>> = [];
+  const log = await archive(name, evidence, links);
   const service = create(config);
   try {
+    await media.hydrate(pool, blobs);
+    await discover(pool, config.schema, blobs, pins, publications, clock, p => evidence.pages.push(p), firstGrantMs);
+    await log.save();
     const api = await listen(service.server);
-    const links = await originalLinks(api, clock());
-    return { media, pins, blobs, evidence, service, api, links };
+    links.push(...await originalLinks(api, clock()));
+    await log.save();
+    return { media, pins, blobs, evidence, service, api, links, ...log };
   } catch (error) {
+    await log.save(error);
     await service.close();
     throw error;
   }
 }
 
-export async function archive(name: string, input: Evidence, links: Awaited<ReturnType<typeof originalLinks>>) {
+async function archive(name: string, input: Evidence, links: Awaited<ReturnType<typeof originalLinks>>) {
   const tree = process.env.REPLAY_TREE!;
   assert.match(tree, /^[0-9a-f]{40}$/);
   const { files, pictures, ...raw } = input;
@@ -51,7 +56,8 @@ export async function archive(name: string, input: Evidence, links: Awaited<Retu
   }
   const checkpoints: unknown[] = [];
   const record = { schema: "aggregate." + name + "/1", tree, confirmation: "safe", ...raw, inventory, links, checkpoints };
-  async function save() {
+  async function save(error?: unknown) {
+    if (error !== undefined) Object.assign(record, { failure: String(error) });
     const json = JSON.stringify(record, (_, value) => typeof value === "bigint" ? String(value) : value, 2);
     await writeFile(join(root, name + ".json"), json + "\n");
   }

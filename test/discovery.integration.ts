@@ -10,18 +10,18 @@ import { access } from "./fixtures/access.ts";
 import { discoveryPages } from "./fixtures/discovery-pages.ts";
 import { atReceipt } from "./fixtures/journey-discovery.ts";
 import { start } from "./fixtures/public-projection.ts";
-import { archive, published } from "./fixtures/published.ts";
+import { published } from "./fixtures/published.ts";
 import { withDatabase } from "./fixtures/web-site.ts";
 
 test("Lost discovery pages and permission recovery while another community stays available", async () => {
   let now = start;
   const clock = () => now;
   await withDatabase(clock, async (pool, config, root) => {
-    const { media, blobs, evidence, service, api, links } = await published(pool, config, root, clock, 12_000);
+    const { media, blobs, evidence, service, api, links, checkpoints, save } =
+      await published(pool, config, root, clock, "discovery", 12_000);
     try {
       const { origin, communityId, postId, generation: g, artwork } = media.publications[0];
       const { delta, snapshot } = discoveryPages(evidence.pages.find(p => p.origin === origin)!.body);
-      const { checkpoints, save } = await archive("discovery", evidence, links);
       const attempts: Attempt[] = [];
       const at = (offset: number) => start + offset;
 
@@ -93,14 +93,16 @@ test("Lost discovery pages and permission recovery while another community stays
       await check("restored", 12_300, [delta(at(12_300), 4, g, 2, 3, ["allow"])]);
       await check("artwork-verified", 12_400, [], true);
       await check("artwork-withheld", 12_500, [delta(at(12_500), 5, g, 3, 4, ["no-art"])]);
-      await check("artwork-permitted", 12_600, [delta(at(12_600), 6, g, 4, 5, ["allow"])]);
+      await check("artwork-permitted", 12_600, [delta(at(12_600), 6, g, 4, 5, ["allow"], at(15_000))]);
       await check("artwork-refetched", 12_700, [], true);
 
       // since < seq < headSeq. The next page is missing. A subsequent poll
       // repeats the removal with a fresh response version and finishes.
-      await check("lost-tail", 13_000, [delta(at(13_000), 7, g, 5, 7, ["remove"]), 503]);
-      await check("retry", 13_100, [delta(at(13_100), 8, g, 5, 7, ["remove"]),
+      const lost = await check("lost-tail", 13_000, [delta(at(13_000), 7, g, 5, 7, ["remove"]), 503]);
+      assert.equal(lost.worker.state.grant, at(15_000));
+      const retry = await check("retry", 13_100, [delta(at(13_100), 8, g, 5, 7, ["remove"]),
         delta(at(13_100), 9, g, 6, 7, ["allow"])]);
+      assert.equal(retry.worker.state.grant, at(26_000));
       await check("retry-artwork", 13_200, [], true);
 
       const next = "eadd8e83-659a-4f71-9338-000000000001";
@@ -110,6 +112,9 @@ test("Lost discovery pages and permission recovery while another community stays
       const corrupt = structuredClone(attempts);
       corrupt[4].responses[0] = withdrawal.replace(postId, media.publications[1].postId);
       await assert.rejects(discovery(evidence, origin, corrupt), assert.AssertionError);
+    } catch (error) {
+      await save(error);
+      throw error;
     } finally {
       await service.close();
     }
