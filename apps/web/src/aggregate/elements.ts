@@ -80,6 +80,39 @@ export function record() {
   return node;
 }
 
+// Two screen prints with the same proportions as a sleeve and exposed disc.
+export function poster(kind: "video" | "live") {
+  const node = svg("0 0 360 240", "poster");
+  if (kind === "live") {
+    node.append(shape("M0 0H360V240H0Z", "#103f39"));
+    // A radio signal spreading out through the frequency bars.
+    for (let i = 0; i < 6; i++) {
+      const radius = 28 + i * 20;
+      const ring = shape("M180 " + (120 - radius) + "a" + radius + " " + radius + " 0 1 0 .1 0", "none");
+      ring.setAttribute("stroke", "#429281");
+      ring.setAttribute("stroke-width", "1.5");
+      node.append(ring);
+    }
+    const heights = [8, 14, 30, 18, 40, 67, 41, 24, 63, 92, 48, 32, 51, 76, 33, 19, 36, 20, 9];
+    for (const [i, height] of heights.entries()) {
+      const bar = shape("M-6 -1H6V1H-6Z", i % 3 === 0 ? "#ff754e" : "#ffda86");
+      bar.setAttribute("transform", "translate(" + (18 + i * 18) + " 120) scale(1 " + height + ")");
+      node.append(bar);
+    }
+  } else {
+    node.append(shape("M0 0H360V240H0Z", "#302944"));
+    // Offset arcs meet at the play control like frames winding between reels.
+    for (const [i, color] of ["#ff6846", "#ffb764", "#ffe2bc", "#ada4f5"].entries()) {
+      const band = shape("M-90 162Q0 -70 180 120T450 78", "none");
+      band.setAttribute("stroke", color);
+      band.setAttribute("stroke-width", "27");
+      band.setAttribute("transform", "translate(0 " + (i * 28 - 42) + ")");
+      node.append(band);
+    }
+  }
+  return node;
+}
+
 const palettes = [
   ["#ff6846", "#311f30", "#ffcc80"], ["#236460", "#c1eea9", "#ffb65e"],
   ["#ada4f5", "#272552", "#ffe7bd"], ["#f4a7ba", "#b2212e", "#ffe4a7"],

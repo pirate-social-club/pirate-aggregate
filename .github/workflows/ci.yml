@@ -89,6 +89,12 @@ jobs:
           PIRATE_AGGREGATE_TEST_SCHEMA_ALLOWED: "1"
           WEB_SCREENSHOTS: ${{ runner.temp }}/aggregate-screens
         run: npm run test:web
+      - name: Review For You with isolated feeds and real inline video
+        env:
+          DATABASE_URL: postgres://pirate:pirate_test_password@127.0.0.1:5432/pirate_aggregate_test
+          PIRATE_AGGREGATE_TEST_SCHEMA_ALLOWED: "1"
+          WEB_SCREENSHOTS: ${{ runner.temp }}/aggregate-screens
+        run: node --test test/feed.browser.ts
       - name: Save synthetic desktop and mobile views
         uses: actions/upload-artifact@v4
         with:

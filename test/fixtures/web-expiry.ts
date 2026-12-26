@@ -13,7 +13,7 @@ const row = (page: Page, name: string) => page.getByTestId("song").filter({ hasT
 
 async function catalog(page: Page, { web, api }: Site) {
   const [response] = await Promise.all([
-    page.waitForResponse(api + base + "/songs?limit=30"), page.goto(web),
+    page.waitForResponse(api + base + "/songs?limit=30"), page.goto(web + "/#/songs"),
   ]);
   const list = parseSongs(await browserJson(page, response), context);
   await row(page, track).waitFor();

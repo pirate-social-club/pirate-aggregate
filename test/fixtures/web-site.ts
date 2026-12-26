@@ -10,7 +10,7 @@ import { buildWeb } from "../../apps/web/build.ts";
 import { withTransaction, type PgPool } from "../../packages/db/store.ts";
 import { createReadService } from "../../services/public-api.ts";
 import { openIsolatedTestDatabase } from "./isolated-deployments.ts";
-import { seedWebCatalog } from "./web-catalog.ts";
+import { seedFeedCatalog, seedWebCatalog } from "./web-catalog.ts";
 
 async function listen(server: Server) {
   server.listen(0, "127.0.0.1");
@@ -52,7 +52,8 @@ export async function browserJson(page: Page, response: BrowserResponse) {
 }
 
 // Run after the HTTP suites. Migration 0003 reserves cluster-wide roles.
-export async function withSite(browser: Browser, clock: () => number, run: (site: Site) => Promise<void>) {
+export async function withSite(browser: Browser, clock: () => number, run: (site: Site) => Promise<void>,
+  catalog?: "feed") {
   const db = await openIsolatedTestDatabase(process.env.DATABASE_URL);
   const { pool, schemaName: schema } = db;
   const roles = [schema + "_reader", schema + "_writer"];
@@ -77,7 +78,8 @@ export async function withSite(browser: Browser, clock: () => number, run: (site
     });
     created = true;
     const blobRoot = join(root, "blobs");
-    await seedWebCatalog(pool, blobRoot, browser);
+    const seed = catalog === "feed" ? seedFeedCatalog : seedWebCatalog;
+    await seed(pool, blobRoot, browser);
     const service = createReadService({ schema, blobRoot, clock, readerUrl: urls[0].href, snapshotWriterUrl: urls[1].href });
     const files = new Map<string, { type: string; body: Buffer }>();
     const server = createServer((req, res) => {

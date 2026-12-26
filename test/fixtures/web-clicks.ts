@@ -16,7 +16,7 @@ async function delisted(page: Page, { api, web, pool }: Site, lottery: boolean) 
   const target = api + (lottery ? song(post) : base + "/communities/" + north);
   const listed = (value: boolean) => pool.query(
     "UPDATE communities SET listed_at_block=$1 WHERE community_id=$2", [value, north]);
-  await page.goto(web);
+  await page.goto(web + "/#/songs");
   await row(page, title).waitFor();
   const { read, release, count } = await gateReads(page);
   await row(page, "Night Ferry").getByTestId("play").click();
@@ -131,7 +131,7 @@ async function rearm(page: Page, { api, web, pool }: Site) {
   try {
     // Keep the community count deadline independent of the song grant.
     await cutoff(start);
-    await page.goto(web);
+    await page.goto(web + "/#/songs");
     await row(page, title).getByTestId("song-detail").click();
     const main = page.getByRole("main");
     await main.getByTestId("lyrics").waitFor();
@@ -287,7 +287,7 @@ async function closeDeadlines(page: Page, { api, web, pool }: Site, playing: boo
   try {
     await credit(start + 6000);
     await item(start + 6400);
-    if (playing) await page.goto(web);
+    if (playing) await page.goto(web + "/#/songs");
     const [response] = await Promise.all([
       page.waitForResponse(url),
       playing ? row(page, name).getByTestId("play").click() : page.goto(web + path),

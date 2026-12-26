@@ -71,7 +71,7 @@ async function hostChange(page: Page, site: Site, practice: boolean) {
     avatar_poll, cover_poll FROM community_discovery_state WHERE community_id=$1`, [north]);
   try {
     await expires(start + 8000);
-    await page.goto(web);
+    await page.goto(web + "/#/songs");
     const playing = await play(page, site, second);
     assert.equal(playing.item.deadlineMs, start + 8000);
     await expires(null);
@@ -118,7 +118,7 @@ async function shortGrant(page: Page, site: Site) {
   const deadline = start + 5000;
   const grant = (value: number) => pool.query(
     "UPDATE community_discovery_state SET grant_expires_at_ms=$1 WHERE community_id=$2", [value, north]);
-  await page.goto(web);
+  await page.goto(web + "/#/songs");
   const initial = await play(page, site, post);
   assert.ok(initial.item.deadlineMs > deadline);
   const audio = await page.evaluateHandle(() => window.playedMedia!);
@@ -150,7 +150,7 @@ async function creditLoss(page: Page, site: Site) {
   const { web, api, pool } = site;
   const credit = (value: number) => pool.query(
     "UPDATE community_authors SET expires_at_ms=$1 WHERE community_id=$2 AND author_id=$3", [value, north, author]);
-  await page.goto(web);
+  await page.goto(web + "/#/songs");
   const sibling = row(page, "Night Ferry");
   const other = row(page, "Static in Bloom");
   const player = page.getByTestId("player");
@@ -208,7 +208,7 @@ async function closedLottery(page: Page, site: Site) {
   const { pool, web, api } = site;
   const cutoff = (value: number) => pool.query(`UPDATE community_open_draws SET cutoff_at_ms=$1
     WHERE community_id=$2 AND post_id=$3`, [value, north, post]);
-  await page.goto(web);
+  await page.goto(web + "/#/songs");
   const player = await buffered(page, site, second);
   await row(page, title).getByTestId("song-detail").click();
   const lottery = page.getByTestId("lottery");
@@ -245,7 +245,7 @@ async function closedLottery(page: Page, site: Site) {
 
 async function removedPictures(page: Page, site: Site) {
   const { pool, web, api } = site;
-  await page.goto(web);
+  await page.goto(web + "/#/songs");
   const player = await buffered(page, site);
   const [response] = await Promise.all([page.waitForResponse(api + group), groupLink(page).click()]);
   const before = parseCommunity(await browserJson(page, response), context).item;
@@ -287,7 +287,7 @@ async function nextDuringWithdrawal(page: Page, site: Site) {
     WHERE community_id=$2 AND post_id=$3`, [value, north, post]);
   const remove = await addCatalogRows(pool, 25);
   try {
-    const [response] = await Promise.all([page.waitForResponse(list), page.goto(web)]);
+    const [response] = await Promise.all([page.waitForResponse(list), page.goto(web + "/#/songs")]);
     const first = parseSongs(await browserJson(page, response), { deploymentId, nowMs: start });
     assert.ok(first.nextCursor && first.items.length === 30);
     const player = await buffered(page, site);

@@ -90,7 +90,7 @@ async function openDetail(page: Page, site: Site) {
 async function browse(page: Page, site: Site, size: keyof typeof screens) {
   const [response] = await Promise.all([
     page.waitForResponse(r => r.url().split("?")[0] === site.api + base + "/songs"),
-    page.goto(site.web),
+    page.goto(site.web + "/#/songs"),
   ]);
   const catalog = parseSongs(await browserJson(page, response), {
     deploymentId, nowMs: Number(response.headers()["x-pirate-evaluated-at"]),
@@ -284,7 +284,7 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
       }
 
       await scenario("an old edition link cannot silently open the current recording", async page => {
-        await page.goto(web);
+        await page.goto(web + "/#/songs");
         const href = await row(page).getByTestId("song-detail").getAttribute("href");
         assert.ok(href?.includes("/r/2/"));
         const stale = href!.replace("/r/2/", "/r/1/");
@@ -322,7 +322,7 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
 
       const changed = "https://" + newHost + "/#song-" + post;
       await scenario("a changed host requires a second deliberate action", async page => {
-        await page.goto(web);
+        await page.goto(web + "/#/songs");
         await row(page).getByTestId("song-detail").click();
         await page.getByTestId("open-song").waitFor();
         await page.getByText(host).first().waitFor();
@@ -381,7 +381,7 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
 
       await scenario("retry after loss of authority and stop independently on withdrawal", async page => {
         await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)", [start / 1000 - 60]);
-        await page.goto(web);
+        await page.goto(web + "/#/songs");
         await page.getByTestId("retry").first().waitFor();
         assert.equal(await page.getByTestId("song").count(), 0);
         await refreshGrants(site, clock());

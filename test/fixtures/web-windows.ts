@@ -19,7 +19,7 @@ const isTrack = (s: Song) => s.communityId === north && s.postId === post;
 async function catalog(page: Page, { api, web }: Site) {
   const songs = api + base + "/songs?limit=30";
   const detail = api + base + "/posts/" + north + "/" + post;
-  const [response] = await Promise.all([page.waitForResponse(songs), page.goto(web)]);
+  const [response] = await Promise.all([page.waitForResponse(songs), page.goto(web + "/#/songs")]);
   const first = parseSongs(await browserJson(page, response), context);
   await row(page, title).getByTestId("play").waitFor();
   const track = first.items.find(isTrack);

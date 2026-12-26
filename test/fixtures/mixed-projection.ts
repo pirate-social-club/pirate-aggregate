@@ -44,10 +44,35 @@ async function silentClip(root: string) {
   return readFile(path);
 }
 
-export async function mixedProjection(pool: PgPool, root: string) {
+// Switch the served song and its discovery approval together. The API
+// independently checks the video's backing against the selected edition.
+export async function selectBacking(pool: PgPool, revision: 1 | 2) {
+  return withTransaction(pool, async client => {
+    const args = [revision, deploymentId, north, post];
+    const selected = await client.query(`UPDATE posts SET chain_latest_rev=$1, displayed_rev=$1
+      WHERE deployment_id=$2 AND community_id=$3 AND post_id=$4 AND kind='song' AND recovery_state='ok'`, args);
+    assert.equal(selected.rowCount, 1);
+    const overlay = await client.query<{ manifest_sha256: string }>(`UPDATE community_post_overlays o
+      SET chain_revision=r.revision, manifest_sha256=r.manifest_sha256
+      FROM post_revisions r WHERE r.deployment_id=$2 AND r.community_id=$3 AND r.post_id=$4
+        AND r.revision=$1 AND r.hydration_state='ok' AND NOT r.quarantined
+        AND o.deployment_id=r.deployment_id AND o.community_id=r.community_id AND o.post_id=r.post_id
+      RETURNING o.manifest_sha256`, args);
+    assert.equal(overlay.rowCount, 1);
+    return overlay.rows[0].manifest_sha256;
+  });
+}
+
+export async function mixedProjection(pool: PgPool, root: string, options?: { backingEdit: boolean }) {
   const data = await mediaProjection(pool,root,{ frames: 300, communities: [north,south] });
   await data.publish(1,undefined,{ communityId: south, postId: post, logIndex: 2, title: "Other track", artwork: data.cover });
   await data.publish(1,undefined,{ communityId: north, postId: second, logIndex: 3, title: "Second track", artwork: data.avatar });
+  if (options?.backingEdit) {
+    // Hydrating a new song rechecks dependent videos. Prepare both editions
+    // before staging the clip so the worker verifies it against revision 1.
+    await data.publish(2,undefined,{ communityId: north, postId: post, logIndex: 6, title: "Audio", artwork: data.avatar });
+    assert.equal(await selectBacking(pool, 1), data.digest);
+  }
   // Match the backing track's first publication to the log created by mediaProjection.
   await pool.query("UPDATE posts SET first_log_index=1 WHERE community_id=$1 AND post_id=$2",[north,post]);
   await pool.query(`UPDATE community_discovery_state SET features_json=features_json || '{"live":true,"videos":true}'

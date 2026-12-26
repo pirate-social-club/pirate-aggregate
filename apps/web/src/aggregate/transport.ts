@@ -6,4 +6,4 @@ declare const __AGGREGATE_REPORT__: string | null;
 
 export const origin = __AGGREGATE_API__;
 export const reportUrl = __AGGREGATE_REPORT__;
-export const { now, suspend, communities, songs, community, post } = createClient(origin);
+export const { now, suspend, communities, songs, community, post, feed, author, live } = createClient(origin);

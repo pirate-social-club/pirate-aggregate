@@ -26,7 +26,7 @@ export async function checkRenewals(site: Site, clock: () => number, scenario: S
   const { api, pool, web } = site;
   await scenario("opening the playing song retries a detail older than the player check", async page => {
     await refreshGrants(site, clock());
-    await page.goto(web);
+    await page.goto(web + "/#/songs");
     await row(page).waitFor();
     const { read, release, count } = await gateReads(page);
     const url = api + detail;
@@ -104,7 +104,7 @@ export async function checkRenewals(site: Site, clock: () => number, scenario: S
     async function startFirst() {
       await select(1);
       try {
-        await page.goto(web);
+        await page.goto(web + "/#/songs");
         await row(page).waitFor();
         const gates = await gateReads(page);
         await play(page);
@@ -238,7 +238,7 @@ export async function checkRenewals(site: Site, clock: () => number, scenario: S
 
     try {
       await bind(original.sha256, initial);
-      await page.goto(web);
+      await page.goto(web + "/#/songs");
       // Delay only the renewing post until the switch is committed. Image
       // loads must reach the service whether the player uses fetch or img.
       const gate = await page.evaluateHandle(url => {
@@ -315,7 +315,7 @@ export async function checkRenewals(site: Site, clock: () => number, scenario: S
     }
     try {
       await until(initial);
-      await page.goto(web);
+      await page.goto(web + "/#/songs");
       await row(page).waitFor();
       const playing = nextGrant();
       await play(page);
@@ -352,7 +352,7 @@ export async function checkRenewals(site: Site, clock: () => number, scenario: S
     const list = api + base + "/songs?limit=30";
     try {
       await set(initial, title);
-      const [response] = await Promise.all([page.waitForResponse(list), page.goto(web)]);
+      const [response] = await Promise.all([page.waitForResponse(list), page.goto(web + "/#/songs")]);
       const first = parseSongs(await browserJson(page, response), {
         deploymentId, nowMs: Number(response.headers()["x-pirate-evaluated-at"]),
       });

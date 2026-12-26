@@ -41,8 +41,8 @@ main:focus-visible { outline: none }
 .brand .icon { color: var(--accent); transform: rotate(8deg) }
 nav { height: 100%; gap: clamp(18px, 3vw, 44px) }
 nav a { position: relative; display: grid; place-items: center; height: 100%; color: var(--muted); font-weight: 600; letter-spacing: -.02em }
-nav a:hover, [aria-current] { color: var(--ink) }
-[aria-current]::after { content: ""; position: absolute; inset: auto 0 -1px; height: 4px; background: var(--accent) }
+nav a:hover, nav [aria-current] { color: var(--ink) }
+nav [aria-current]::after { content: ""; position: absolute; inset: auto 0 -1px; height: 4px; background: var(--accent) }
 .heading { padding: 50px 0 42px; gap: 12px }
 .heading h1 { overflow-wrap: normal }
 h1 { font-size: clamp(3rem, 8vw, 6.7rem); line-height: 1.07; font-weight: 780; letter-spacing: -.077em; overflow-wrap: anywhere }
@@ -78,6 +78,12 @@ ul { list-style: none; padding: 0 }
 .expand:hover .icon, .expand:focus-visible .icon, .active .name { color: var(--red) }
 .artist, .date, .source { color: var(--muted); font-size: .92rem }
 .artist { display: block; margin-top: 3px }
+.credit, .backing { position: relative; z-index: 2; width: fit-content; max-width: 100%; overflow-wrap: anywhere }
+.credit { display: block; text-decoration: underline; text-decoration-color: #bcb9ad; text-underline-offset: 3px }
+.credit:hover, .backing:hover, .browse:hover { color: var(--red); text-decoration-color: currentColor }
+.artist > bdi + .credit { font-size: .86rem; margin-top: 3px }
+.song .credit, .feed-card .credit { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-bottom: 3px }
+.intro .artist > bdi { white-space: normal }
 .source { display: inline-flex; align-items: center; gap: 9px; color: inherit; width: fit-content; max-width: 100%; position: relative; z-index: 2; min-height: 40px; font-weight: 500 }
 .source .avatar { width: 26px }
 .date { font-variant-numeric: tabular-nums; font-size: .87rem }
@@ -110,6 +116,7 @@ ul { list-style: none; padding: 0 }
 .community-view .avatar { width: clamp(92px, 13vw, 144px); margin-top: -6% }
 .intro h1 { font-size: clamp(2.3rem, 4.8vw, 4.6rem); letter-spacing: -.06em; margin: 10px 0 }
 .intro .description { max-width: 64ch; margin-bottom: 22px; white-space: pre-wrap }
+.intro { min-width: 0 }
 .feature { display: grid; grid-template-columns: minmax(0, 34%) minmax(0, 1fr); gap: 5%; align-items: center }
 .feature > .art { width: 100%; border-radius: 10px }
 .intro .artist { font-size: clamp(1.1rem, 2vw, 1.5rem); overflow-wrap: anywhere }
@@ -139,9 +146,73 @@ h2 { font-size: 1.4rem; line-height: 1.25; letter-spacing: -.035em }
 .stopped .deck { grid-template-columns: 1fr auto; min-height: 68px }
 .player :focus-visible { outline-color: #ffad8a }
 
+.for-you .heading { padding-block: clamp(22px, 3vw, 38px) }
+.feed-header, .scope, .filters, .browse, .remove-scope { display: flex; align-items: center }
+.feed-header { flex-wrap: wrap; justify-content: space-between; gap: 12px 24px; padding-block: 14px; margin-bottom: 24px; border-block: 1px solid var(--ink) }
+.filters { gap: 6px; flex-wrap: wrap }
+.filters a { display: grid; place-items: center; min-height: 42px; padding-inline: 19px; border-radius: 30px; font-weight: 620; font-size: .93rem }
+.filters a:hover, .remove-scope:hover { background: #ede9dc }
+.filters [aria-current], .filters [aria-current]:hover { color: var(--paper); background: var(--ink) }
+.scope { min-width: 0; flex-wrap: wrap; gap: 4px 18px; font-size: .9rem; font-weight: 600 }
+.browse, .remove-scope { min-height: 40px; gap: 8px }
+.remove-scope { border-radius: 24px; border: 1px solid #aea99c; max-width: min(100%, 16rem); padding: 0 14px }
+.remove-scope .icon { width: 1em }
+
+.feed { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 302px), 1fr)); gap: 30px 22px }
+.feed-card { position: relative; isolation: isolate; display: flex; flex-direction: column; min-width: 0; border-bottom: 1px solid var(--rule); padding-bottom: 8px }
+.feed-card:hover, .feed-card:focus-within { border-color: var(--ink) }
+.feed-card h2 { margin-block: 7px 1px }
+.feed-card .name { justify-content: space-between; font-size: 1.42rem; line-height: 1.2; letter-spacing: -.04em }
+.feed-card .name bdi { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere }
+.feed-card .name .icon { position: static }
+.feed-card .artist { margin-bottom: 12px; font-size: 1rem }
+.post-meta, .caption { font: 650 .76rem/1.5 ui-monospace, monospace; text-transform: uppercase; letter-spacing: .08em }
+.post-meta, .attribution { display: flex; align-items: center; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap }
+.post-meta { margin-top: 16px; color: var(--red) }
+.post-meta .date { font: 500 .85rem/1.5 system-ui, sans-serif; text-transform: none; letter-spacing: normal }
+.on-air::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-inline-end: 7px; background: #e43b1a; border-radius: 50% }
+.attribution { margin-top: auto; flex-wrap: nowrap }
+.attribution .source { min-width: 0 }
+.attribution .backing, .handoff { flex: none; font-size: .8rem; font-weight: 550 }
+.handoff { color: var(--muted) }
+.backing { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; font-weight: 650 }
+.backing .icon { width: 1.12em }
+.backing bdi { min-width: 0 }
+
+.poster, .sleeve, .video-slot { display: block; width: 100%; aspect-ratio: 3 / 2; border-radius: 12px; overflow: hidden }
+.sleeve, .video-slot { position: relative; background: var(--ink) }
+.sleeve { background: #eae5d8 }
+.sleeve::before {
+  content: ""; position: absolute; width: 64%; aspect-ratio: 1; right: 2%; top: 2%; border-radius: 50%;
+  background: radial-gradient(circle, var(--ink) 2%, var(--accent) 2.5% 27%, transparent 27.5%),
+    repeating-radial-gradient(circle, #201f1b 0 3px, #403e39 4px 5px);
+}
+.sleeve .art { width: calc(200% / 3); border-radius: 0; box-shadow: 3px 0 6px #0003 }
+.sleeve .play, .play-video {
+  display: grid; place-items: center; position: absolute; z-index: 2; top: 50%; left: 83%; transform: translate(-50%, -50%);
+  width: 54px; height: 54px; font-size: 1.25rem; border-radius: 50%; border: none; background: var(--paper);
+}
+.play-video { left: 50%; width: 64px; height: 64px; font-size: 1.6rem; box-shadow: 0 2px 12px #0002 }
+.sleeve .play:hover, .play-video:hover { background: var(--accent) }
+.unavailable { position: absolute; bottom: 12px; left: 12px; padding: 5px 12px; background: var(--ink); color: var(--paper); border-radius: 6px; font-size: .85rem }
+.video-slot > :is(video, .poster) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain }
+.video-slot video { z-index: 2 }
+.video-slot video:focus-visible { outline-offset: -3px }
+.video-slot:has(video) { aspect-ratio: 4 / 5; max-height: 65svh }
+
+.post-view .feature { grid-template-columns: minmax(0, 50%) minmax(0, 1fr) }
+.post-view .post-meta { justify-content: flex-start; margin-block: 10px }
+.post-view .description, .caption { margin-top: 22px }
+.caption { color: var(--muted) }
+.post-view .backing { font-size: 1.25rem }
+.profile { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 5%; align-items: center; border-block: 1px solid var(--rule); padding-block: 24px }
+.profile .destination { min-width: 0; margin: 0; border: 0; border-inline-start: 1px solid var(--rule); padding: 12px 0 12px 10% }
+.profile .description { margin: 16px 0 0 }
+.posts { margin: 26px 0 18px }
+
 @media (max-width: 840px) {
   .columns, .song { grid-template-columns: 44px 52px minmax(0, 1.25fr) minmax(0, 1fr) 24px }
-  .columns span:last-child, .date { display: none }
+  .columns span:last-child, .song .date { display: none }
   .heading { padding: 38px 0 30px }
   .song { min-height: 84px }
   .deck { gap: 14px }
@@ -155,6 +226,18 @@ h2 { font-size: 1.4rem; line-height: 1.25; letter-spacing: -.035em }
   .heading h1 { font-size: min(9.2vw, 4rem) }
   .heading:has(+ .columns) h1 { font-size: 15vw }
   .record { width: 21% }
+  .for-you .heading { border: 0 }
+  .for-you .heading h1 { font-size: 13vw }
+  .for-you .record { width: 29% }
+  .feed-header { padding-block: 10px 6px; gap: 4px; margin-bottom: 18px }
+  .filters, .scope { width: 100%; justify-content: space-between }
+  .filters { gap: 2px }
+  .filters a { font-size: .87rem; padding-inline: 2.8vw }
+  .feed { gap: 24px }
+  .profile { display: block; padding-block: 18px }
+  .profile .destination { border: none; padding: 20px 0 0; margin: 0 }
+  .post-view .feature > :first-child { margin-bottom: 18px }
+  .post-view .description { margin-bottom: 0 }
   .heading:has(+ .columns) .record { width: 31% }
   .columns { display: none }
   .song { grid-template-columns: 52px minmax(0, 1fr) 44px; gap: 0 12px; padding: 13px 0 }
@@ -183,4 +266,9 @@ h2 { font-size: 1.4rem; line-height: 1.25; letter-spacing: -.035em }
   .close { width: 38px }
   .timeline { grid-row: 2; grid-column: 1 / -1; font-size: .73rem; gap: 9px }
   footer { margin-top: 36px; font-size: .77rem }
+}
+
+@media (max-width: 420px) {
+  .masthead { flex-direction: column; align-items: flex-start; padding-top: 10px; height: auto }
+  nav { width: 100%; justify-content: space-between; height: 46px }
 }

@@ -293,5 +293,11 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     return Math.min(expiry, request ? Infinity : renewal.wake(time));
   }
 
-  return { bar, play, stop, reset, tick, syncButtons, adopt, limit, pendingChecks, completedChecks, current: () => current };
+  function pause() {
+    // Starting video can interrupt an outstanding play promise.
+    attempt++;
+    audio?.pause();
+  }
+
+  return { bar, play, stop, pause, reset, tick, syncButtons, adopt, limit, pendingChecks, completedChecks, current: () => current };
 }

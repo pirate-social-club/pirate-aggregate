@@ -5,8 +5,10 @@ import { withTransaction, type PgPool } from "../../packages/db/store.ts";
 import { pins } from "../../packages/public-api/authority.ts";
 import { deploymentId } from "../../packages/public-api/contract.ts";
 import { pollCommunityImages, pollSongArtwork } from "../../packages/worker/discovery-poller.ts";
+import type { BlobStorageAdapter } from "../../packages/worker/hydrator.ts";
 import { mediaProjection } from "./media-projection.ts";
-import { east, north, post, second, south, start, west } from "./public-projection.ts";
+import { empty, live, mixedProjection, video } from "./mixed-projection.ts";
+import { author, east, north, post, second, south, start, west } from "./public-projection.ts";
 
 export const title = "Light Through Water";
 export const artist = "Low Tide Ensemble";
@@ -94,6 +96,39 @@ export async function bindHost(pool: PgPool, communityId: typeof north, hostname
   });
 }
 
+const cove = [north, host, community, "Salt air, field recordings and slow electronic music."] as const;
+const district = [south, "loops.invalid", "Loop District", "Leftfield beats from the late shift."] as const;
+
+async function seedCommunities(pool: PgPool, printPage: Page, blobStore: BlobStorageAdapter,
+  groups: [typeof north, string, string, string, string][]) {
+  for (const [i, [communityId, hostname, name, description, credit]] of groups.entries()) {
+    await bindHost(pool, communityId, hostname);
+    await pool.query(`UPDATE community_discovery_state SET display_json=display_json || $1::jsonb WHERE community_id=$2`,
+      [{ name, description },communityId]);
+    await pool.query("UPDATE community_authors SET display_name=$1,expires_at_ms=$2 WHERE community_id=$3 AND author_id=$4",
+      [credit,start + 26000,communityId,author]);
+    const avatar = await print(printPage, i + 4);
+    const cover = await print(printPage, i + 6, true);
+    const pictures = await pollCommunityImages(pool, { deploymentId, blobStore, clock: () => start, communityId,
+      egress: { async fetch({ url }) {
+        const body = url.endsWith("/avatar.jpg") ? avatar : cover;
+        return { status: 200, headers: { "content-type": "image/jpeg" }, body };
+      } },
+    });
+    assert.deepEqual(pictures, { avatarUpdated: true, coverUpdated: true });
+  }
+}
+
+async function seedArtwork(pool: PgPool, blobStore: BlobStorageAdapter, communityId: typeof north,
+  postId: typeof post, artwork: Buffer) {
+  const result = await pollSongArtwork(pool, { deploymentId, blobStore, clock: () => start, communityId, postId,
+    egress: { async fetch() {
+      return { status: 200, headers: { "content-type": "image/jpeg" }, body: artwork };
+    } },
+  });
+  assert.equal(result.updated, true, result.reason);
+}
+
 export async function seedWebCatalog(pool: PgPool, root: string, browser: Browser) {
   const data = await mediaProjection(pool, root, { frames: 1250, communities: [north, south, east] });
   await data.addSong(south, second, 0);
@@ -105,29 +140,12 @@ export async function seedWebCatalog(pool: PgPool, root: string, browser: Browse
   await pool.query("UPDATE community_open_draws SET cutoff_at_ms=$1 WHERE community_id<>$2 OR post_id<>$3",
     [start,north,post]);
   const printPage = await browser.newPage({ offline: true });
-  const common = { deploymentId, blobStore: data.blobStore, clock: () => start };
   try {
-    const groups = [
-      [north, host, community, "Salt air, field recordings and slow electronic music.", "Harbor Tapes"],
-      [south, "loops.invalid", "Loop District", "Leftfield beats from the late shift.", "Platform Signals"],
+    await seedCommunities(pool, printPage, data.blobStore, [
+      [...cove, "Harbor Tapes"],
+      [...district, "Platform Signals"],
       [east, "dunes.invalid", "Dune Radio", "Open skies and long instrumental takes.", "Sand Circuit"],
-    ] as const;
-    for (const [i, [communityId, hostname, name, description, credit]] of groups.entries()) {
-      await bindHost(pool, communityId, hostname);
-      await pool.query(`UPDATE community_discovery_state SET display_json=display_json || $1::jsonb WHERE community_id=$2`,
-        [{ name, description },communityId]);
-      await pool.query("UPDATE community_authors SET display_name=$1,expires_at_ms=$2 WHERE community_id=$3",
-        [credit,start + 26000,communityId]);
-      const avatar = await print(printPage, i + 4);
-      const cover = await print(printPage, i + 6, true);
-      const pictures = await pollCommunityImages(pool, { ...common, communityId,
-        egress: { async fetch({ url }) {
-          const body = url.endsWith("/avatar.jpg") ? avatar : cover;
-          return { status: 200, headers: { "content-type": "image/jpeg" }, body };
-        } },
-      });
-      assert.deepEqual(pictures, { avatarUpdated: true, coverUpdated: true });
-    }
+    ]);
 
     const songs = [
       [north, post, "Tidal Study"], [north, second, "Night Ferry"],
@@ -140,15 +158,43 @@ export async function seedWebCatalog(pool: PgPool, root: string, browser: Browse
         communityId, postId, logIndex: 10 + i, title: original, artwork,
         lyrics: i === 0 ? lyricDocument() : undefined,
       });
-      const result = await pollSongArtwork(pool, { ...common, communityId, postId,
-        egress: { async fetch() {
-          return { status: 200, headers: { "content-type": "image/jpeg" }, body: artwork };
-        } },
-      });
-      assert.equal(result.updated, true, result.reason);
+      await seedArtwork(pool, data.blobStore, communityId, postId, artwork);
     }
     await pool.query(`UPDATE community_post_overlays SET title_override=$1,artist_override=$2
       WHERE community_id=$3 AND post_id=$4`, [title,artist,north,post]);
+  } finally {
+    await printPage.close();
+  }
+}
+
+export async function seedFeedCatalog(pool: PgPool, root: string, browser: Browser) {
+  const { blobStore } = await mixedProjection(pool, root, { backingEdit: true });
+  const deadline = start + 26000;
+  await pool.query("UPDATE communities SET listed_at_block=false WHERE community_id IN ($1,$2)", [east,west]);
+  await pool.query("UPDATE community_authors SET expires_at_ms=$1 WHERE community_id=$2 AND author_id=$3",
+    [deadline,north,empty]);
+  await pool.query("UPDATE community_live_cards SET grant_expires_at_ms=$1 WHERE community_id=$2 AND post_id=$3",
+    [deadline,north,live]);
+  await pool.query("UPDATE community_post_overlays SET item_expires_at_ms=$1 WHERE community_id=$2 AND post_id=$3",
+    [deadline,north,video]);
+  await pool.query(`UPDATE community_open_draws SET grant_expires_at_ms=$1,
+    cutoff_at_ms=CASE WHEN community_id=$2 AND post_id=$3 THEN $4::bigint ELSE $5::bigint END`,
+    [deadline,north,post,start + 25000,start]);
+
+  const printPage = await browser.newPage({ offline: true });
+  try {
+    await seedCommunities(pool, printPage, blobStore, [[...cove, artist], [...district, "Harbor Tapes"]]);
+    // Keep the verified backing manifest and audio pinned by the video.
+    // Only the local display overrides and artwork digest change.
+    const songs = [
+      [north, post, "Backing track"], [north, second, "Night Ferry"], [south, post, "Static in Bloom"],
+    ] as const;
+    for (const [i, [communityId, postId, title]] of songs.entries()) {
+      const artwork = await print(printPage, i);
+      await pool.query(`UPDATE community_post_overlays SET title_override=$1,artwork_sha256=$2,item_expires_at_ms=$3
+        WHERE community_id=$4 AND post_id=$5 AND kind='song'`, [title,sha256Hex(artwork),deadline,communityId,postId]);
+      await seedArtwork(pool, blobStore, communityId, postId, artwork);
+    }
   } finally {
     await printPage.close();
   }
