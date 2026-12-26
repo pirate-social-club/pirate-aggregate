@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import { canonicalJson, sha256Hex } from "../../packages/core/identity.ts";
+import { computeIpfsUnixfsUri, UNREGISTERED_OWNER_POLICY_HASH as policyHash,
+  UNREGISTERED_OWNER_POLICY_VERSION as policyVersion } from "../../packages/core/manifests.ts";
+import { admitDeployment, withTransaction, type PgPool } from "../../packages/db/store.ts";
+import type { EgressClient } from "../../packages/net/egress.ts";
+import { pins } from "../../packages/public-api/authority.ts";
+import { deploymentId } from "../../packages/public-api/contract.ts";
+import { pollCommunityImages, pollSongArtwork } from "../../packages/worker/discovery-poller.ts";
+import { createFileBlobStorage, hydratePendingPostRevisions } from "../../packages/worker/hydrator.ts";
+import { anchor, author, block, north, post, seed, start } from "./public-projection.ts";
+
+// One grayscale block, a DC difference and end of block. The variant
+// changes the encoded DC coefficient without changing the file size.
+export function jpeg(variant: number) {
+  return Buffer.from([
+    255,216, 255,219,0,67,0,...Array(64).fill(16),
+    255,192,0,11,8,0,8,0,8,1,1,17,0,
+    255,196,0,21,0,1,1,...Array(14).fill(0),0,8,
+    255,196,0,20,16,1,...Array(15).fill(0),0,
+    255,218,0,8,1,1,0,0,63,0,
+    128 | (variant >> 2), ((variant & 3) << 6) | 31,255,217,
+  ]);
+}
+
+export async function mediaProjection(pool: PgPool, root: string) {
+  await admitDeployment(pool, pins);
+  await seed(pool);
+  const blobStore = createFileBlobStorage(root);
+  const audio = Buffer.alloc(384 * 12);
+  for (let i = 0; i < audio.length; i += 384) audio.set([255,251,148,0],i);
+  const content = await computeIpfsUnixfsUri(audio);
+  const objects = new Map<string, Uint8Array>([["/ipfs/" + content.cid, audio]]);
+  const avatar = jpeg(17), cover = jpeg(34);
+  const avatarPath = "/api/public/community/avatar.jpg", coverPath = "/api/public/community/cover.jpg";
+  objects.set(avatarPath, avatar);
+  objects.set(coverPath, cover);
+  objects.set("/api/public/posts/" + post + "/artwork", avatar);
+  const egress: EgressClient = {
+    async fetch({ url }) {
+      const body = objects.get(new URL(url).pathname);
+      return { status: body ? 200 : 404, headers: { "content-type": "image/jpeg" }, body: body ?? Buffer.alloc(0) };
+    },
+  };
+  const input = { deploymentId, communityId: north, postId: post, egress, blobStore, clock: () => start };
+  const config = canonicalJson({ policies: { admission: { version: policyVersion, sha256: policyHash } } });
+  const configHash = sha256Hex(config);
+  await pool.query(`UPDATE config_revisions SET manifest_sha256=$1,raw_manifest_bytes=$2,parsed_manifest_json=$3
+    WHERE community_id=$4`,[configHash,Buffer.from(config),config,north]);
+  await pool.query("UPDATE communities SET config_sha256=$1 WHERE community_id=$2",[configHash,north]);
+  await pool.query(`UPDATE community_discovery_state SET bound_config_sha256=$1,display_json=display_json || $2::jsonb
+    WHERE community_id=$3`,[configHash,{ avatarUrl: avatarPath, coverUrl: coverPath },north]);
+
+  async function publish(revision: number) {
+    const raw = Buffer.from(canonicalJson({
+      schema: "pirate.community-post/3", chainId: 6343, postsContract: pins.posts.address,
+      communityId: north, postId: post, authorId: author, kind: "song", revision,
+      configurationRevision: 1, publishedAt: start/1000-10, title: "Audio", language: "en", rating: "general",
+      registration: { status: "absent", reason: "deferred_for_launch" },
+      admission: { policyVersion, policySha256: policyHash, decision: "publish", rating: "general",
+        coverDisplayed: false, evidenceSha256: anchor, automatedContent: "deferred", declarationSource: "operator_declared" },
+      media: [{ role: "audio", uri: content.uri, sha256: content.sha256, byteLength: audio.length, mediaType: "audio/mpeg" }],
+    }));
+    const file = await computeIpfsUnixfsUri(raw);
+    objects.set("/ipfs/" + file.cid,raw);
+    await withTransaction(pool, async client => {
+      await client.query(`INSERT INTO raw_logs
+        (deployment_id,contract_address,block_hash,tx_hash,log_index,block_number,parent_hash,tx_index,topic0,topics_json,data_hex)
+        VALUES($1,$2,$3,$3,$4,$5,$6,1,$3,'[]','0x')`,
+        [deploymentId,pins.posts.address,anchor,revision,block,sha256Hex("parent")]);
+      await client.query(`INSERT INTO projection_applied_events
+        (deployment_id,contract_address,block_hash,tx_hash,log_index,block_number,tx_index,event_kind,community_id,
+          target_id,effect_json,reconciliation_version)
+        VALUES($1,$2,$3,$3,$4,$5,1,'post_revision_applied',$6,$7,$8,0)`,
+        [deploymentId,pins.posts.address,anchor,revision,block,north,post,{ revision }]);
+      await client.query(`INSERT INTO post_revisions (deployment_id,community_id,post_id,revision,config_revision,
+          block_number,block_hash,tx_hash,tx_index,log_index,manifest_uri,manifest_sha256,hydration_state)
+        VALUES($1,$2,$3,$4::integer,1,$5,$6,$6,1,$4::integer,$7,$8,'pending')
+        ON CONFLICT (deployment_id,community_id,post_id,revision) DO UPDATE SET
+          manifest_uri=$7,manifest_sha256=$8,log_index=EXCLUDED.log_index,hydration_state='pending'`,
+        [deploymentId,north,post,revision,block,anchor,file.uri,file.sha256]);
+      await client.query(`UPDATE posts SET chain_latest_rev=$1,displayed_rev=NULL,recovery_state='pending'
+        WHERE community_id=$2 AND post_id=$3`,[revision,north,post]);
+      await client.query(`UPDATE community_post_overlays SET chain_revision=$1,manifest_sha256=$2,
+        has_artwork=true,artwork_sha256=$3 WHERE community_id=$4 AND post_id=$5`,
+        [revision,file.sha256,sha256Hex(avatar),north,post]);
+    });
+    assert.equal((await hydratePendingPostRevisions(pool,input)).hydrated,1);
+    return file.sha256;
+  }
+  const digest = await publish(1);
+  return { blobStore, avatar, cover, audio, content, digest, publish,
+    setAvatar(bytes?: Buffer) {
+      if (bytes) objects.set(avatarPath,bytes);
+      else objects.delete(avatarPath);
+    },
+    pictures: () => pollCommunityImages(pool,input),
+    artwork: () => pollSongArtwork(pool,input) };
+}

@@ -6,7 +6,7 @@ import { createFileBlobStorage } from "../packages/worker/hydrator.ts";
 // Supply separate logins with only their respective group privileges.
 // The caller owns the listener and shutdown. No migrations run here.
 export function createReadService(config: {
-  readerUrl: string; snapshotWriterUrl: string; schema: string; blobRoot: string;
+  readerUrl: string; snapshotWriterUrl: string; schema: string; blobRoot: string; clock?: () => number;
 }) {
   if (config.readerUrl === config.snapshotWriterUrl) throw new Error("Separate database roles required");
   if (!/^[a-z_][a-z0-9_]{1,62}$/.test(config.schema)) throw new Error("Invalid schema");
@@ -18,7 +18,7 @@ export function createReadService(config: {
   const reader = pool(config.readerUrl);
   const writer = pool(config.snapshotWriterUrl);
   const blobs = createFileBlobStorage(config.blobRoot);
-  const server = createServer(createReadHandler({ reader, writer, blobs: { get: blobs.get } }));
+  const server = createServer(createReadHandler({ reader, writer, clock: config.clock, blobs: { get: blobs.get } }));
   return {
     server,
     async close() {

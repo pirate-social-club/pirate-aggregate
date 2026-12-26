@@ -6,6 +6,8 @@ import { authority, countCommunities, deployments, directory, frozenHealth, scop
 import { catalog } from "./catalog.ts";
 import { deploymentId, parseCommunities, parseCommunity, parseHealth, parsePost, parseSongs,
   type Community, type Snapshot } from "./contract.ts";
+import { mediaRoute, MissingMedia, readMedia, Superseded, withMediaLinks, type MediaRoute } from "./media.ts";
+import { sendMedia } from "./media-response.ts";
 import { lyrics, type BlobReader } from "./lyrics.ts";
 import { Capacity, InvalidCursor, resume, windowOf, type Page } from "./windows.ts";
 
@@ -13,15 +15,17 @@ type Route = Page | { endpoint: "deployments" | "health" }
   | { endpoint: "community"; communityId: string }
   | { endpoint: "post"; communityId: string; postId: string };
 
-function route(raw: string): Route | undefined {
-  if (raw.length > 1024 || /[^a-zA-Z0-9_?=&/-]/.test(raw)) return;
+function route(raw: string): Route | MediaRoute | undefined {
+  if (raw.length > 1024 || /[^a-zA-Z0-9_?=&/.-]/.test(raw)) return;
   const [path, query, ...extra] = raw.split("?");
   if (extra.length || query === "") return;
   if (path === "/v1/deployments" && !query) return { endpoint: "deployments" };
   const prefix = "/v1/" + deploymentId + "/";
   if (!path.startsWith(prefix)) return;
-  const [endpoint, id, postId, ...rest] = path.slice(prefix.length).split("/");
-  if (rest.length || (id !== undefined && !HEX_BYTES32_RE.test(id))) return;
+  const parts = path.slice(prefix.length).split("/");
+  if (parts.length > 3) return query ? undefined : mediaRoute(parts);
+  const [endpoint, id, postId] = parts;
+  if (id !== undefined && !HEX_BYTES32_RE.test(id)) return;
   if (endpoint === "posts" && id && postId && HEX_BYTES32_RE.test(postId) && !query) {
     return { endpoint: "post", communityId: id, postId };
   }
@@ -95,7 +99,7 @@ async function read(client: PgClient, service: ReadService, request: Route,
     case "post": {
       const song = songs.find(s => s.communityId === request.communityId && s.postId === request.postId);
       if (!song) throw new Missing();
-      const item = { ...song, lyrics: await lyrics(client, service.blobs, song) };
+      const item = { ...await withMediaLinks(client, song), lyrics: await lyrics(client, service.blobs, song) };
       return { snapshot, body: parsePost({ ...envelope, ...references([song]), item }, { ...ctx, ...request }) };
     }
     case "songs":
@@ -104,6 +108,7 @@ async function read(client: PgClient, service: ReadService, request: Route,
       const writer = method === "GET" ? service.writer : undefined;
       if (request.endpoint === "songs") {
         const page = await windowOf(writer, request, head, songs, renewed);
+        for (const [i,song] of page.items.entries()) page.items[i] = await withMediaLinks(client, song);
         return { snapshot, expires: page.snapshotExpiresAtMs, body: parseSongs(
           { ...envelope, ...page, ...references(page.items) }, { ...ctx, ...request }) };
       }
@@ -163,6 +168,10 @@ export function createReadHandler(service: ReadService): RequestListener {
         (req.headers["content-length"] ?? "0") !== "0") return fail(400);
     if (request.endpoint === "deployments") return send(res, method, 200, JSON.stringify(deployments));
     try {
+      if (request.endpoint === "bytes") {
+        const media = await readMedia(service.reader, service.blobs, request, sample);
+        return sendMedia(req, res, media, sample);
+      }
       const result = await transaction(service.reader, "reader",
         client => read(client, service, request, sample(), method));
       let deadline = result.deadline ?? result.snapshot?.deadlineMs ?? Infinity;
@@ -186,7 +195,9 @@ export function createReadHandler(service: ReadService): RequestListener {
       if (res.headersSent || res.destroyed) return;
       if (request.endpoint === "health") return send(res, method, 200,
         JSON.stringify(frozenHealth(err instanceof Unavailable ? "freshness" : "other")));
-      if (err instanceof Missing) return fail(404);
+      if (err instanceof Missing || err instanceof MissingMedia) return fail(404);
+      if (err instanceof Superseded) return send(res, method, 409,
+        JSON.stringify({ error: "edition_superseded", message: "Edition changed.", retryable: false }));
       if (err instanceof InvalidCursor) return fail(409);
       if (err instanceof Capacity) return fail(429);
       fail(503);

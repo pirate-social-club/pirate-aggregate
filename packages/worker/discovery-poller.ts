@@ -91,6 +91,7 @@ interface ActivePollContext {
     readonly responseVersion: bigint;
     readonly grantExpiresAtMs: number;
     readonly resyncRequired: boolean;
+    readonly pictureBinding: string | null;
     readonly displayJson: { avatarUrl?: string | null; coverUrl?: string | null };
   } | null;
 }
@@ -291,6 +292,7 @@ async function loadEligibleCommunityPollContext(
     response_version: string;
     grant_expires_at_ms: string;
     resync_required: boolean;
+    picture_binding: string | null;
     display_json: { avatarUrl?: string | null; coverUrl?: string | null };
   }>(
     `SELECT verified_origin, bound_config_rev::text AS bound_config_rev, bound_config_sha256,
@@ -298,7 +300,8 @@ async function loadEligibleCommunityPollContext(
             installation_id, generation, active_seq::text AS active_seq,
             response_version::text AS response_version,
             grant_expires_at_ms::text AS grant_expires_at_ms,
-            resync_required, display_json
+            resync_required, display_json,
+            to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding
        FROM community_discovery_state
       WHERE deployment_id = $1 AND community_id = $2`,
     [deploymentId, communityId],
@@ -340,6 +343,7 @@ async function loadEligibleCommunityPollContext(
             responseVersion: BigInt(existingRow.response_version),
             grantExpiresAtMs: Number(existingRow.grant_expires_at_ms),
             resyncRequired: existingRow.resync_required,
+            pictureBinding: existingRow.picture_binding,
             displayJson: existingRow.display_json,
           }
         : null,
@@ -1023,20 +1027,32 @@ export async function pollCommunityImages(
     }
     if (dispUrl !== expectedPath) return false;
 
+    // A failed refresh cannot leave mutable bytes advertised indefinitely.
+    const clear = async () => {
+      await clearCommunityImageBlob(pool, {
+        deploymentId: input.deploymentId, communityId: input.communityId, ownerKind,
+        expectedReconciliationVersion: binding.reconciliationVersion,
+        expectedGeneration: existingState.generation, expectedResponseVersion: existingState.responseVersion,
+        failedBinding: existingState.pictureBinding,
+      });
+      return false;
+    };
     const res = await input.egress.fetch({
       url: `${binding.canonicalOrigin}${expectedPath}`,
       policy: { kind: "community", verifiedOrigin: binding.canonicalOrigin },
       maxBytes: MAX_COMMUNITY_IMAGE_BYTES,
       timeoutMs: input.timeoutMs ?? 5_000,
-    });
+    }).catch(() => null);
     const recvMs = nowFn();
-    if (res.status !== 200) return false;
+    if (!res || res.status !== 200 || res.body.length > MAX_COMMUNITY_IMAGE_BYTES ||
+        recvMs < loaded.ctx.checkedAtMs || recvMs >= Math.min(loaded.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs))
+      return clear();
     const ct = (res.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
-    if (ct !== "image/jpeg") return false;
+    if (ct !== "image/jpeg") return clear();
     try {
       validateImageBytes(res.body, { allowedTypes: ["image/jpeg"] });
     } catch {
-      return false;
+      return clear();
     }
     const digest = sha256Hex(res.body);
     const storagePath = await input.blobStore.put(digest, res.body);
@@ -1046,6 +1062,8 @@ export async function pollCommunityImages(
       expectedReconciliationVersion: binding.reconciliationVersion,
       expectedGeneration: existingState.generation,
       expectedResponseVersion: existingState.responseVersion,
+      pictureBinding: existingState.pictureBinding,
+      originalDeadlineMs: Math.min(loaded.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs),
       expectedDisplayUrl: expectedPath,
       nowMs: recvMs,
       clock: nowFn,
@@ -1105,6 +1123,7 @@ export async function pollSongArtwork(
     !pre.eligible ||
     pre.displayedRev === undefined ||
     pre.expectedArtworkSha256 === undefined ||
+    pre.pictureManifest === undefined ||
     pre.expectedGeneration === undefined ||
     pre.expectedResponseVersion === undefined ||
     pre.expectedReconciliationVersion === undefined ||
@@ -1126,6 +1145,7 @@ export async function pollSongArtwork(
     existingState === null || existingState.resyncRequired || !stateBindingMatches(existingState, binding) ||
     binding.reconciliationVersion !== pre.expectedReconciliationVersion || binding.canonicalOrigin !== pre.canonicalOrigin ||
     existingState.generation !== pre.expectedGeneration || existingState.responseVersion !== pre.expectedResponseVersion ||
+    existingState.pictureBinding !== pre.pictureBinding ||
     pre.deadlineMs === undefined || !Number.isFinite(pre.deadlineMs) ||
     !(dispatchAtMs < Math.min(pre.deadlineMs, live.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs))
   ) {
@@ -1139,7 +1159,10 @@ export async function pollSongArtwork(
     timeoutMs: input.timeoutMs ?? 5_000,
   });
   const recvMs = nowFn();
-  if (res.status !== 200) return { updated: false, reason: "artwork_http_error" };
+  const originalDeadlineMs = Math.min(pre.deadlineMs, live.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs);
+  if (!(dispatchAtMs <= recvMs && recvMs < originalDeadlineMs)) return { updated: false, reason: "eligibility_lost" };
+  if (res.status !== 200 || res.body.length > MAX_SONG_ARTWORK_BYTES)
+    return { updated: false, reason: "artwork_http_error" };
 
   let imgInfo;
   try {
@@ -1166,6 +1189,9 @@ export async function pollSongArtwork(
     deploymentId: input.deploymentId,
     communityId: input.communityId,
     postId,
+    pictureBinding: existingState.pictureBinding,
+    pictureManifest: pre.pictureManifest,
+    originalDeadlineMs,
     displayedRev: pre.displayedRev,
     expectedReconciliationVersion: pre.expectedReconciliationVersion,
     expectedGeneration: pre.expectedGeneration,

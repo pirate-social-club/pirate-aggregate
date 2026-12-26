@@ -10439,6 +10439,8 @@ export async function commitCommunityImageBlob(
     readonly expectedReconciliationVersion: bigint;
     readonly expectedGeneration: string;
     readonly expectedResponseVersion: bigint;
+    readonly originalDeadlineMs: number;
+    readonly pictureBinding: string | null;
     readonly expectedDisplayUrl: "/api/public/community/avatar.jpg" | "/api/public/community/cover.jpg";
     readonly nowMs: number;
     readonly clock?: () => number;
@@ -10479,6 +10481,7 @@ export async function commitCommunityImageBlob(
       return { applied: false };
     }
     const lockedNowMs = input.clock ? input.clock() : input.nowMs;
+    if (!(input.nowMs <= lockedNowMs && lockedNowMs < input.originalDeadlineMs)) return { applied: false };
     try {
       await assertCommunityEligibleForHttpsInTx(client, input.deploymentId, input.communityId, lockedNowMs);
     } catch {
@@ -10494,13 +10497,14 @@ export async function commitCommunityImageBlob(
       bound_config_sha256: string;
       bound_origin_rev: string;
       bound_controller_rev: string;
+      picture_binding: string | null;
       display_json: { avatarUrl?: string | null; coverUrl?: string | null };
     }>(
       `SELECT generation, response_version::text AS response_version,
               grant_expires_at_ms::text AS grant_expires_at_ms, resync_required,
               bound_config_rev::text AS bound_config_rev, bound_config_sha256,
               bound_origin_rev::text AS bound_origin_rev, bound_controller_rev::text AS bound_controller_rev,
-              display_json
+              display_json, to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding
          FROM community_discovery_state
         WHERE deployment_id = $1 AND community_id = $2
         FOR SHARE`,
@@ -10510,6 +10514,7 @@ export async function commitCommunityImageBlob(
     const s = state.rows[0]!;
     const currentUrl = input.ownerKind === "community_avatar" ? s.display_json.avatarUrl : s.display_json.coverUrl;
     if (
+      s.picture_binding !== input.pictureBinding ||
       s.resync_required ||
       s.generation !== input.expectedGeneration ||
       BigInt(s.response_version) !== input.expectedResponseVersion ||
@@ -10542,12 +10547,21 @@ export async function commitCommunityImageBlob(
       byteLength: input.byteLength,
       storagePath: input.storagePath,
     });
+    if (input.pictureBinding !== null) {
+      await client.query(
+        `UPDATE blob_refs SET picture_binding=$5
+          WHERE deployment_id=$1 AND community_id=$2 AND owner_kind=$3 AND owner_id=$2
+            AND owner_rev=$4 AND sha256=$6`,
+        [input.deploymentId, input.communityId, input.ownerKind, input.configRevision.toString(),
+          input.pictureBinding, input.sha256],
+      );
+    }
     return { applied: true };
   });
 }
 
 /**
- * Clears active community avatar/cover blob_refs when display_json omits that image URL.
+ * Clears active community avatar/cover blob_refs on removal or failed refresh.
  * Acquires deployments FOR SHARE -> communities FOR UPDATE to prevent deadlocks with
  * concurrent discovery promotion/invalidation (Neon #3).
  */
@@ -10559,6 +10573,7 @@ export async function clearCommunityImageBlob(
     readonly expectedReconciliationVersion: bigint;
     readonly expectedGeneration: string;
     readonly expectedResponseVersion: bigint;
+    readonly failedBinding?: string | null;
     readonly ownerKind: "community_avatar" | "community_cover";
   },
 ): Promise<boolean> {
@@ -10583,9 +10598,11 @@ export async function clearCommunityImageBlob(
     const state = await client.query<{
       generation: string;
       response_version: string;
+      picture_binding: string | null;
       display_json: { avatarUrl?: string | null; coverUrl?: string | null };
     }>(
-      `SELECT generation, response_version::text AS response_version, display_json
+      `SELECT generation, response_version::text AS response_version, display_json,
+              to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding
          FROM community_discovery_state
         WHERE deployment_id = $1 AND community_id = $2
         FOR SHARE`,
@@ -10597,7 +10614,7 @@ export async function clearCommunityImageBlob(
     if (
       s.generation !== input.expectedGeneration ||
       BigInt(s.response_version) !== input.expectedResponseVersion ||
-      currentUrl !== null
+      (currentUrl !== null && (!input.failedBinding || input.failedBinding !== s.picture_binding))
     ) {
       return false;
     }
@@ -10615,6 +10632,8 @@ export interface SongArtworkEligibilitySnapshot {
   readonly deadlineMs?: number;
   readonly reason: string;
   readonly displayedRev?: bigint;
+  readonly pictureBinding?: string | null;
+  readonly pictureManifest?: Hex;
   readonly expectedArtworkSha256?: Hex;
   readonly expectedGeneration?: string;
   readonly expectedResponseVersion?: bigint;
@@ -10753,12 +10772,14 @@ async function evaluateSongArtworkEligibilityInTx(
     response_version: string;
     grant_expires_at_ms: string;
     resync_required: boolean;
+    picture_binding: string | null;
     features_json: DiscoveryFeatures;
   }>(
     `SELECT verified_origin, bound_config_rev::text AS bound_config_rev, bound_config_sha256,
             bound_controller_rev::text AS bound_controller_rev, bound_origin_rev::text AS bound_origin_rev,
             installation_id, generation, response_version::text AS response_version,
-            grant_expires_at_ms::text AS grant_expires_at_ms, resync_required, features_json
+            grant_expires_at_ms::text AS grant_expires_at_ms, resync_required, features_json,
+            to_jsonb(community_discovery_state)->>'picture_binding' AS picture_binding
        FROM community_discovery_state
       WHERE deployment_id = $1 AND community_id = $2
       ${input.forCommit ? "FOR SHARE" : ""}`,
@@ -10893,6 +10914,8 @@ async function evaluateSongArtworkEligibilityInTx(
     reason: "ok",
     deadlineMs: decision.deadlineMs,
     displayedRev,
+    pictureBinding: s.picture_binding,
+    pictureManifest: pr.manifest_sha256,
     expectedArtworkSha256: ov.artwork_sha256,
     expectedGeneration: s.generation,
     expectedResponseVersion: BigInt(s.response_version),
@@ -10930,6 +10953,9 @@ export async function commitSongArtworkBlob(
     readonly deploymentId: string;
     readonly communityId: Hex;
     readonly postId: Hex;
+    readonly originalDeadlineMs: number;
+    readonly pictureManifest: Hex;
+    readonly pictureBinding: string | null;
     readonly displayedRev: bigint;
     readonly expectedReconciliationVersion: bigint;
     readonly expectedGeneration: string;
@@ -10964,6 +10990,7 @@ export async function commitSongArtworkBlob(
     if (commLock.rowCount !== 1) return { applied: false };
 
     const lockedNowMs = input.clock ? input.clock() : input.nowMs;
+    if (!(input.nowMs <= lockedNowMs && lockedNowMs < input.originalDeadlineMs)) return { applied: false };
     const snap = await evaluateSongArtworkEligibilityInTx(client, {
       deploymentId: input.deploymentId,
       communityId: input.communityId,
@@ -10976,7 +11003,8 @@ export async function commitSongArtworkBlob(
       expectedArtworkSha256: input.sha256,
       forCommit: true,
     });
-    if (!snap.eligible) return { applied: false };
+    if (!snap.eligible || input.pictureBinding !== snap.pictureBinding ||
+        input.pictureManifest !== snap.pictureManifest) return { applied: false };
 
     await client.query(
       `DELETE FROM blob_refs
@@ -10994,6 +11022,15 @@ export async function commitSongArtworkBlob(
       byteLength: input.byteLength,
       storagePath: input.storagePath,
     });
+    if (input.pictureBinding !== null) {
+      await client.query(
+        `UPDATE blob_refs SET picture_binding=$5, picture_manifest=$6
+          WHERE deployment_id=$1 AND community_id=$2 AND owner_kind='artwork' AND owner_id=$3
+            AND owner_rev=$4 AND sha256=$7`,
+        [input.deploymentId, input.communityId, input.postId, input.displayedRev.toString(),
+          input.pictureBinding, snap.pictureManifest, input.sha256],
+      );
+    }
     return { applied: true };
   });
 }

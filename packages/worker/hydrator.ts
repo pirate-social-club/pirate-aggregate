@@ -11,7 +11,8 @@
 // - Enforces bounded structural JPEG/PNG/WebP/MP4 validation and pixel dimension caps (Finding 20).
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Address, Hex } from "viem";
 import { decodeDirectoryConfigurationPublishedLog } from "../core/deployments.ts";
@@ -50,7 +51,7 @@ let singleSlotPreferVideo = false;
 
 export interface BlobStorageAdapter {
   pathOf(storageKey: string): string;
-  get(storageKey: string): Promise<Uint8Array | null>;
+  get(storageKey: string, maxBytes?: number, expectedLength?: number): Promise<Uint8Array | null>;
   put(storageKey: string, bytes: Uint8Array): Promise<string>;
 }
 
@@ -87,11 +88,29 @@ export function createFileBlobStorage(rootDir: string): BlobStorageAdapter {
     pathOf(storageKey) {
       return resolvePath(storageKey).path;
     },
-    async get(storageKey) {
-      const { path } = resolvePath(storageKey);
+    async get(storageKey, maxBytes = MAX_VIDEO_BYTES, expectedLength) {
+      const { dir, path } = resolvePath(storageKey);
+      if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_VIDEO_BYTES) return null;
       try {
-        const buf = await readFile(path);
-        return new Uint8Array(buf);
+        // The configured root is trusted. Reject symlink shards, links at the
+        // leaf and non-files. Never read a growing file to unbounded EOF.
+        if (!(await lstat(dir)).isDirectory()) return null;
+        const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const stat = await file.stat();
+          if (!stat.isFile() || stat.size < 1 || stat.size > maxBytes ||
+              (expectedLength !== undefined && stat.size !== expectedLength)) return null;
+          const bytes = new Uint8Array(stat.size);
+          let offset = 0;
+          while (offset < bytes.length) {
+            const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+            if (!bytesRead) return null;
+            offset += bytesRead;
+          }
+          return (await file.stat()).size === bytes.length ? bytes : null;
+        } finally {
+          await file.close();
+        }
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw err;
@@ -146,7 +165,7 @@ export async function fetchVerifiedIpfsBlob(input: {
 
   // 1. Check content-addressed cache; ALWAYS re-verify digest + length + CID root on hit,
   //    and reuse existing verified path without rewriting the file!
-  const cached = await input.blobStore.get(storageKey);
+  const cached = await input.blobStore.get(storageKey, input.maxBytes, input.expectedByteLength);
   if (cached !== null) {
     try {
       const checked = await verifyIpfsBytes({
@@ -506,7 +525,7 @@ export interface HydratePostsResult {
   readonly deferred: number;
 }
 
-function extractIssuingPolicy(parsedConfig: unknown): {
+export function extractIssuingPolicy(parsedConfig: unknown): {
   readonly admissionVersion: string;
   readonly admissionSha256: Hex;
   readonly recognitionNamespace?: Hex;

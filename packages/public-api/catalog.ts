@@ -32,12 +32,10 @@ function catalogSql(scoped: boolean) {
     o.artwork_sha256,s.generation,a.author_id AS credit,a.expires_at_ms,a.display_name,
     d.song_key AS draw_key,d.bound_generation,d.opens_at_ms,d.cutoff_at_ms,d.grant_expires_at_ms,
     d.mode,d.practice_only,mods.suppressed,
-    EXISTS (SELECT FROM blob_refs b JOIN blob_objects v
-      ON v.storage_key=b.storage_key AND v.sha256=b.sha256 AND v.byte_length>0
+    EXISTS (SELECT FROM public_media_refs b
       WHERE b.deployment_id=p.deployment_id AND b.community_id=p.community_id
         AND b.owner_kind='artwork' AND b.owner_id=p.post_id AND b.owner_rev=p.displayed_rev
-        AND o.has_artwork AND b.sha256=o.artwork_sha256
-        AND v.media_type IN ('image/jpeg','image/png','image/webp')) AS artwork
+        AND o.has_artwork AND b.sha256=o.artwork_sha256 AND b.picture_manifest=r.manifest_sha256) AS artwork
   FROM ${scoped ? selectedPosts : "posts p"}
   JOIN communities c ON c.deployment_id=p.deployment_id AND c.community_id=p.community_id
   JOIN community_discovery_state s ON s.deployment_id=p.deployment_id AND s.community_id=p.community_id
