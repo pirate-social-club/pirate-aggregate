@@ -40,8 +40,9 @@ export async function prepareMedia(
     },
   };
 
-  // 1,250 silent MP3 frames at 48 kHz give the player 30 seconds to seek through.
-  const audio = Buffer.alloc(384 * 1250);
+  // Leave more than the full test timeout after seeking to the midpoint.
+  // 12,500 silent MP3 frames at 48 kHz last five minutes.
+  const audio = Buffer.alloc(384 * 12_500);
   for (let offset = 0; offset < audio.length; offset += 384) audio.set([255, 251, 148, 0], offset);
   const audioRef = await addObject(audio);
   const publications: Publication[] = [];

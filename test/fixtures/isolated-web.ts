@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { Browser, Page } from "playwright";
+import type { Browser, Page, Request } from "playwright";
 import { deploymentId } from "../../packages/public-api/contract.ts";
 import { installClock } from "./web-clicks.ts";
 import type { Site } from "./web-site.ts";
@@ -23,6 +23,7 @@ export async function isolated(browser: Browser, site: Pick<Site, "web" | "api">
     viewport: screens[size], isMobile: size === "phone", hasTouch: size === "phone",
     serviceWorkers: "block", timezoneId: "UTC", permissions: ["clipboard-read", "clipboard-write"],
   });
+  const discarded: Request[] = [];
   try {
     context.setDefaultTimeout(10_000);
     const page = await context.newPage();
@@ -66,7 +67,18 @@ export async function isolated(browser: Browser, site: Pick<Site, "web" | "api">
           response.headers()["content-type"]?.startsWith("application/json")) {
         firstDetails.set(page, { url: req.url(), body: await response.json() });
       }
-      await route.fulfill({ response });
+      try {
+        await route.fulfill({ response });
+      } catch (error) {
+        // A redraw or a top-level handoff can cancel an old image while
+        // the real HTTP read is in flight. Require Chromium's cancellation
+        // event for that exact request before accepting the scenario.
+        if (req.resourceType() !== "image" || !url.pathname.endsWith("/artwork") ||
+            !(error instanceof Error) || !error.message.includes("Route is already handled!")) {
+          throw new Error(`Failed to deliver ${req.resourceType()} ${url.pathname}`, { cause: error });
+        }
+        discarded.push(req);
+      }
     });
     await run(page);
     assert.equal(handoffs, destination ? 1 : 0);
@@ -80,12 +92,14 @@ export async function isolated(browser: Browser, site: Pick<Site, "web" | "api">
     // real HTTP read before closing the context, even on assertion failure.
     try {
       await context.unrouteAll({ behavior: "wait" });
+      for (const req of discarded) {
+        assert.equal(req.failure()?.errorText, "net::ERR_ABORTED", "Missing Chromium cancellation for " + req.url());
+      }
     } finally {
       await context.close();
     }
   }
 }
-
 
 // Do not leave a view or advance its permission clock while the browser
 // is still waiting for an intercepted picture from that view.

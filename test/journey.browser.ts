@@ -15,6 +15,7 @@ import { discover } from "./fixtures/journey-discovery.ts";
 import { checkPublished, rejectWrongPins } from "./fixtures/journey-http.ts";
 import { inputs } from "./fixtures/journey-inputs.ts";
 import { prepareMedia } from "./fixtures/journey-media.ts";
+import { start } from "./fixtures/public-projection.ts";
 import { print } from "./fixtures/web-catalog.ts";
 import { listen, withDatabase } from "./fixtures/web-site.ts";
 
@@ -44,7 +45,7 @@ async function fixtureService(root: string) {
 
 test("Synthetic journey from dual-source ingestion to Chromium and withdrawal", { timeout: 120_000 }, async () => {
   const browser = await chromium.launch({ args: ["--host-resolver-rules=MAP * ~NOTFOUND"] });
-  let time = 0;
+  let time = start;
   const clock = () => time;
   try {
     await withDatabase(clock, async (pool, config, root) => {
@@ -59,11 +60,6 @@ test("Synthetic journey from dual-source ingestion to Chromium and withdrawal", 
         await canvas.close();
       }
 
-      // SQL stamps discovery receipts using the database clock. Start ten seconds
-      // ahead so both promotions have real receipts before evaluation, with at
-      // least twenty seconds of the thirty-second receipt cap still available.
-      const { rows } = await pool.query("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000) AS ms");
-      const start = time = Number(rows[0].ms) + 10_000;
       const advance = (offset: number) => {
         assert.ok(start + offset >= time);
         time = start + offset;
@@ -73,7 +69,7 @@ test("Synthetic journey from dual-source ingestion to Chromium and withdrawal", 
       const began = performance.now();
       await ingest(pool, deployment, publications, clock);
       await hydrate(pool, blobs);
-      const withdraw = await discover(pool, blobs, deployment, publications, clock);
+      const withdraw = await discover(pool, config.schema, blobs, deployment, publications, clock);
       console.log("JOURNEY scanner through discovery ms", Math.round(performance.now() - began));
 
       const normal = createReadService(config);

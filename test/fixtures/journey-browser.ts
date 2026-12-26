@@ -28,6 +28,9 @@ async function openFeed(page: Page, web: string, publications: Publication[]) {
     assert.equal(await card(page, p).getByTestId("song-detail").getAttribute("title"), p.title);
   }
   await imagesReady(page);
+  for (const p of publications) {
+    assert.ok(await card(page, p).locator('img[src$="/artwork"]').isVisible());
+  }
 }
 
 async function playAndSeek(page: Page, publication: Publication, detail: string) {
@@ -66,12 +69,18 @@ async function playAndSeek(page: Page, publication: Publication, detail: string)
 }
 
 export async function exercise(browser: Browser, web: string, api: string, publications: Publication[],
-  start: number, advance: (offsetMs: number) => void, withdraw: () => Promise<void>,
+  start: number, advance: (offsetMs: number) => void, withdraw: () => Promise<number>,
   checkWithdrawal: () => Promise<void>) {
   const [first, second] = publications;
   const detail = web + "/v1/" + deploymentId + "/posts/" + first.communityId + "/" + first.postId;
   const destination = first.origin + "/?sing=" + first.postId;
+  const shared = web + song(first).slice(1);
   await isolated(browser, { web, api }, "phone", async page => {
+    const response = await page.goto(shared);
+    assert.equal(response?.status(), 200);
+    assert.equal(await page.getByTestId("lyrics").textContent(), first.lyric);
+    assert.equal(page.url(), web + "/" + song(first) + revision(first));
+    await imagesReady(page);
     await openFeed(page, web, publications);
     const offer = card(page, first).getByTestId("feed-offer");
     const lottery = offer.getByTestId("feed-lottery");
@@ -132,13 +141,12 @@ export async function exercise(browser: Browser, web: string, api: string, publi
     await capture(page, "desktop-song");
     await page.evaluate(() => navigator.clipboard.writeText("Before copy"));
     await page.getByTestId("copy-link").click();
-    await page.waitForFunction(async url => await navigator.clipboard.readText() === url, web + song(first).slice(1));
+    await page.waitForFunction(async url => await navigator.clipboard.readText() === url, shared);
     await imagesReady(page);
 
     advance(1000);
     await page.evaluate(() => window.clickClock.advance(1000));
-    await withdraw();
-    const accepted = performance.now();
+    const accepted = await withdraw();
     assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused && a.isConnected));
     const [denial] = await Promise.all([
       page.waitForResponse(detail),
@@ -161,11 +169,16 @@ export async function exercise(browser: Browser, web: string, api: string, publi
     assert.equal(await page.getByTestId("feed-song").count(), 1);
     assert.equal(await page.getByTestId("feed-lottery").count(), 0);
     await imagesReady(page);
+    assert.ok(await remaining.locator('img[src$="/artwork"]').isVisible());
     await capture(page, "desktop-remaining");
     await remaining.getByTestId("song-detail").click();
     assert.equal(await page.getByTestId("lyrics").textContent(), second.lyric);
     assert.equal(await page.locator("main h1").textContent(), second.title);
     await page.getByTestId("play").waitFor();
     await imagesReady(page);
+    const unavailable = await page.goto(shared);
+    assert.equal(unavailable?.status(), 404);
+    assert.equal(await page.locator('meta[property="og:image"], link[rel="canonical"], [data-initial-route]').count(), 0);
+    assert.ok(!(await page.content()).includes(first.title));
   });
 }
