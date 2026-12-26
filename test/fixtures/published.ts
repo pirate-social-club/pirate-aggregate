@@ -21,7 +21,7 @@ export async function published(pool: Parameters<Run>[0], config: Parameters<Run
   const blobs = createFileBlobStorage(config.blobRoot);
   const media = await prepareMedia(pins, inputs, inputs.map(() => progressive), clock);
   const { publications, files } = media;
-  const histories = await ingest(pool, pins, publications, clock);
+  const histories = await ingest(pool, pins, publications, clock, name === "reorg");
   const pictures = new Map(publications.map(p => [p.origin, Buffer.from(p.artwork)] as const));
   const evidence: Evidence = { pins, histories, watcherAtMs: start, files, pictures,
     policy: UNREGISTERED_OWNER_POLICY_HASH, holds: [], overrides: [], pages: [] };
@@ -55,12 +55,13 @@ async function archive(name: string, input: Evidence, links: Awaited<ReturnType<
     inventory.push({ key, sha256, length: bytes.length });
   }
   const checkpoints: unknown[] = [];
-  const record = { schema: "aggregate." + name + "/1", tree, confirmation: "safe", ...raw, inventory, links, checkpoints };
+  const extra: Record<string, unknown> = {};
+  const record = { extra, schema: "aggregate." + name + "/1", tree, confirmation: "safe", ...raw, inventory, links, checkpoints };
   async function save(error?: unknown) {
     if (error !== undefined) Object.assign(record, { failure: String(error) });
     const json = JSON.stringify(record, (_, value) => typeof value === "bigint" ? String(value) : value, 2);
     await writeFile(join(root, name + ".json"), json + "\n");
   }
   await save();
-  return { checkpoints, save };
+  return { checkpoints, save, extra };
 }

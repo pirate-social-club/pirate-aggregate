@@ -112,3 +112,26 @@ available. One intentional mismatch models leaked audio at grant expiry.
 This covers part of section 10 cases 2 and 8. It uses single-page snapshots,
 one song per origin and one generation change. It does not compare profiles,
 video, Live, moderation, clock jumps or return holds.
+
+## Served block replacement
+
+The final replay in the job runs `test/reorg.integration.ts`. Read
+`reorg.json` with the file bytes named by digest. The original pair of
+histories served both songs. The second pair in `extra.branch` replaces
+the safe block at 100 and its empty tip at 101. The first transaction
+survives under a new hash. The second disappears. The cold reader checks
+both pairs, derives the shared parent, verifies the surviving files and
+processes fresh discovery pages without consulting worker decisions.
+
+The scanner uses one-block windows. A probe during the ancestor walk
+checks the committed freeze before rollback. After rollback, both old
+grants must stay closed through explicit recovery and a new watcher pass.
+Only the surviving community receives a new discovery grant. A watcher
+and an artwork poll started on the old branch finish after that grant.
+Neither may write. A fresh artwork poll must then succeed.
+
+Compare the database heads, posts, grants, overlays, picture references,
+feed, directory freshness, detail and original byte ranges at each step.
+The intentional difference models a stale tip overwriting its replacement.
+This is a single fork with one retained and one removed song. It does not
+cover listing changes, revocations, deeper forks or arbitrary worker races.

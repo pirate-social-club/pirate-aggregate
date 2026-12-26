@@ -27,7 +27,7 @@ function blockHash(height: number): Hex {
   return `0x${height.toString(16).padStart(64, "0")}`;
 }
 
-function checkSource(pins: Pins, source: History, nowMs: number) {
+function checkSource(pins: Pins, source: History, nowMs: number, replacing: boolean) {
   requireHistory(typeof source.providerGroup === "string" && /^[a-z0-9][a-z0-9_.-]{0,63}$/.test(source.providerGroup),
     "provider group");
   requireHistory(source.chainId === pins.chainId && source.genesisHash === word(pins.genesisHash), "chain");
@@ -40,13 +40,16 @@ function checkSource(pins: Pins, source: History, nowMs: number) {
   const transactions = new Set<Hex>();
   for (const [offset, block] of source.blocks.entries()) {
     const height = 97 + offset;
-    requireHistory(block.number === BigInt(height) && block.hash === blockHash(height) &&
-      block.parentHash === blockHash(height - 1), "header");
+    const parent = offset === 0 ? blockHash(96) : source.blocks[offset - 1].hash;
+    requireHistory(block.number === BigInt(height) && block.parentHash === parent, "header");
+    if (replacing && height >= 100) word(block.hash);
+    else requireHistory(block.hash === blockHash(height), "header");
     const time = block.timestampSec;
     requireHistory(Number.isSafeInteger(time) && time > 0 && time * 1000 <= nowMs &&
       time === source.blocks[0].timestampSec + offset, "block time");
     const count = [0, 4, 3, 1, 0][offset];
-    requireHistory(Array.isArray(block.receipts) && block.receipts.length === (count ? 2 : 0), "receipt count");
+    const receipts = replacing && height === 100 ? 1 : count ? 2 : 0;
+    requireHistory(Array.isArray(block.receipts) && block.receipts.length === receipts, "receipt count");
     let index = 0;
     for (const [txIndex, receipt] of block.receipts.entries()) {
       const hash = word(receipt.transactionHash);
@@ -128,7 +131,7 @@ function publication(log: Log, block: Block) {
     txIndex: log.transactionIndex, logIndex: log.logIndex };
 }
 
-export function reduceHistory(pins: Pins, histories: History[], nowMs: number): Edition[] {
+function readHistory(pins: Pins, histories: History[], nowMs: number, replacing: boolean): Edition[] {
   requireHistory(pins.chainId === 6343 && pins.deploymentId === "megaeth-6343-v1" &&
     pins.directory.deploymentBlock === 98n && pins.posts.deploymentBlock === 99n &&
     address(pins.directory.address) !== address(pins.posts.address), "deployment");
@@ -136,7 +139,7 @@ export function reduceHistory(pins: Pins, histories: History[], nowMs: number): 
     pins.maxSafeBlockAgeSeconds > 0 && pins.maxSafeBlockAgeSeconds <= 600, "clock");
   requireHistory(Array.isArray(histories) && histories.length === 2 &&
     histories[0].providerGroup !== histories[1].providerGroup, "independent providers");
-  for (const history of histories) checkSource(pins, history, nowMs);
+  for (const history of histories) checkSource(pins, history, nowMs, replacing);
   const [primary, secondary] = histories;
   requireHistory(isDeepStrictEqual(primary.blocks, secondary.blocks), "source disagreement");
 
@@ -161,4 +164,40 @@ export function reduceHistory(pins: Pins, histories: History[], nowMs: number): 
     proofs.delete(id);
     return { ...community, proofUntilMs, ...publication(logs[0], posts) };
   });
+}
+
+export function reduceHistory(pins: Pins, histories: History[], nowMs: number): Edition[] {
+  return readHistory(pins, histories, nowMs, false);
+}
+
+export function replacement(
+  pins: Pins, before: History[], after: History[], nowMs: number,
+): { ancestor: Block; editions: Edition[] } {
+  reduceHistory(pins, before, nowMs);
+  const editions = readHistory(pins, after, nowMs, true);
+  requireHistory(after.every(source => before.some(old => old.providerGroup === source.providerGroup)),
+    "replacement providers");
+
+  // Both pairs agree internally. Find the fork by header hash, then require the
+  // entire shared prefix, including receipt evidence, to be identical.
+  const previous = before[0].blocks, current = after[0].blocks;
+  const fork = previous.findIndex((block, i) => block.hash !== current[i].hash);
+  const ancestor = previous[fork - 1];
+  requireHistory(ancestor?.number === 99n &&
+    isDeepStrictEqual(previous.slice(0, fork), current.slice(0, fork)), "replacement prefix");
+
+  const seen = new Set([pins.genesisHash, previous[0].parentHash, ...previous.map(block => block.hash)]);
+  for (let i = fork; i < current.length; i++) {
+    const block = current[i];
+    requireHistory(!seen.has(block.hash) && block.timestampSec === previous[i].timestampSec, "replacement header");
+    seen.add(block.hash);
+  }
+
+  // Only the block binding of the first transaction and its log may change.
+  const first = previous[fork].receipts[0];
+  const blockHash = current[fork].hash;
+  requireHistory(isDeepStrictEqual(current[fork].receipts, [
+    { ...first, blockHash, logs: [{ ...first.logs[0], blockHash }] },
+  ]), "replacement publication");
+  return { ancestor, editions };
 }
