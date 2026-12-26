@@ -1,10 +1,15 @@
--- Apply after 0003 in the aggregate schema. Never backfill legacy references.
+-- Stop legacy workers before applying this after 0003. Never backfill legacy references.
 ALTER TABLE community_discovery_state
   ADD COLUMN picture_binding uuid NOT NULL DEFAULT gen_random_uuid(),
   ADD COLUMN avatar_binding uuid NOT NULL DEFAULT gen_random_uuid(),
   ADD COLUMN cover_binding uuid NOT NULL DEFAULT gen_random_uuid(),
   ADD COLUMN avatar_poll uuid,
   ADD COLUMN cover_poll uuid;
+
+-- Older workers could stage restrictions without applying them to active
+-- overlays. Keep the history and require fresh catch-up before serving it.
+UPDATE community_discovery_state SET grant_expires_at_ms = 0;
+
 ALTER TABLE blob_refs ADD COLUMN picture_binding uuid, ADD COLUMN picture_manifest text,
   ADD COLUMN picture_web2_generation numeric(20,0);
 GRANT SELECT (picture_binding, picture_manifest, picture_web2_generation) ON blob_refs TO aggregate_reader;

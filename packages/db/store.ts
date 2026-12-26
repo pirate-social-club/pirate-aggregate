@@ -950,11 +950,14 @@ async function applyImmediateNegativePostSuppression(
   let hide = isNegativePost(post);
   if (post.kind === "song") {
     const { rows: [current] } = await client.query<OverlayEdition & {
+      catalog_state: StagedPostPayload["catalogState"];
+      activities_json: StagedPostPayload["activities"];
       has_artwork: boolean;
       artwork_sha256: Hex | null;
       item_expires_at_ms: string | null;
     }>(
-      `SELECT chain_revision, manifest_sha256, has_artwork, artwork_sha256, item_expires_at_ms
+      `SELECT chain_revision, manifest_sha256, catalog_state, activities_json,
+              has_artwork, artwork_sha256, item_expires_at_ms
          FROM community_post_overlays WHERE deployment_id=$1 AND community_id=$2
           AND post_id=$3 AND bound_generation=$4 AND kind='song' FOR UPDATE`,
       scope,
@@ -969,15 +972,27 @@ async function applyImmediateNegativePostSuppression(
       (!post.hasArtwork || current.artwork_sha256 !== post.artworkSha256));
     const shorten = sameEdition && post.expiresAtMs !== null &&
       (current.item_expires_at_ms === null || post.expiresAtMs < Number(current.item_expires_at_ms));
-    if (clear || shorten) {
+    // A later partial page cannot restore publication or a disabled activity.
+    const waiting = sameEdition && current.catalog_state === "published" && post.catalogState === "waiting";
+    const active = current.activities_json;
+    const allowed = sameEdition && active && post.activities ? {
+      study: active.study && post.activities.study,
+      karaoke: active.karaoke && post.activities.karaoke,
+      dance: active.dance && post.activities.dance,
+    } : null;
+    const restrict = active && allowed && (active.study !== allowed.study ||
+      active.karaoke !== allowed.karaoke || active.dance !== allowed.dance);
+    if (clear || shorten || waiting || restrict) {
       await client.query(
         `UPDATE community_post_overlays
             SET has_artwork = has_artwork AND NOT $5,
                 artwork_sha256 = CASE WHEN $5 THEN NULL ELSE artwork_sha256 END,
                 item_expires_at_ms = LEAST(item_expires_at_ms, $6::bigint),
+                catalog_state = CASE WHEN $7 THEN 'waiting' ELSE catalog_state END,
+                activities_json = COALESCE($8::jsonb, activities_json),
                 updated_at = now()
           WHERE deployment_id=$1 AND community_id=$2 AND post_id=$3 AND bound_generation=$4`,
-        [...scope, clear, shorten ? post.expiresAtMs : null],
+        [...scope, clear, shorten ? post.expiresAtMs : null, waiting, restrict ? allowed : null],
       );
       if (clear) await clearStagedArtwork(client, deploymentId, communityId, post.postId, current);
     }
@@ -7907,11 +7922,11 @@ export async function upsertVerifiedBlobInTx(
   communityId: Hex,
   blob: VerifiedBlobRefInput,
 ): Promise<void> {
-  // Race-free atomic idempotent insert followed by post-conflict metadata verification (Finding 21).
+  // Either unique index can detect a concurrent insert. Check the stored digest and length below.
   await client.query(
     `INSERT INTO blob_objects (storage_key, sha256, cid, media_type, byte_length, storage_path)
      VALUES ($1,$2,$3,$4,$5,$6)
-     ON CONFLICT (storage_key) DO NOTHING`,
+     ON CONFLICT DO NOTHING`,
     [blob.storageKey, blob.sha256, blob.cid, blob.mediaType, blob.byteLength, blob.storagePath],
   );
   const storedObj = await client.query<{ sha256: string; byte_length: string }>(

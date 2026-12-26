@@ -9,7 +9,7 @@ import { pins } from "../../packages/public-api/authority.ts";
 import { deploymentId } from "../../packages/public-api/contract.ts";
 import { createDiscoveryPoller, pollCommunityImages, pollSongArtwork } from "../../packages/worker/discovery-poller.ts";
 import { createFileBlobStorage, hydratePendingPostRevisions } from "../../packages/worker/hydrator.ts";
-import { anchor, author, block, north, post, second, seed, start } from "./public-projection.ts";
+import { anchor, author, block, north, post, second, seed, south, start } from "./public-projection.ts";
 
 // One grayscale block, a DC difference and end of block. The variant
 // changes the encoded DC coefficient without changing the file size.
@@ -129,12 +129,12 @@ export async function mediaProjection(pool: PgPool, root: string) {
     };
   }
   // Use the wire validator and the same page staging and promotion as the poller.
-  async function discoveryPages(count = 2) {
+  async function discoveryPages(count = 2, communityId = north) {
     const state = (await pool.query(`SELECT * FROM community_discovery_state
-      WHERE deployment_id=$1 AND community_id=$2`,[deploymentId,north])).rows[0];
+      WHERE deployment_id=$1 AND community_id=$2`,[deploymentId,communityId])).rows[0];
     const binding = { chainId: 6343, directoryAddress: pins.directory.address, postsAddress: pins.posts.address,
-      communityId: north, installationId: state.installation_id, configurationRevision: "1",
-      configurationSha256: configHash, controllerRevision: "1", originRevision: "1", canonicalOrigin: state.verified_origin };
+      communityId, installationId: state.installation_id, configurationRevision: "1",
+      configurationSha256: state.bound_config_sha256, controllerRevision: "1", originRevision: "1", canonicalOrigin: state.verified_origin };
     const expectedBinding = { ...binding, deploymentId, isTestnet: true, reconciliationVersion: 0n,
       configurationRevision: 1n, controllerRevision: 1n, originRevision: 1n };
     const base = BigInt(state.active_seq), head = base+BigInt(count);
@@ -144,7 +144,7 @@ export async function mediaProjection(pool: PgPool, root: string) {
       return JSON.stringify({
         schema: "pirate.community-discovery/1", binding, generation: state.generation,
         headSeq: String(head), compactionFloorSeq: "0", responseVersion: String(++version),
-        issuedAtMs: start-500, expiresAtMs: start+27000, features, communityDisplay,
+        issuedAtMs: Math.max(start-500,Number(state.issued_at_ms)), expiresAtMs: start+27000, features, communityDisplay,
         livePostsComplete: true, livePosts: [], openDrawsComplete: true, openDraws: [], ...fields,
       });
     }
@@ -153,7 +153,7 @@ export async function mediaProjection(pool: PgPool, root: string) {
         expectedBinding, expectedGeneration: state.generation, receivedAtMs: start, expectedOffset: 0,
       });
     }
-    const songKey = songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId: north, postId: post });
+    const songKey = songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId, postId: post });
     const record = { kind: "song", postId: post, songKey, chainRevision: "1", manifestSha256: digest,
       visible: true, withdrawn: false, lostFiles: false, catalogState: "published",
       titleOverride: null, artistOverride: null, hasArtwork: true, artworkSha256: sha256Hex(avatar),
@@ -217,16 +217,36 @@ export async function mediaProjection(pool: PgPool, root: string) {
     await promotePair(pages,mode,first,restored,afterStaging);
   }
 
-  async function alignReceipt() {
+  async function alignReceipt(communityId = north) {
     // Promotion uses database time. Align the receipt with the fixture clock.
     await pool.query(`UPDATE community_discovery_state SET last_ok_at=to_timestamp($1)
-      WHERE deployment_id=$2 AND community_id=$3`,[start/1000,deploymentId,north]);
+      WHERE deployment_id=$2 AND community_id=$3`,[start/1000,deploymentId,communityId]);
+  }
+
+  async function refresh(communityId: typeof north, body: string, nowMs: number) {
+    const poller = createDiscoveryPoller({ egress: { async fetch() {
+      return { status: 200, headers: {}, body: Buffer.from(body) };
+    } } });
+    const result = await poller.pollCommunity({ pool, deploymentId, communityId, clock: () => nowMs });
+    assert.ok(result.status === "ok" && result.mode === "delta");
+    await alignReceipt(communityId);
+  }
+
+  async function refreshSouth() {
+    const { base, wire } = await discoveryPages(0,south);
+    await refresh(south,wire({ mode: "delta", since: String(base), seq: String(base),
+      hasMore: false, events: [] }),start);
   }
 
   // Stop before promotion. Retry from the active sequence with the identical
   // events and a later positive upsert only when the caller requests recovery.
   async function stageSong(mode: "delta" | "snapshot", ...changes: ("removed" | Record<string,unknown>)[]) {
     const { base, head, wire, parse, record, activeVersion } = await discoveryPages(changes.length+1);
+    const openDraws = [post,second].map(postId => ({
+      postId, songKey: songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId: north, postId }),
+      activity: "karaoke", mode: "quicknet-6343", practiceOnly: true,
+      opensAtMs: start-1000, cutoffAtMs: start+9000,
+    }));
     const events = changes.map((change,index) => {
       const seq = String(base+BigInt(index+1));
       return change === "removed"
@@ -234,7 +254,7 @@ export async function mediaProjection(pool: PgPool, root: string) {
         : { type: "post_upsert", seq, ...record, ...change };
     });
     const partial = { mode: "delta", since: String(base), seq: String(head-1n), hasMore: true,
-      features: null, communityDisplay: null, events };
+      features: null, communityDisplay: null, openDraws, events };
     const stale = parse({ ...partial, responseVersion: activeVersion });
     assert.ok(stale.mode === "delta");
     await assert.rejects(stageDiscoveryDeltaPage(pool,{ page: stale, nowMs: start, enforceEligibility: true }),
@@ -244,7 +264,7 @@ export async function mediaProjection(pool: PgPool, root: string) {
       const [change] = changes;
       assert.ok(changes.length === 1 && change !== "removed");
       const page = parse({ mode, snapshotId: "partial-"+base, baseSeq: String(base),
-        offset: 0, totalCount: 2, complete: false, nextCursor: "next", posts: [{ ...record, ...change }] });
+        offset: 0, totalCount: 2, complete: false, nextCursor: "next", openDraws, posts: [{ ...record, ...change }] });
       assert.ok(page.mode === "snapshot");
       await stageDiscoverySnapshotPage(pool,page,{ enforceEligibilityAtMs: start });
     } else {
@@ -258,12 +278,8 @@ export async function mediaProjection(pool: PgPool, root: string) {
       assert.ok(result.status === "error" && result.code === "discovery_http_error");
     }
     return async (nowMs: number = start) => {
-      const page = parse({ mode: "delta", since: String(base), seq: String(head), hasMore: false,
-        events: [...events,{ type: "post_upsert", seq: String(head), ...record }] });
-      assert.ok(page.mode === "delta");
-      const result = await stageDiscoveryDeltaPage(pool,{ page, nowMs, enforceEligibility: true });
-      assert.equal(result.committed,true);
-      await alignReceipt();
+      await refresh(north,wire({ mode: "delta", since: String(base), seq: String(head), hasMore: false,
+        openDraws, events: [...events,{ type: "post_upsert", seq: String(head), ...record }] }),nowMs);
     };
   }
 
@@ -277,5 +293,5 @@ export async function mediaProjection(pool: PgPool, root: string) {
 
   return { blobStore, avatar, cover, audio, content, digest, publish, setPicture, deferredPicture,
     pictures: () => pollCommunityImages(pool,input),
-    artwork, restorePath, restoreArtwork, stageSong };
+    artwork, restorePath, restoreArtwork, stageSong, refreshSouth };
 }

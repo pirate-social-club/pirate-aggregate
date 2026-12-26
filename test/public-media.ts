@@ -48,6 +48,13 @@ export async function publicMedia(t: TestContext) {
   // Old workers have real files and matching paths but no binding evidence.
   assert.equal((await data.pictures()).avatarUpdated,true);
   assert.equal((await data.artwork()).updated,true);
+  // Leave a real interrupted delta, then reproduce the old worker's omission
+  // of the staged expiry from its still-live overlay.
+  const recover = await data.stageSong("delta",{ expiresAtMs: start-1 });
+  const legacy = await pool.query(`UPDATE community_post_overlays SET item_expires_at_ms=NULL
+    WHERE deployment_id=$1 AND community_id=$2 AND post_id=$3 AND item_expires_at_ms=$4`,
+    [deploymentId,north,post,start-1]);
+  assert.equal(legacy.rowCount,1);
   const urls = logins.map(role => {
     const url = new URL(process.env.DATABASE_URL!);
     url.username = role;
@@ -77,8 +84,8 @@ export async function publicMedia(t: TestContext) {
   const avatarUrl = directory + "/avatar/" + sha256Hex(avatar) + ".jpg";
   const coverUrl = directory + "/cover/" + sha256Hex(cover) + ".jpg";
   const ctx = { deploymentId, communityId: north, postId: post, nowMs: start };
-  async function song() {
-    const result = parsePost(await (await fetch(origin+detail)).json(),ctx);
+  async function song(postId = post) {
+    const result = parsePost(await (await fetch(origin+detail.replace(post,postId))).json(),{ ...ctx, postId });
     if (result.item.kind !== "song") assert.fail("Expected song detail");
     return result.item;
   }
@@ -111,6 +118,33 @@ export async function publicMedia(t: TestContext) {
   }
   const range = { range: "bytes=0-2" }, conditional = { "if-none-match": "*" };
   const tag = '"' + content.sha256 + '"';
+  await t.test("upgrade expires legacy grants until fresh discovery catches up", async () => {
+    const staged = await pool.query(`SELECT e.event_json->'post'->>'expiresAtMs' AS expiry
+      FROM staged_delta_events e JOIN discovery_delta_chains c USING (chain_id)
+      WHERE c.deployment_id=$1 AND c.community_id=$2 AND NOT c.retired`,[deploymentId,north]);
+    assert.deepEqual(staged.rows,[{ expiry: String(start-1) }]);
+    assert.equal((await pool.query("SELECT 1 FROM community_discovery_state WHERE grant_expires_at_ms<>0")).rowCount,0);
+    const unbound = await pool.query(`SELECT 1 FROM blob_refs WHERE deployment_id=$1 AND community_id=$2
+      AND owner_kind IN ('community_avatar','community_cover','artwork') AND picture_binding IS NULL`,
+      [deploymentId,north]);
+    assert.equal(unbound.rowCount,3);
+    assert.equal(await display(),null);
+    await request(detail,404);
+    await request(media,404,range);
+    await request(media,404,conditional);
+    await request(art,404);
+    await request(avatarUrl,404);
+    await request(coverUrl,404);
+    await recover();
+    assert.equal((await song()).mediaUrl,media);
+    assert.deepEqual((await request(media,200)).body,audio);
+    assert.equal((await display())?.cover,null);
+    await request(coverUrl,404);
+    await request(detail.replace(north,south),404);
+    await data.refreshSouth();
+    await request(detail.replace(north,south),200);
+  });
+
   await t.test("only fresh worker writes qualify, including deduplicated local and IPFS objects", async () => {
     assert.equal((await display())?.avatar,null);
     assert.equal((await song()).artworkUrl,null);
@@ -138,6 +172,43 @@ export async function publicMedia(t: TestContext) {
       await request(path,204,{"access-control-request-headers":"range,if-range"},"OPTIONS");
       assert.deepEqual((await request(path,206,range)).body,bytes.subarray(0,3));
       await request(path,304,conditional);
+    }
+  });
+
+  await t.test("partial song permissions only narrow practice until promotion", async () => {
+    const all = { study: true, karaoke: true, dance: true };
+    const none = { study: false, karaoke: false, dance: false };
+    async function checkPractice(postId: typeof post, state: "waiting" | "published", flags: typeof all) {
+      const item = await song(postId);
+      assert.equal(item.catalogState,state);
+      assert.deepEqual(item.activities,flags);
+      assert.equal(item.studyUrl !== null,flags.study);
+      assert.equal(item.karaokeUrl !== null,flags.karaoke);
+      assert.equal(item.danceUrl !== null,flags.dance);
+      assert.equal(item.openDraw !== null,flags.karaoke);
+      if (postId === post) {
+        assert.equal(item.mediaUrl,media);
+        assert.equal(item.artworkUrl,art);
+        assert.deepEqual((await request(media,200)).body,audio);
+        assert.deepEqual((await request(art,200)).body,avatar);
+      }
+    }
+    await checkPractice(post,"published",all);
+    for (const mode of ["snapshot","delta"] as const) {
+      const resume = await data.stageSong(mode,{ catalogState: "waiting" },...(mode === "delta" ? [{}] : []));
+      await checkPractice(post,"waiting",none);
+      await checkPractice(second,"published",all);
+      await resume();
+      await checkPractice(post,"published",all);
+
+      const restore = mode === "snapshot"
+        ? await data.stageSong(mode,{ activities: { ...all, study: false, dance: false } })
+        : await data.stageSong(mode,{ activities: { ...all, karaoke: false } },
+          { activities: { ...all, dance: false } },{});
+      await checkPractice(post,"published",mode === "snapshot" ? { ...none, karaoke: true } : { ...none, study: true });
+      await checkPractice(second,"published",all);
+      await restore();
+      await checkPractice(post,"published",all);
     }
   });
 
