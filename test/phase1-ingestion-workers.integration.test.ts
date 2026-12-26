@@ -4422,7 +4422,7 @@ test("Phase 1 PR #2: Round 3 cold-start deep backfill, start-block invalidation,
           encodeDirLog(dep.directory.address, 98n, bh(98), tx("3980"), 0, 3, "OriginConfigured", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "tuple", components: [{ name: "sha256Digest", type: "bytes32" }, { name: "revision", type: "uint64" }, { name: "controllerRevision", type: "uint64" }] }], [1n, { sha256Digest: sha256Hex(ORIGIN_A), revision: 1n, controllerRevision: 1n }]),
           encodeDirLog(dep.directory.address, 98n, bh(98), tx("3980"), 0, 4, "ConfigurationPublished", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "string" }], [1n, CONTROLLER_A, PUBLISHER_A, ZERO_ADDRESS, ZERO_ADDRESS, cfg1.sha256, cfg1Uri]),
           encodeDirLog(dep.directory.address, 98n, bh(98), tx("3980"), 0, 5, "ListingChanged", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "bool" }, { type: "bytes32" }], [1n, true, ZERO_BYTES32]),
-          encodeDirLog(dep.directory.address, 98n, bh(98), tx("3980"), 0, 6, "Web2Verified", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "tuple", components: [{ name: "originRevision", type: "uint64" }, { name: "controllerRevision", type: "uint64" }, { name: "observedAt", type: "uint64" }, { name: "validUntil", type: "uint64" }, { name: "evidenceSha256", type: "bytes32" }] }], [1n, { originRevision: 1n, controllerRevision: 1n, observedAt: 1_766_670_098n, validUntil: 1_766_900_000n, evidenceSha256: `0x${"5".repeat(64)}` }]),
+          encodeDirLog(dep.directory.address, 98n, bh(98), tx("3980"), 0, 6, "Web2Verified", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "tuple", components: [{ name: "originRevision", type: "uint64" }, { name: "controllerRevision", type: "uint64" }, { name: "observedAt", type: "uint64" }, { name: "validUntil", type: "uint64" }, { name: "evidenceSha256", type: "bytes32" }] }], [1n, { originRevision: 1n, controllerRevision: 1n, observedAt: 1_766_670_099n, validUntil: 1_766_900_000n, evidenceSha256: `0x${"5".repeat(64)}` }]),
           encodeDirLog(dep.directory.address, 98n, bh(98), tx("3980"), 0, 7, "Web2ProofGenerationAccepted", { communityId: COMMUNITY_A }, [{ type: "uint64" }, { type: "uint64" }], [1n, 2n]),
         ],
       },
@@ -4795,7 +4795,12 @@ test("Phase 1 PR #2: Round 3 cold-start deep backfill, start-block invalidation,
   const p1A = poller1.pollCommunity({ pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_A, clock: () => fakeNowMs });
   const p1B = poller1.pollCommunity({ pool, deploymentId: dep.deploymentId, communityId: COMMUNITY_A, clock: () => fakeNowMs });
   assert.equal((await p1B).status, "skipped_in_flight");
-  await snapPage1Ready;
+  await Promise.race([
+    snapPage1Ready,
+    p1A.then((res) => {
+      throw new Error(`p1A exited before entering snapshot: ${JSON.stringify(res)}`);
+    }),
+  ]);
   assert.equal(snapHits, 1);
 
   // Advance clock by +35s (> 30s old TTL, < 60s snapshot lifetime) while poller1 is still running ->
