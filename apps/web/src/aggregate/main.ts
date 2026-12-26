@@ -4,7 +4,7 @@ import {
   type Action, type Page,
 } from "./library.ts";
 import {
-  canConfirm, checkpoint, communitiesOf, countChangedSince, limitSnapshot, readExpired, observe, restrict, type Loss,
+  canConfirm, checkpoint, communitiesOf, communityReadSince, limitSnapshot, readExpired, observe, restrict, type Loss,
 } from "./permissions.ts";
 import { WindowMembership } from "./window-membership.ts";
 import { makePlayer } from "./player.ts";
@@ -366,10 +366,10 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     // A valid removal takes effect before a conflicting positive response
     // is retried. A retry can be slow or never finish.
     if (membership.removeMissing(result, page, player.current())) player.stop();
-    // A sibling check can lower the count while a lottery click is in
-    // flight. Only the target can say which offer closed.
-    const recount = action === "lottery" && before && "item" in before &&
-      countChangedSince(before.item.communityId, sent);
+    // Another check can observe a different set of offers with the same
+    // count and deadline. Reconfirm any still-eligible overlapping click.
+    const concurrent = action && before && "item" in before &&
+      communityReadSince(before.item.communityId, sent);
     observe(result, sent);
     player.limit(time, result.snapshot.deadlineMs);
     if (("items" in result && vetoed.has(controller)) || !restrict(result, time, sent)) {
@@ -417,7 +417,7 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
       const url = unchanged(before, result, action, atClick);
       if (url && "item" in before && !player.pendingChecks(before.item.communityId).length &&
           !vetoed.has(controller) && canConfirm(before, result, sent, action === "lottery")) {
-        if (!overlap.length && !recount) return handoff(url);
+        if (!overlap.length && !concurrent) return handoff(url);
         // The target could have been withdrawn while another check finished.
         // Fetch it once more. A second wait requires a new deliberate click.
         if (!retry.rechecked) return void load(action, undefined, { rechecked: true });

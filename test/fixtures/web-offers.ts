@@ -193,6 +193,42 @@ async function independentOffer(page: Page, site: Site, player: boolean) {
 }
 
 export async function checkOffers(site: Site, scenario: Scenario) {
+  for (const initial of [1, 2]) {
+    const name = initial === 1 ? "the sole draw moves to another song with the same count and deadline" :
+      "only the other song remains eligible after one of two draws closes";
+    await scenario(name, async page => {
+      const end = start + 15000;
+      try {
+        await cutoff(site, post, end);
+        if (initial === 2) await cutoff(site, second, end);
+        const { play, enter, song, release } = await checks(page, site);
+        await play();
+        const original = await enter(1);
+        assert.equal(original.community.openDrawCount, initial);
+        const location = page.url();
+        const lottery = page.getByTestId("lottery");
+        await lottery.click();
+        const click = await song(2);
+        assert.equal(click.item.openDraw?.deadlineMs, end);
+        await Promise.all([cutoff(site, post, start), cutoff(site, second, end)]);
+        const sibling = await song(0, second);
+        assert.equal(sibling.item.openDraw?.deadlineMs, end);
+        assert.deepEqual(sibling.community, { ...click.community, openDrawCount: 1 });
+        await release(0);
+        await release(2);
+        // No retry can repair the old click. The post remains available but
+        // the only draw in this community now belongs to its sibling.
+        await page.locator('[data-testid="open-song"]:enabled').waitFor();
+        await page.getByText(/destination or availability changed/i).waitFor();
+        assert.equal(await lottery.count(), 0);
+        assert.equal(page.url(), location);
+        assert.equal(await page.getByTestId("lyrics").textContent(), sourceText);
+      } finally {
+        await Promise.all([cutoff(site, post, start + 24000), cutoff(site, second, start)]);
+      }
+    });
+  }
+
   await scenario("a lower count during a lottery click requires another target check", async page => {
     try {
       await cutoff(site, second, start + 15000);
@@ -205,13 +241,15 @@ export async function checkOffers(site: Site, scenario: Scenario) {
       await lottery.click();
       const click = await song(2);
       assert.ok(click.item.openDraw);
-      await cutoff(site, post, start);
+      await cutoff(site, second, start);
       const sibling = await song(0, second);
       assert.equal(sibling.community.openDrawCount, 1);
-      assert.ok(sibling.item.openDraw);
+      assert.equal(sibling.item.openDraw, null);
       // The sibling finishes before the older click response arrives.
-      // There is no pending player check left to force a second read.
+      // It cannot identify the remaining offer. Close that offer as well
+      // before releasing the click, which must now recheck its own target.
       await release(0);
+      await cutoff(site, post, start);
       await release(2);
       const fresh = await song(3);
       assert.equal(fresh.item.openDraw, null);

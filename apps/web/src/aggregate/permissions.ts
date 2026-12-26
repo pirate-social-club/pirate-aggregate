@@ -1,4 +1,4 @@
-import { nextDeadline, songPath, type Community, type Page, type Song, type Track } from "./library.ts";
+import { edition, nextDeadline, songPath, type Community, type Page, type Song, type Track } from "./library.ts";
 import { intersects, limitSong, observeSong, type Read } from "./edition-grants.ts";
 import type { Credit } from "../../../../packages/public-api/contract.ts";
 
@@ -12,7 +12,7 @@ type Scope = Grant & {
   seen: number; key: string | null; origin: string | null; text: string | null;
   avatar: string | null; cover: string | null; web2: boolean; hns: boolean;
   count: number | null; countUntil: number; countChanged: number;
-  noDraws: boolean; lastClosure: number;
+  draws?: Set<string>; lastClosure: number;
 };
 const observed = new WeakMap<Page, number>();
 const bindings = new Map<string, Scope>();
@@ -29,8 +29,8 @@ export function communitiesOf(page: Page): Community[] {
   return "items" in page ? page.items : [page.item];
 }
 
-export function countChangedSince(communityId: string, sent: number) {
-  return (bindings.get(communityId)?.countChanged ?? 0) > sent;
+export function communityReadSince(communityId: string, sent: number) {
+  return (bindings.get(communityId)?.seen ?? 0) > sent;
 }
 
 export function canConfirm(before: Page, after: Page, sent: number, lottery: boolean) {
@@ -38,12 +38,26 @@ export function canConfirm(before: Page, after: Page, sent: number, lottery: boo
   const b = communitiesOf(after)[0];
   const scope = bindings.get(a.communityId);
   return !!scope && a.communityId === b.communityId && key(a) === key(b) && text(a) === text(b) &&
-    scope.key === key(b) && scope.changed <= sent && (!lottery || (!scope.noDraws && scope.lastClosure <= sent));
+    scope.key === key(b) && scope.changed <= sent && (!lottery || scope.lastClosure <= sent);
+}
+
+// A count alone cannot identify a closed offer. If the response accounts
+// for every draw, even a single post can exclude every other edition.
+// Concurrent evidence can only narrow the set. Partial pages cannot add to it.
+function drawCeiling(c: Community, songs: Song[], prior?: Set<string>) {
+  const offered = new Set(songs.filter(s => s.communityId === c.communityId && s.openDraw).map(edition));
+  if (offered.size !== c.openDrawCount) return prior;
+  if (prior) for (const pin of offered) if (!prior.has(pin)) offered.delete(pin);
+  return offered;
+}
+
+function drawExcluded(scope: Scope, song: Song, sent = sequence) {
+  return sent < scope.lastClosure || (!!scope.draws && !scope.draws.has(edition(song)));
 }
 
 // When concurrent evaluations tie, keep only what both allow. A later read
 // started after the conflict can establish a new value for its own screen.
-function observeCommunity(c: Community, read: Read) {
+function observeCommunity(c: Community, read: Read, songs: Song[]) {
   const { at } = read;
   const old = bindings.get(c.communityId);
   if (old && at < old.at && !read.rejected) return;
@@ -60,13 +74,11 @@ function observeCommunity(c: Community, read: Read) {
   const countUntil = Math.min(read.cap(c.countDeadlineMs ?? 0), overlap?.countUntil ?? Infinity);
   const countChanged = old && (old.count !== count || countUntil < old.countUntil)
     ? sequence : old?.countChanged ?? 0;
-  // A zero rules out every offer. An expired or conflicting positive count
-  // says nothing about which individual offer closed.
-  const noDraws = c.openDrawCount === 0 || !!overlap?.noDraws;
+  const draws = drawCeiling(c, songs, overlap?.draws);
   const lastClosure = c.openDrawCount === 0 ? sequence : old?.lastClosure ?? 0;
   bindings.set(c.communityId, {
     at: Math.max(at, old?.at ?? 0), seen: sequence, key: binding, origin, changed, until, count, countUntil, countChanged,
-    noDraws, lastClosure,
+    draws, lastClosure,
     avatar: overlap && overlap.avatar !== avatar ? null : avatar,
     cover: overlap && overlap.cover !== cover ? null : cover,
     text: overlap && overlap.text !== label ? null : label,
@@ -127,14 +139,15 @@ export function observe(page: Page, sent: number, loss?: { time: number; upper: 
       until: Math.min(read.cap(page.snapshot.deadlineMs), prior) };
   }
   if (loss && loss.upper >= page.snapshot.deadlineMs) deploymentDenied = sequence;
+  const songs = !("authors" in page) ? [] :
+    "items" in page ? page.items : page.item.kind === "song" ? [page.item] : [];
   for (const c of communitiesOf(page)) {
     // A still-valid answer for a replaced track can tighten grants, but a
     // song change alone must not reject the next song's simultaneous check.
     if (loss && !loss.detached && sent >= (denied.get(c.communityId) ?? 0)) denied.set(c.communityId, sequence);
-    observeCommunity(c, read);
+    observeCommunity(c, read, songs);
   }
   if ("authors" in page) {
-    const songs = "items" in page ? page.items : page.item.kind === "song" ? [page.item] : [];
     for (const song of songs) {
       observeAuthor(song, read);
       observeSong(song, read);
@@ -193,7 +206,7 @@ export function restrict(page: Page, time: number, sent = sequence, playback = f
       const local = page.communities.find(c => c.communityId === song.communityId);
       if (!local || lost.has(song.communityId)) return false;
       const scope = bindings.get(song.communityId);
-      return !!scope && limitSong(song, time, local.deadlineMs, scope.noDraws || sent < scope.lastClosure);
+      return !!scope && limitSong(song, time, local.deadlineMs, drawExcluded(scope, song, sent));
     };
     if ("items" in page) page.items = page.items.filter(allowed);
     else if (page.item.kind === "song" && !allowed(page.item)) return false;
@@ -207,7 +220,7 @@ export function limitTrack(item: Track, time: number, until = Infinity) {
   const scope = bindings.get(item.song.communityId);
   if (!scope?.web2 || scope.origin !== new URL(item.song.songUrl).origin) return false;
   const bound = Math.min(until, scope.until, deployment.until);
-  if (!limitSong(item.song, time, bound, scope.noDraws)) return false;
+  if (!limitSong(item.song, time, bound, drawExcluded(scope, item.song))) return false;
   if (item.credit && (item.credit.authorId !== item.song.authorId || !limitCredit(item.credit))) {
     item.credit = undefined;
   }
