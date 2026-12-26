@@ -86,5 +86,7 @@ export async function prepareMedia(
     assert.deepEqual(await hydratePendingPostRevisions(pool, options),
       { hydrated: publications.length, hidden: 0, invalidOrSuppressed: 0, deferred: 0 });
   }
-  return { publications, hydrate };
+  const files = new Map([...objects].map(([url, bytes]) =>
+    [url.replace(gateway + "/ipfs/", "ipfs://"), Buffer.from(bytes)] as const));
+  return { publications, hydrate, files };
 }

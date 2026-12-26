@@ -20,7 +20,7 @@ export async function ingest(
   dep: AdmittedDeploymentConfig,
   publications: Publication[],
   clock: () => number,
-): Promise<void> {
+) {
   assert.equal(dep.chainId, 6343);
   assert.equal(publications.length, 2);
   const publishedAt = Math.floor(clock() / 1000) - 10;
@@ -93,6 +93,14 @@ export async function ingest(
     source.addUnconfirmedTip(101n, bh(101), bh(100), publishedAt + 1);
   }
 
+  // Freeze the raw source material before the first scanner call.
+  const histories = [primary, secondary].map(source => ({
+    providerGroup: source.providerGroup, chainId: source.chainId, genesisHash: source.blocks.get(0n)!.hash,
+    directoryCode: source.defaultCodes.get(dep.directory.address)!,
+    postsCode: source.defaultCodes.get(dep.posts.address)!,
+    safe: source.safeBlockNumber, tip: source.latestBlockNumber,
+    blocks: structuredClone([...source.blocks.values()].filter(b => b.number >= 97n)),
+  }));
   const sync = await syncDeploymentCycle(pool, dep, { primary, secondary }, { clock });
   assert.equal(sync.status, "synced");
   assert.equal(sync.servedBlock, 100n);
@@ -114,4 +122,5 @@ export async function ingest(
     );
     assert.deepEqual(pending.rows, [{ job_kind: "config_hydrate" }, { job_kind: "post_hydrate" }]);
   }
+  return histories;
 }
