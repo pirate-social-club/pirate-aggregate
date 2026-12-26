@@ -4,16 +4,17 @@ import { guardPool, transaction } from "./database.ts";
 import type { PgPool, PgClient } from "../db/store.ts";
 import { authority, countCommunities, deployments, directory, frozenHealth, scope } from "./authority.ts";
 import { catalog } from "./catalog.ts";
-import { deploymentId, parseCommunities, parseCommunity, parseHealth, parsePost, parseSongs,
+import { deploymentId, parseCommunities, parseCommunity, parseHealth, parseSongs,
   type Community, type Snapshot } from "./contract.ts";
 import { mediaRoute, MissingMedia, readMedia, Superseded, withMediaLinks, type MediaRoute } from "./media.ts";
 import { sendMedia } from "./media-response.ts";
-import { lyrics, type BlobReader } from "./lyrics.ts";
+import type { BlobReader } from "./lyrics.ts";
+import { Missing, mixedDetail, mixedPage, type Detail } from "./mixed.ts";
 import { Capacity, InvalidCursor, resume, windowOf, type Page } from "./windows.ts";
 
 type Route = Page | { endpoint: "deployments" | "health" }
   | { endpoint: "community"; communityId: string }
-  | { endpoint: "post"; communityId: string; postId: string };
+  | Detail;
 
 function route(raw: string): Route | MediaRoute | undefined {
   if (raw.length > 1024 || /[^a-zA-Z0-9_?=&/.-]/.test(raw)) return;
@@ -26,27 +27,40 @@ function route(raw: string): Route | MediaRoute | undefined {
   if (parts.length > 3) return query ? undefined : mediaRoute(parts);
   const [endpoint, id, postId] = parts;
   if (id !== undefined && !HEX_BYTES32_RE.test(id)) return;
-  if (endpoint === "posts" && id && postId && HEX_BYTES32_RE.test(postId) && !query) {
-    return { endpoint: "post", communityId: id, postId };
+  if ((endpoint === "posts" || endpoint === "live") && id && postId && HEX_BYTES32_RE.test(postId) && !query) {
+    return { endpoint: endpoint === "posts" ? "post" : "live", communityId: id, postId };
   }
-  if (postId !== undefined) return;
-  if (endpoint === "communities" && id && !query) return { endpoint: "community", communityId: id };
-  if (id !== undefined) return;
-  if (endpoint === "health" && !query) return { endpoint };
-  if (endpoint !== "communities" && endpoint !== "songs") return;
+  if (endpoint === "authors") {
+    if (!id || !postId || !HEX_BYTES32_RE.test(postId)) return;
+  } else {
+    if (postId !== undefined) return;
+    if (endpoint === "communities" && id && !query) return { endpoint: "community", communityId: id };
+    if (id !== undefined) return;
+    if (endpoint === "health" && !query) return { endpoint };
+    if (endpoint !== "communities" && endpoint !== "songs" && endpoint !== "feed") return;
+  }
   const params = new Map<string,string>();
   for (const part of query?.split("&") ?? []) {
     const [key, value, ...tail] = part.split("=");
     if (!value || tail.length || params.has(key)) return;
-    if (key !== "cursor" && key !== "limit" && !(endpoint === "songs" && key === "community")) return;
+    if (key !== "cursor" && key !== "limit" &&
+        !((endpoint === "songs" || endpoint === "feed") && key === "community") &&
+        !(endpoint === "feed" && key === "kind")) return;
     params.set(key, value);
   }
   const cursor = params.get("cursor"), communityId = params.get("community");
-  const limit = params.get("limit") ?? (endpoint === "songs" ? "30" : "50");
+  const rawLimit = params.get("limit") ?? (endpoint === "communities" ? "50" : "30");
+  const limit = Number(rawLimit);
   if (cursor && !/^[A-Za-z0-9_-]{16,256}$/.test(cursor)) return;
   if (communityId && !HEX_BYTES32_RE.test(communityId)) return;
-  if (!/^[1-9][0-9]{0,2}$/.test(limit) || Number(limit) > (endpoint === "songs" ? 50 : 100)) return;
-  return { endpoint, limit: Number(limit), cursor, communityId };
+  if (!/^[1-9][0-9]{0,2}$/.test(rawLimit) || limit > (endpoint === "communities" ? 100 : 50)) return;
+  if (endpoint === "authors") return { endpoint, communityId: id, authorId: postId, limit, cursor };
+  if (endpoint === "feed") {
+    const kind = params.get("kind") ?? "all";
+    if (kind !== "all" && kind !== "song" && kind !== "video" && kind !== "live") return;
+    return { endpoint, kind, communityId, limit, cursor };
+  }
+  return { endpoint, limit, cursor, communityId };
 }
 
 export interface ReadService {
@@ -56,7 +70,6 @@ export interface ReadService {
   clock?: () => number;
 }
 
-class Missing extends Error {}
 class Unavailable extends Error {}
 
 type Reply = { body: unknown; snapshot?: Snapshot; deadline?: number; expires?: number };
@@ -73,6 +86,12 @@ async function read(client: PgClient, service: ReadService, request: Route,
     const { counts, deadline } = await countCommunities(client, head);
     return { body: parseHealth({ ...health, communityCounts: counts }, deploymentId), deadline };
   }
+  if (request.endpoint === "feed" || request.endpoint === "authors") {
+    return mixedPage(client, head, request, method, service.writer);
+  }
+  if (request.endpoint === "post" || request.endpoint === "live") {
+    return mixedDetail(client, head, request, service.blobs);
+  }
   const renewed = "cursor" in request && request.cursor ? await resume(client, request, head) : undefined;
   const filter = "communityId" in request ? request.communityId : undefined;
   const ids = renewed ? [...new Set(renewed.members.map(m => m.community_id))] : filter ? [filter] : undefined;
@@ -85,8 +104,7 @@ async function read(client: PgClient, service: ReadService, request: Route,
   // needs counts. For renewals the original ordinal slice is already loaded.
   const visible = request.endpoint === "communities" && !renewed
     ? new Map([...communities].slice(0, request.limit)) : communities;
-  const targets = renewed?.members ?? (request.endpoint === "songs" ? undefined :
-    request.endpoint === "post" ? [{ community_id: request.communityId, post_id: request.postId }] : []);
+  const targets = renewed?.members ?? (request.endpoint === "songs" ? undefined : []);
   const { songs, references } = await catalog(client, head, visible, targets, filter);
   const ctx = { deploymentId, nowMs };
   const envelope = { ...scope, snapshot };
@@ -95,12 +113,6 @@ async function read(client: PgClient, service: ReadService, request: Route,
       const item = communities.get(request.communityId);
       if (!item) throw new Missing();
       return { snapshot, body: parseCommunity({ ...envelope, item }, { ...ctx, communityId: request.communityId }) };
-    }
-    case "post": {
-      const song = songs.find(s => s.communityId === request.communityId && s.postId === request.postId);
-      if (!song) throw new Missing();
-      const item = { ...await withMediaLinks(client, song), lyrics: await lyrics(client, service.blobs, song) };
-      return { snapshot, body: parsePost({ ...envelope, ...references([song]), item }, { ...ctx, ...request }) };
     }
     case "songs":
     case "communities": {

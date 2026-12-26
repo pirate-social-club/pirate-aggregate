@@ -62,7 +62,7 @@ export async function publicMedia(t: TestContext) {
     return url;
   });
   await withTransaction(pool, async client => {
-    for (const migration of ["0003_public_reads","0004_picture_bindings"]) {
+    for (const migration of ["0003_public_reads","0004_picture_bindings", "0005_mixed_reads"]) {
       await client.query(await readFile(new URL("../sql/" + migration + ".sql",import.meta.url),"utf8"));
     }
     for (const [i,url] of urls.entries()) {
