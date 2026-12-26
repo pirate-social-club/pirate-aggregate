@@ -17,6 +17,7 @@ export function intersects(read: Read, old: Stamp) {
 
 type Edition = Stamp & {
   pin: string | null;
+  confirmedAt: number;
   until: number;
   media: boolean;
   artwork: boolean;
@@ -35,6 +36,14 @@ type Edition = Stamp & {
 const editions = new Map<string, Edition>();
 const interval = (s: Song) => s.openDraw && s.openDraw.opensAtMs + "/" + s.openDraw.cutoffAtMs;
 
+// A stopped player's positive answer can be older than the recording
+// already confirmed for this post. Only a strictly newer playable result
+// supersedes it. An ambiguous pin or a tied evaluation still restricts it.
+export function supersededPlayback(song: Song, at: number) {
+  const current = editions.get(songPath(song));
+  return !!song.mediaUrl && !!current?.pin && current.media && current.confirmedAt > at;
+}
+
 export function observeSong(song: Song, read: Read) {
   const path = songPath(song);
   const old = editions.get(path);
@@ -46,6 +55,7 @@ export function observeSong(song: Song, read: Read) {
   editions.set(path, {
     at: Math.max(old?.at ?? 0, read.at), seen: read.seen,
     pin: prior && prior.pin !== pin ? null : pin,
+    confirmedAt: !read.rejected && song.mediaUrl ? read.at : old?.confirmedAt ?? 0,
     until: Math.min(read.cap(song.deadlineMs), prior?.until ?? Infinity),
     media: !!song.mediaUrl && (!prior || prior.media),
     artwork: !!song.artworkUrl && (!prior || prior.artwork),

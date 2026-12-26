@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import type { Locator, Page } from "playwright";
 import { withTransaction } from "../../packages/db/store.ts";
-import { deploymentId, parsePost, parseSongs } from "../../packages/public-api/contract.ts";
+import { deploymentId, parseCommunity, parsePost, parseSongs } from "../../packages/public-api/contract.ts";
 import { north, post, second, south } from "./public-projection.ts";
-import { sourceText, title } from "./web-catalog.ts";
+import { community, sourceText, title } from "./web-catalog.ts";
 import { gateReads } from "./web-checks.ts";
 import { browserJson, type Site } from "./web-site.ts";
 
@@ -81,6 +81,100 @@ export async function checkRenewals(site: Site, clock: () => number, scenario: S
     } finally {
       await audio.dispose();
     }
+  });
+
+  await scenario("a late check for the old edition leaves the confirmed recording playing", async page => {
+    await refreshGrants(site, clock());
+    // The catalog hydrates both revisions of this post. Switch the display
+    // pointers and overlay together, leaving their verified media intact.
+    const select = (revision: 1 | 2) => withTransaction(pool, async client => {
+      const args = [revision, deploymentId, north, post];
+      const selected = await client.query(`UPDATE posts SET chain_latest_rev=$1, displayed_rev=$1
+        WHERE deployment_id=$2 AND community_id=$3 AND post_id=$4 AND recovery_state='ok'`, args);
+      assert.equal(selected.rowCount, 1);
+      const overlay = await client.query(`UPDATE community_post_overlays o
+        SET chain_revision=r.revision, manifest_sha256=r.manifest_sha256
+        FROM post_revisions r WHERE r.deployment_id=$2 AND r.community_id=$3 AND r.post_id=$4
+          AND r.revision=$1 AND r.hydration_state='ok' AND o.deployment_id=r.deployment_id
+          AND o.community_id=r.community_id AND o.post_id=r.post_id`, args);
+      assert.equal(overlay.rowCount, 1);
+    });
+    const url = api + detail;
+    const context = { deploymentId, communityId: north };
+    async function startFirst() {
+      await select(1);
+      try {
+        await page.goto(web);
+        await row(page).waitFor();
+        const gates = await gateReads(page);
+        await play(page);
+        const response = await gates.read(0, url);
+        const old = parsePost(await browserJson(page, response), {
+          ...context, postId: post, nowMs: Number(response.headers()["x-pirate-evaluated-at"]),
+        });
+        assert.ok(old.item.kind === "song" && old.item.displayedRevision === "1" && old.item.mediaUrl);
+        const original = await page.evaluateHandle(() => window.playedMedia!);
+        assert.equal(await original.evaluate(a => a.currentSrc), api + old.item.mediaUrl);
+        return { gates, old, original };
+      } finally {
+        await select(2);
+      }
+    }
+
+    const { gates, old, original } = await startFirst();
+    let last = old.snapshot.evaluatedAtMs;
+    async function later(index: number, target: string) {
+      if (clock() <= last) await new Promise(resolve => setTimeout(resolve, 1));
+      const response = await gates.read(index, target);
+      const nowMs = Number(response.headers()["x-pirate-evaluated-at"]);
+      assert.ok(nowMs > last);
+      last = nowMs;
+      return { data: await browserJson(page, response), ctx: { ...context, nowMs, minEvaluatedAtMs: nowMs } };
+    }
+
+    // Browse opens a fresh window. The first cursor is pinned to revision 1.
+    await row(page).getByRole("link", { name: community, exact: true }).click();
+    const directory = await later(1, api + base + "/communities/" + north);
+    const group = parseCommunity(directory.data, directory.ctx);
+    assert.deepEqual(group.item, old.communities[0]);
+    await gates.release(1);
+    await page.getByRole("link", { name: "Browse songs", exact: true }).click();
+    const filtered = await later(2, api + base + "/songs?limit=30&community=" + north);
+    const list = parseSongs(filtered.data, filtered.ctx);
+    const next = list.items.find(s => s.postId === post);
+    assert.ok(next?.mediaUrl && next.displayedRevision === "2");
+    assert.notEqual(next.manifestSha256, old.item.manifestSha256);
+    assert.ok(await original.evaluate(a => !a.paused));
+    await gates.release(2);
+    await page.waitForFunction(a => a.paused && !a.hasAttribute("src"), original);
+    const link = row(page).getByTestId("song-detail");
+    const path = await link.getAttribute("href");
+    assert.ok(path?.endsWith("/r/2/" + next.manifestSha256));
+    await play(page);
+    const audio = await page.evaluateHandle(() => window.playedMedia!);
+    assert.ok(await original.evaluate(a => a !== window.playedMedia));
+    const newer = await later(3, url);
+    const confirmed = parsePost(newer.data, { ...newer.ctx, postId: post });
+    assert.ok(confirmed.item.kind === "song" && confirmed.item.displayedRevision === "2");
+    assert.equal(confirmed.item.manifestSha256, next.manifestSha256);
+    assert.equal(confirmed.item.mediaUrl, next.mediaUrl);
+    assert.deepEqual(confirmed.communities, old.communities);
+    await gates.release(3);
+    assert.ok(clock() - old.snapshot.evaluatedAtMs < 10000);
+    assert.ok(old.item.deadlineMs > clock() + 1000);
+    await gates.release(0);
+
+    // Keep subsequent checks gated so they cannot repair the row or player.
+    assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused));
+    const position = await audio.evaluate(a => a.currentTime);
+    await page.waitForFunction(at => window.playedMedia!.currentTime > at, position);
+    assert.ok(await audio.evaluate((a, src) => a === window.playedMedia && !a.paused &&
+      !a.ended && a.currentSrc === src, api + next.mediaUrl));
+    assert.ok(await row(page).getByTestId("play").isVisible());
+    assert.equal(await link.getAttribute("href"), path);
+    assert.equal(await page.getByTestId("player").getByRole("link").getAttribute("href"), path);
+    await original.dispose();
+    await audio.dispose();
   });
 
   await cachedScenario("player renewal replaces verified artwork at the same URL while browsing Communities", async page => {

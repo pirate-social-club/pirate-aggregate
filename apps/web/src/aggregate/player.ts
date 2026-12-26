@@ -1,4 +1,5 @@
 import { art, button, el, icon, link, playIcon } from "./elements.ts";
+import { supersededPlayback } from "./edition-grants.ts";
 import { artist, edition, Renewal, title, track, trackDeadline, type Track } from "./library.ts";
 import { checkpoint, readExpired, limitTrack, observe, restrict, type Loss } from "./permissions.ts";
 import { ApiError, ExpiredRead, origin, post } from "./transport.ts";
@@ -216,6 +217,10 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     const { communityId, postId } = previous.song;
     const sent = checkpoint();
     function lost(time: number, { evidence, upper, detached }: Omit<Loss, "sent">) {
+      // Do not intersect a previous recording with a later confirmation.
+      // Withdrawals and errors still reach the page, even after a switch.
+      if (request !== controller && "item" in evidence && evidence.item.kind === "song" &&
+          supersededPlayback(evidence.item, evidence.snapshot.evaluatedAtMs)) return;
       changed(previous, time, { evidence, upper, sent, detached });
       if (current && request === controller) renewal.defer(true);
     }
