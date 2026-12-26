@@ -1,4 +1,4 @@
-import { edition, songPath, title, type Song } from "./library.ts";
+import { edition, livePath, songPath, title, type Song } from "./library.ts";
 import type { FeedItem, Live, Video } from "../../../../packages/public-api/contract.ts";
 
 // Store ceilings only. A failed read can tighten a ceiling or clear a field,
@@ -23,7 +23,9 @@ export function overlaps(read: Read, old: Stamp) {
 }
 
 export function postKey(item: FeedItem) {
-  return item.kind === "live" ? "live/" + songPath(item) : songPath(item);
+  // A replacement Live version can have a different author without
+  // changing permission to name the previous author on other posts.
+  return item.kind === "live" ? livePath(item) : songPath(item);
 }
 
 type ClipGrant = Stamp & { pin: string | null; media: boolean; until: number; changed: number };

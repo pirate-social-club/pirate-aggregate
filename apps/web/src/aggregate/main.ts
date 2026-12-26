@@ -186,10 +186,10 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
   if (!detail && result === 404) {
     const backed = (item: FeedItem) =>
       item.kind === "video" && item.communityId === song.communityId && item.backingSongPostId === song.postId;
-    // An installed sibling song still needs the normal click recheck.
+    // An unrelated song or video still needs the normal click recheck.
     // Its own API result can confirm the community after this 404.
     if (request && hash.startsWith(communityPath(song) + "/p/") &&
-        (!page || ("item" in page && page.item.kind === "video"))) vetoed.add(request);
+        (!page || ("authors" in page && "item" in page && backed(page.item)))) vetoed.add(request);
     if (page && "authors" in page) {
       if ("items" in page) page.items = page.items.filter(item => !backed(item));
       else if (backed(page.item)) {
@@ -366,12 +366,14 @@ type Retry = { conflict?: boolean; invalidated?: boolean; rechecked?: boolean };
 
 function refreshConflict(retry: Retry, time: number, options: Options) {
   // Resolve the active route without carrying the click through a binding change.
+  const interrupted = pending;
   pending = undefined;
   if (retry.conflict) clearPage();
   else if (page) {
     if (restrict(page, time) || !actionScope(page)) paint(time);
     else clearPage();
   }
+  if (interrupted) notice.textContent = "The destination or availability changed. Check the details before continuing.";
   // Next and Previous have already moved the history. Replay only the requested
   // window, even when there isn't an installed page to supply its cursor.
   if (options.cursor) {
@@ -433,9 +435,9 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     if (membership.removeMissing(result, page, player.current())) player.stop();
     observe(result, sent);
     player.limit(time, result.snapshot.deadlineMs);
-    const conflict = () => (vetoed.has(controller) && ("items" in result || result.item.kind === "video")) ||
-      !restrict(result, time, sent);
-    if (conflict()) {
+    const conflict = (at: number) => (vetoed.has(controller) && ("items" in result || result.item.kind === "video")) ||
+      !restrict(result, at, sent);
+    if (conflict(time)) {
       return refreshConflict(retry, time, options);
     }
     reconcilePlayer(result, time);
@@ -459,7 +461,7 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
       if (readExpired(result, time, sent)) return lost(time, { evidence: result, upper: time });
       // A player 404 while waiting can remove rows from the installed
       // profile without changing grants on the answer we are holding.
-      if (conflict()) return refreshConflict(retry, time, options);
+      if (conflict(time)) return refreshConflict(retry, time, options);
       if (!page) {
         status("This page needs a fresh check.", true);
         return;

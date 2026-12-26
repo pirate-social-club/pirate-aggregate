@@ -27,6 +27,10 @@ export function inlinePlayer(main: HTMLElement, clock: () => number | null, paus
     return Array.from(root.querySelectorAll<HTMLElement>("[data-video]")).find(node => node.dataset.video === pin);
   }
 
+  function label(node: HTMLVideoElement, item: Video) {
+    node.setAttribute("aria-label", "Video · " + item.backingSongTitle);
+  }
+
   // Replace the surrounding controls on a renewal, keeping the actual decoder
   // and its position only while the exact edition and URL remain available.
   function paint(content: HTMLElement, page: Page, time: number) {
@@ -43,6 +47,7 @@ export function inlinePlayer(main: HTMLElement, clock: () => number | null, paus
     host.replaceChildren();
     main.append(content);
     const { node } = running;
+    label(node, item);
     if (typeof host.moveBefore === "function") {
       host.moveBefore(node, null);
     } else {
@@ -61,7 +66,7 @@ export function inlinePlayer(main: HTMLElement, clock: () => number | null, paus
     const node = el("video");
     node.controls = node.playsInline = true;
     node.crossOrigin = "anonymous";
-    node.setAttribute("aria-label", "Video · " + item.backingSongTitle);
+    label(node, item);
     node.disablePictureInPicture = true;
     node.disableRemotePlayback = true;
     active = { node, pin, path: item.mediaUrl, until: item.deadlineMs };
@@ -80,7 +85,7 @@ export function inlinePlayer(main: HTMLElement, clock: () => number | null, paus
       if (active?.node !== node) return;
       const parent = node.parentElement;
       stop();
-      parent?.append(el("span", "mute", "Video unavailable"));
+      parent?.append(el("span", "unavailable", "Video unavailable"));
     };
     host.replaceChildren(node);
     node.src = origin + item.mediaUrl;
