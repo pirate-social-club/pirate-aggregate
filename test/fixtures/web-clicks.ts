@@ -74,14 +74,14 @@ async function delisted(page: Page, { api, web, pool }: Site, lottery: boolean) 
 
 declare global {
   interface Window {
-    clickClock: { wake: () => number; advance: (end: number) => void };
+    clickClock: { wake: () => number; advance: (end: number) => void; elapse: (ms: number) => void };
   }
 }
 
 // Freeze the app's two time sources together. Only drive the library clock
 // callback, identified by its initial 500 ms heartbeat. HTTP, media, animation
 // frames and unrelated timers continue to use the browser's native scheduling.
-async function installClock(page: Page) {
+export async function installClock(page: Page) {
   await page.addInitScript(() => {
     let tick = 0, serial = 0;
     const wall = Date.now();
@@ -106,6 +106,7 @@ async function installClock(page: Page) {
     const wake = () => Math.min(...timers.values());
     window.clickClock = {
       wake,
+      elapse(ms) { tick += ms; },
       advance(end) {
         for (let n = 0; wake() <= end; n++) {
           if (n === 10) throw new Error("Clock did not advance");
@@ -184,7 +185,53 @@ async function rearm(page: Page, { api, web, pool }: Site) {
   }
 }
 
+async function clickAtExpiry(page: Page, { web, pool }: Site, group: boolean) {
+  await installClock(page);
+  const grant = (at: number | null) => group ?
+    pool.query("UPDATE community_discovery_state SET grant_expires_at_ms=$1 WHERE community_id=$2", [at, north]) :
+    pool.query("UPDATE community_post_overlays SET item_expires_at_ms=$1 WHERE community_id=$2 AND post_id=$3",
+      [at, north, post]);
+  const path = "/#/d/" + deploymentId + "/c/" + north + (group ? "" : "/p/" + post);
+  const action = group ? "open-community" : "open-song";
+  try {
+    await grant(start + 2000);
+    await page.goto(web + path);
+    await page.getByTestId(action).waitFor();
+    const state = await page.evaluate(id => {
+      // Hold the early renewal. Simulate one millisecond passing while
+      // the click cancels it, before a timer callback can run.
+      let calls = 0, cancelled = 0;
+      window.fetch = (_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_, reject) => {
+        calls++;
+        const signal = init!.signal!;
+        signal.addEventListener("abort", () => {
+          cancelled++;
+          window.clickClock.elapse(1);
+          reject(signal.reason);
+        }, { once: true });
+      });
+      const visible = () => !!document.querySelector("main article, main img, main a[href], main button");
+      window.clickClock.advance(1999);
+      const before = visible();
+      document.querySelector<HTMLButtonElement>('[data-testid="' + id + '"]')!.click();
+      const checking = visible();
+      window.clickClock.advance(2500);
+      return { before, checking, later: visible(), calls, cancelled };
+    }, action);
+    assert.deepEqual(state, { before: true, checking: false, later: false, calls: 2, cancelled: 1 });
+    const text = await page.getByRole("main").innerText();
+    assert.ok(!text.includes(community) && !text.includes(title) && !text.includes(sourceText));
+    assert.equal(new URL(page.url()).origin, web);
+  } finally {
+    await grant(group ? start + 27000 : null);
+  }
+}
+
 export async function checkClicks(site: Site, scenario: Scenario) {
+  for (const group of [true, false]) {
+    await scenario((group ? "community" : "song") + " redraw clears a detail expiring during the click",
+      page => clickAtExpiry(page, site, group));
+  }
   await scenario("a completed player 404 forces a fresh community check after delisting",
     page => delisted(page, site, false));
   await scenario("a completed player 404 forces a fresh lottery check on another song",

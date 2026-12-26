@@ -4,6 +4,7 @@ import { deploymentId, parsePost, parseSongs, type Song } from "../../packages/p
 import { addCatalogRows, author, north, post, south, start } from "./public-projection.ts";
 import { title } from "./web-catalog.ts";
 import { browserJson, type Site } from "./web-site.ts";
+import { installClock } from "./web-clicks.ts";
 
 type Scenario = (name: string, run: (page: Page) => Promise<void>) => Promise<void>;
 const base = "/v1/" + deploymentId;
@@ -224,7 +225,52 @@ async function expiredPlayer(page: Page, site: Site) {
   }
 }
 
+async function rearmDuringRetry(page: Page, site: Site) {
+  const credit = (at: number) => site.pool.query(`UPDATE community_authors SET expires_at_ms=$1
+    WHERE community_id=$2 AND author_id=$3`, [at, south, author]);
+  const deadline = (at: number | null) => site.pool.query(`UPDATE community_post_overlays SET item_expires_at_ms=$1
+    WHERE community_id=$2 AND post_id=$3`, [at, north, post]);
+  await installClock(page);
+  try {
+    await credit(start + 2000);
+    const { first, play, playerRead, pending, windowUrl, windowRead, release } = await catalog(page, site);
+    await credit(start + 26000);
+    const url = windowUrl(first.pageCursor);
+    await page.evaluate(() => window.clickClock.advance(1000));
+    await pending(0, url);
+    const audio = await play();
+    await page.getByTestId("toggle").click();
+    await page.waitForFunction(a => a.paused, audio);
+
+    // A player response removes artwork during the pending list renewal.
+    // This vetoes the in-flight window without stopping the recording.
+    await overlay(site, false, false);
+    assert.equal((await playerRead(1)).item.artworkUrl, null);
+    await release(1);
+    await page.getByTestId("player").locator("img").waitFor({ state: "detached" });
+    await deadline(start + 1100);
+    const result = await windowRead(0, first.pageCursor);
+    assert.equal(result.items.find(isTrack)?.deadlineMs, start + 1100);
+    await pending(2, url);
+    // No retry may return or repair the grants before the old timer fires.
+    const observed = await audio.evaluate(a => {
+      const nextWake = window.clickClock.wake();
+      window.clickClock.advance(1099);
+      const buffered = a.hasAttribute("src");
+      window.clickClock.advance(1100);
+      return { nextWake, buffered, cleared: !a.hasAttribute("src") };
+    });
+    assert.ok(observed.nextWake <= 1100 && observed.buffered && observed.cleared);
+    await stopped(page, audio);
+  } finally {
+    await deadline(null);
+    await overlay(site, false);
+    await credit(start + 26000);
+  }
+}
+
 export async function checkWindows(site: Site, scenario: Scenario) {
+  await scenario("a conflicting list retry rearms the shortened player and row deadlines", page => rearmDuringRetry(page, site));
   await scenario("a vetoed list renewal applies a withdrawal before its retry", page => withdrawalDuringRetry(page, site));
   await scenario("Previous stops playback when the original window loses the song", page => returnAfterWithdrawal(page, site));
   await scenario("an expired player response retries the current window", page => expiredPlayer(page, site));

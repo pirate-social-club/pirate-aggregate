@@ -1,6 +1,6 @@
 import { button, el, icon, link } from "./elements.ts";
 import {
-  communityPath, edition, listsSong, nextDeadline, Renewal, route, samePost, songPath, target, track,
+  communityPath, edition, listsSong, nextDeadline, pageDeadline, Renewal, route, samePost, songPath, target, track,
   type Action, type Page,
 } from "./library.ts";
 import {
@@ -224,6 +224,11 @@ function clearForRenewal(time: number) {
 
 function paint(time: number) {
   if (!page) return;
+  if (time >= pageDeadline(page)) {
+    clearForRenewal(time);
+    if (!request) renewal.defer();
+    return;
+  }
   const source = page;
   const focus = document.activeElement;
   const key = focus instanceof HTMLElement && main.contains(focus)
@@ -354,7 +359,11 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
       window.scrollTo(0, 0);
     } else if (action) {
       notice.textContent = "";
-      paint(now());
+      // Aborting a renewal can cross a deadline after the input check.
+      const check = clock();
+      if (controller.signal.aborted || check === null) return;
+      if (page !== before || !target(before, action, check)) vetoed.add(controller);
+      paint(check);
     }
     const result = await read(options);
     let time = clock();
@@ -454,8 +463,10 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     if (controller === request) {
       request = undefined;
       pending = undefined;
-      clock();
     }
+    // A conflict retry or cursor restart replaces the request immediately.
+    // Its predecessor may still have shortened the visible or playing grant.
+    clock();
   }
 }
 
@@ -500,15 +511,9 @@ function clock(): number | null {
     expiry = page.snapshot.deadlineMs;
     renewal.schedule(time, expiry, true);
   }
-  if (page && time >= expiry) {
-    const invalid = time >= page.snapshot.deadlineMs || ("item" in page && time >= page.item.deadlineMs);
-    const restart = "items" in page && time >= page.snapshotExpiresAtMs;
-    if (invalid || restart) {
-      clearForRenewal(time);
-    } else {
-      paint(time);
-    }
-    if (!request) renewal.defer();
+  if (page && (time >= expiry || time >= pageDeadline(page))) {
+    paint(time);
+    if (page && !request) renewal.defer();
   }
   if (!request && renewal.due(time, expiry)) void load();
   const wake = Math.min(time + 500, expiry, nextPlayer, request ? Infinity : renewal.wake(time));

@@ -82,9 +82,15 @@ export function target(page: Page, action: Action, time: number) {
   return url ? { url, key } : null;
 }
 
+// These deadlines end the entire view. Keep them even when a redraw
+// starts at the instant the view expires.
+export function pageDeadline(page: Page) {
+  return Math.min(page.snapshot.deadlineMs, "items" in page ? page.snapshotExpiresAtMs : page.item.deadlineMs);
+}
+
 // Repaint at each independent expiry, including while a renewal is in flight.
 export function nextDeadline(page: Page, time: number) {
-  let end = page.snapshot.deadlineMs;
+  let end = pageDeadline(page);
   function include(ms?: number | null) {
     if (ms && ms > time) end = Math.min(end, ms);
   }
@@ -94,7 +100,6 @@ export function nextDeadline(page: Page, time: number) {
     else include(item.openDraw?.deadlineMs);
   }
   if ("items" in page) {
-    include(page.snapshotExpiresAtMs);
     for (const item of page.items) itemDeadline(item);
   } else if (page.item.kind !== "video") {
     itemDeadline(page.item);
