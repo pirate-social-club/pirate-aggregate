@@ -11,6 +11,8 @@ import { pins } from "../packages/public-api/authority.ts";
 import { deploymentId, parseCommunities, parseCommunity, parseDeployments, parseHealth,
   parsePost, parseSongs } from "../packages/public-api/contract.ts";
 import { createReadHandler } from "../packages/public-api/http.ts";
+import { mixedRestrictions } from "./mixed-restrictions.ts";
+import { publicMixed } from "./public-mixed.ts";
 import { publicMedia } from "./public-media.ts";
 import { openIsolatedTestDatabase } from "./fixtures/isolated-deployments.ts";
 import { addCatalogRows, seed, start, north, south, east, west, post, second, block, anchor,
@@ -52,6 +54,8 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
   createdRoles = true;
   const pictures = await readFile(new URL("../sql/0004_picture_bindings.sql", import.meta.url), "utf8");
   await withTransaction(pool, async client => { await client.query(pictures); });
+  const mixed = await readFile(new URL("../sql/0005_mixed_reads.sql", import.meta.url), "utf8");
+  await withTransaction(pool, async client => { await client.query(mixed); });
   for (const relation of ["feed_snapshots","feed_snapshot_items"]) {
     assert.equal((await pool.query("SELECT * FROM " + relation)).rowCount, 0);
   }
@@ -66,6 +70,10 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     [reader, "UPDATE communities SET policy_state='ok'"],
     [reader, "DELETE FROM feed_snapshots"],
     [reader, "SELECT storage_path FROM blob_objects"],
+    [reader, "SELECT avatar_ref FROM community_authors"],
+    [reader, "UPDATE community_live_cards SET title='hidden'"],
+    [writer, "SELECT bio FROM community_authors"],
+    [writer, "SELECT title FROM community_live_cards"],
     [writer, "UPDATE deployments SET enabled=false"],
     [writer, "SELECT * FROM posts"],
     [writer, "UPDATE feed_snapshots SET projection_version=0"],
@@ -128,7 +136,7 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     for (const invalid of ["/v1/megaeth-4326-v1/health","/posts/invalid/" + post,"/communities/",
       "/health?cursor=123","/songs?limit=0","/songs?limit=01","/songs?limit=51","/songs?limit=1&limit=1",
       "/songs?rating=general","/songs?cursor=short","/songs?community=" + north.toUpperCase(),
-      "/communities?limit=101","/songs?kind=song",detailPath + "?limit=1","/feed"]) await fetchPath(invalid,400);
+      "/communities?limit=101","/songs?kind=song",detailPath + "?limit=1","/feed?kind=unknown"]) await fetchPath(invalid,400);
     await fetchPath("/songs",400,"POST");
     await fetchPath("/songs",400,"GET",{ cookie: "invalid" });
     await fetchPath("/songs",400,"GET",{ authorization: "invalid" });
@@ -317,6 +325,7 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     const clean = await addCatalogRows(pool, 4097);
     sub.after(clean);
     const before = (await pool.query("SELECT slot FROM feed_snapshots")).rowCount;
+    await fetchPath("/feed?limit=1",429);
     await fetchPath("/songs?limit=1",429);
     assert.equal((await pool.query("SELECT slot FROM feed_snapshots")).rowCount, before);
 
@@ -586,21 +595,22 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
     assert.notEqual((await page()).pageCursor, empty.pageCursor);
     assert.equal((await page(empty.pageCursor)).snapshotExpiresAtMs, empty.snapshotExpiresAtMs);
 
-    // 150 real filtered song bindings plus 74 nondefault directory limits fill the shared slots.
+    // 150 real filtered song bindings plus 58 nondefault directory limits fill the shared slots.
     await pool.query("DELETE FROM feed_snapshots");
     for (const id of [north,south,east]) {
       for (let limit = 1; limit <= 50; limit++) await fetchPath("/songs?community=" + id + "&limit=" + limit);
     }
-    for (let limit = 2; limit <= 76; limit++) {
+    for (let limit = 2; limit <= 60; limit++) {
       if (limit !== 50) await fetchPath("/communities?limit=" + limit);
     }
-    assert.equal((await pool.query("SELECT slot FROM feed_snapshots WHERE slot>32")).rowCount, 224);
-    assert.equal((await pool.query("SELECT slot FROM feed_snapshots WHERE slot<=32")).rowCount, 0);
+    assert.equal((await pool.query("SELECT slot FROM feed_snapshots WHERE slot>48")).rowCount, 208);
+    assert.equal((await pool.query("SELECT slot FROM feed_snapshots WHERE slot<=48")).rowCount, 0);
     await fetchPath("/songs?limit=1",429);
     await fetchPath("/communities?limit=1",429);
     await fetchPath("/songs");
     await fetchPath("/communities");
-    assert.equal((await pool.query("SELECT slot FROM feed_snapshots WHERE slot<=32")).rowCount, 2);
+    await fetchPath("/feed");
+    assert.equal((await pool.query("SELECT slot FROM feed_snapshots WHERE slot<=48")).rowCount, 3);
     await pool.query(`INSERT INTO feed_snapshots
        (snapshot_id,deployment_id,endpoint,filters_hash,block_hash,projection_version,reconciliation_version,
         created_at_ms,expires_at_ms,member_count,members_hash,slot)
@@ -618,3 +628,5 @@ test("anonymous HTTP reads use the published projection and renewable ordinal wi
 
 // Serial top-level tests share the reserved cluster role names.
 test("anonymous worker-backed media service", publicMedia);
+test("anonymous mixed feeds and scoped profiles", publicMixed);
+test("mixed discovery restrictions", mixedRestrictions);

@@ -948,31 +948,33 @@ async function applyImmediateNegativePostSuppression(
   post: StagedPostPayload,
 ): Promise<void> {
   const scope = [deploymentId, communityId, post.postId, generation];
-  let hide = isNegativePost(post);
-  if (post.kind === "song") {
-    const { rows: [current] } = await client.query<OverlayEdition & {
-      catalog_state: StagedPostPayload["catalogState"];
-      activities_json: StagedPostPayload["activities"];
-      has_artwork: boolean;
-      artwork_sha256: Hex | null;
-      item_expires_at_ms: string | null;
-    }>(
-      `SELECT chain_revision, manifest_sha256, catalog_state, activities_json,
-              has_artwork, artwork_sha256, item_expires_at_ms
-         FROM community_post_overlays WHERE deployment_id=$1 AND community_id=$2
-          AND post_id=$3 AND bound_generation=$4 AND kind='song' FOR UPDATE`,
-      scope,
-    );
-    if (!current) return;
+  const { rows: [current] } = await client.query<OverlayEdition & {
+    kind: StagedPostPayload["kind"];
+    video_uuid: string | null;
+    catalog_state: StagedPostPayload["catalogState"];
+    activities_json: StagedPostPayload["activities"];
+    has_artwork: boolean;
+    artwork_sha256: Hex | null;
+    item_expires_at_ms: string | null;
+  }>(
+    `SELECT kind, video_uuid, chain_revision, manifest_sha256, catalog_state, activities_json,
+            has_artwork, artwork_sha256, item_expires_at_ms
+       FROM community_post_overlays WHERE deployment_id=$1 AND community_id=$2
+        AND post_id=$3 AND bound_generation=$4 FOR UPDATE`,
+    scope,
+  );
+  if (!current) return;
 
-    // A different edition withdraws approval for the active one. Never
-    // install the incoming edition, digest or a later deadline during staging.
-    const sameEdition = current.chain_revision === post.chainRevision && current.manifest_sha256 === post.manifestSha256;
-    hide ||= !sameEdition;
-    const clear = hide || (current.has_artwork &&
-      (!post.hasArtwork || current.artwork_sha256 !== post.artworkSha256));
-    const shorten = sameEdition && post.expiresAtMs !== null &&
-      (current.item_expires_at_ms === null || post.expiresAtMs < Number(current.item_expires_at_ms));
+  // Only promotion can install a replacement edition or extend a deadline.
+  const sameEdition = current.kind === post.kind && current.chain_revision === post.chainRevision &&
+    current.manifest_sha256 === post.manifestSha256 &&
+    (post.kind !== "video" || (post.videoUuid !== null && current.video_uuid === post.videoUuid));
+  const hide = !sameEdition || isNegativePost(post);
+  const shorten = sameEdition && post.expiresAtMs !== null &&
+    (current.item_expires_at_ms === null || post.expiresAtMs < Number(current.item_expires_at_ms));
+  if (current.kind === "song" || shorten) {
+    const clear = current.kind === "song" && (hide || (current.has_artwork &&
+      (!post.hasArtwork || current.artwork_sha256 !== post.artworkSha256)));
     // A later partial page cannot restore publication or a disabled activity.
     const waiting = sameEdition && current.catalog_state === "published" && post.catalogState === "waiting";
     const active = current.activities_json;
@@ -1104,10 +1106,7 @@ async function applyImmediateDynamicClears(
   communityId: Hex,
   curFeatures: DiscoveryFeatures,
   nextFeatures: DiscoveryFeatures | null,
-  livePostsComplete: boolean,
-  livePostsCount: number,
-  openDrawsComplete: boolean,
-  openDrawsCount: number,
+  page: ValidatedSnapshotResponse | ValidatedDeltaResponse,
 ): Promise<void> {
   let effective = curFeatures;
   if (nextFeatures !== null) {
@@ -1119,25 +1118,36 @@ async function applyImmediateDynamicClears(
       live: curFeatures.live && nextFeatures.live,
       videos: curFeatures.videos && nextFeatures.videos,
     };
-    await client.query(
-      `UPDATE community_discovery_state
-          SET features_json = $3::jsonb
-        WHERE deployment_id = $1 AND community_id = $2`,
-      [deploymentId, communityId, JSON.stringify(effective)],
-    );
   }
-  if (!livePostsComplete || livePostsCount === 0 || !effective.live) {
-    await client.query(
-      `DELETE FROM community_live_cards WHERE deployment_id = $1 AND community_id = $2`,
-      [deploymentId, communityId],
-    );
-  }
-  if (!openDrawsComplete || openDrawsCount === 0 || !effective.rewards || !effective.karaoke) {
-    await client.query(
-      `DELETE FROM community_open_draws WHERE deployment_id = $1 AND community_id = $2`,
-      [deploymentId, communityId],
-    );
-  }
+  // The active grant also bounds author credits and unchanged Live cards.
+  await client.query(
+    `UPDATE community_discovery_state
+        SET features_json = $3::jsonb, grant_expires_at_ms = LEAST(grant_expires_at_ms, $4::bigint)
+      WHERE deployment_id = $1 AND community_id = $2
+        AND (features_json IS DISTINCT FROM $3::jsonb OR grant_expires_at_ms > $4)`,
+    [deploymentId, communityId, JSON.stringify(effective), page.effectiveGrantExpiresAtMs],
+  );
+  // Each version binds the generation, community, post and replay deadlines.
+  // Staging can only retain an exact match, even when the new set is nonempty.
+  const versions = page.livePostsComplete && effective.live ? page.livePosts.map(card => card.liveVersion) : [];
+  await client.query(
+    `DELETE FROM community_live_cards WHERE deployment_id = $1 AND community_id = $2
+        AND NOT (live_version = ANY($3::text[]))`,
+    [deploymentId, communityId, versions],
+  );
+  // An offer that disappears or changes its interval is no longer current,
+  // even when a different draw is still present on this partial page.
+  const draws = page.openDrawsComplete && effective.rewards && effective.karaoke ? page.openDraws : [];
+  await client.query(
+    `DELETE FROM community_open_draws d WHERE deployment_id=$1 AND community_id=$2
+        AND NOT EXISTS (
+          SELECT FROM jsonb_to_recordset($3::jsonb) AS x(
+            "postId" text, "songKey" text, "opensAtMs" bigint, "cutoffAtMs" bigint
+          ) WHERE d.post_id=x."postId" AND d.song_key=x."songKey"
+            AND d.opens_at_ms=x."opensAtMs" AND d.cutoff_at_ms=x."cutoffAtMs"
+        )`,
+    [deploymentId, communityId, JSON.stringify(draws)],
+  );
 }
 
 /**
@@ -1568,9 +1578,30 @@ export async function stageDiscoverySnapshotPage(
       }
     }
 
-    // Apply immediate dynamic-set clears (empty or incomplete Live/openDraws and disabled features)
-    // on fresh matching snapshot pages while keeping positive replacement strictly behind catch-up.
     if (canApplyImmediateNegatives && active !== null) {
+      // Only a complete snapshot at or beyond the active sequence establishes
+      // absence. An omitted backing song must also stop authorizing its videos.
+      if (page.complete && page.baseSeq >= BigInt(active.active_seq)) {
+        await client.query(
+          `WITH omitted AS (
+             UPDATE community_post_overlays o
+                SET visible = FALSE, approved_for_display = FALSE, has_artwork = FALSE,
+                    artwork_sha256 = NULL, updated_at = now()
+              WHERE deployment_id=$1 AND community_id=$2 AND bound_generation=$3
+                AND NOT EXISTS (SELECT FROM staged_local_overlays s
+                                 WHERE s.attempt_id=$4 AND s.post_id=o.post_id)
+              RETURNING post_id, kind, chain_revision, manifest_sha256
+           ), cleared AS (
+             DELETE FROM blob_refs b USING omitted o
+              WHERE b.deployment_id=$1 AND b.community_id=$2 AND b.owner_kind='artwork'
+                AND o.kind='song' AND b.owner_id=o.post_id AND b.owner_rev=o.chain_revision
+                AND COALESCE(to_jsonb(b)->>'picture_manifest', o.manifest_sha256)=o.manifest_sha256
+           )
+           DELETE FROM community_open_draws d USING omitted o
+            WHERE d.deployment_id=$1 AND d.community_id=$2 AND d.bound_generation=$3 AND d.post_id=o.post_id`,
+          [verifiedBinding.deploymentId, verifiedBinding.communityId, page.generation, attemptIdOut],
+        );
+      }
       await applyPictureRemovals(client, verifiedBinding, [], page.communityDisplay);
       await applyImmediateDynamicClears(
         client,
@@ -1578,10 +1609,7 @@ export async function stageDiscoverySnapshotPage(
         verifiedBinding.communityId,
         active.features_json,
         page.features,
-        page.livePostsComplete,
-        page.livePosts.length,
-        page.openDrawsComplete,
-        page.openDraws.length,
+        page,
       );
     }
 
@@ -2143,10 +2171,7 @@ export async function stageDiscoveryDeltaPage(
           binding.communityId,
           active.features_json,
           featuresRestricted ? curFeatures : null,
-          page.livePostsComplete,
-          page.livePosts.length,
-          page.openDrawsComplete,
-          page.openDraws.length,
+          page,
         );
       }
 
