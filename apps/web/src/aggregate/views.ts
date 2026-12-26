@@ -1,4 +1,4 @@
-import type { Credit, FeedItem, Live, Video } from "../../../../packages/public-api/contract.ts";
+import type { Credit, FeedItem, Live, Song, Video } from "../../../../packages/public-api/contract.ts";
 import { art, button, el, icon, link, playIcon, poster, record } from "./elements.ts";
 import {
   artist, authorPath, communityPath, draw, edition, feedPath, itemPath, songPath, title, track,
@@ -8,6 +8,7 @@ import {
 export interface Controls {
   play: (item: Track) => void;
   watch: (item: Video) => void;
+  practice: (song: Song) => void;
   open: (action: Action) => void;
   move: (next: boolean) => void;
   previous: boolean;
@@ -162,6 +163,20 @@ function communityView(c: Community, time: number, controls: Controls) {
   return view;
 }
 
+const practiceLabel = "Lottery · Testnet practice";
+const closingDate = new Intl.DateTimeFormat("en", {
+  month: "short", day: "numeric", year: "numeric", hour: "numeric",
+  minute: "2-digit", second: "2-digit", timeZoneName: "short",
+});
+
+function practiceClosing(song: Song, time: number, controls: Controls) {
+  const offer = draw(song, time);
+  if (!offer || offer.cutoffAtMs > 8.64e15 || controls.checking) return null;
+  const closing = el("time", "", "Closes " + closingDate.format(offer.cutoffAtMs));
+  closing.dateTime = new Date(offer.cutoffAtMs).toISOString();
+  return closing;
+}
+
 function songView(item: Track, c: Community, lyrics: string | null, time: number, controls: Controls) {
   const song = item.song;
   const view = el("article", "song-view");
@@ -184,16 +199,10 @@ function songView(item: Track, c: Community, lyrics: string | null, time: number
   if (song.studyUrl) actions.append(outbound("study", "Study", controls));
   if (song.danceUrl) actions.append(outbound("dance", "Dance", controls));
   box.append(actions);
-  const offer = draw(song, time);
-  if (offer && offer.cutoffAtMs <= 8.64e15 && !controls.checking) {
-    const lottery = outbound("lottery", "Lottery · Testnet practice", controls);
+  const closing = practiceClosing(song, time, controls);
+  if (closing) {
+    const lottery = outbound("lottery", practiceLabel, controls);
     lottery.classList.add("lottery");
-    const close = new Date(offer.cutoffAtMs);
-    const closing = el("time", "", "Closes " + close.toLocaleString("en", {
-      month: "short", day: "numeric", year: "numeric", hour: "numeric",
-      minute: "2-digit", second: "2-digit", timeZoneName: "short",
-    }));
-    closing.dateTime = close.toISOString();
     box.append(lottery, closing);
   }
   view.append(box);
@@ -292,6 +301,17 @@ function feedCard(page: LibraryList, item: FeedItem, c: Community, time: number,
     else sleeve.append(el("span", "unavailable", "Audio unavailable"));
     card.append(sleeve);
     meta.append(item.catalogState === "waiting" ? "Song · Listen only" : "Song");
+    const closing = practiceClosing(item, time, controls);
+    if (closing && c.display && c.canonicalOrigin && c.httpsVerified && c.proofs.web2 && c.discoveryFresh) {
+      footer.classList.add("feed-offer");
+      footer.dataset.testid = "feed-offer";
+      const host = new URL(c.canonicalOrigin).host;
+      const lottery = button("action lottery", practiceLabel, () => controls.practice(item), "feed-lottery");
+      lottery.dataset.key = "practice-" + edition(item);
+      lottery.setAttribute("aria-description", [label, c.display.name, host, closing.textContent].join(" · "));
+      lottery.append(icon("away"));
+      footer.append(el("bdi", "host", host), lottery, closing);
+    }
   } else {
     credit = page.authors.find(a => a.communityId === item.communityId && a.authorId === item.authorId);
     if (item.kind === "video") {

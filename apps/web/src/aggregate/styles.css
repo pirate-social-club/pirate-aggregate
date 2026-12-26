@@ -174,6 +174,12 @@ h2 { font-size: 1.4rem; line-height: 1.25; letter-spacing: -.035em }
 .attribution { margin-top: auto; flex-wrap: nowrap }
 .attribution .source { min-width: 0 }
 .attribution .backing, .handoff { flex: none; font-size: .8rem; font-weight: 550 }
+.feed-offer { flex-direction: column; align-items: stretch; gap: 0; overflow-wrap: anywhere }
+.feed-offer .source .clip { white-space: normal }
+.feed-offer .host { margin: 0 0 12px; margin-inline-start: 35px; font-size: .83rem }
+.feed-offer .lottery { position: relative; z-index: 2; margin: 0; padding-inline: 12px }
+.feed-offer .lottery:not(:hover) { background: #ffede2 }
+.feed-offer time { margin-block: 8px 4px; color: var(--muted); font-size: .83rem; text-align: center }
 .handoff { color: var(--muted) }
 .backing { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; font-weight: 650 }
 .backing .icon { width: 1.12em }

@@ -3,6 +3,7 @@ import test from "node:test";
 import { chromium, type Page } from "playwright";
 import { backingChange } from "./fixtures/feed-edition.ts";
 import { anonymousLive, renewedTitle, titleFromSong, titleFromVideo } from "./fixtures/feed-labels.ts";
+import { checkLottery } from "./fixtures/feed-lottery.ts";
 import { profileRefresh } from "./fixtures/feed-profile.ts";
 import { profileWithdrawal } from "./fixtures/feed-races.ts";
 import { base, browse, credit, filters, playClip, profile, readFeed, released, scope } from "./fixtures/feed-journey.ts";
@@ -318,6 +319,7 @@ test("For You in the built anonymous site", { timeout: 180_000 }, async t => {
         page => titleFromVideo(page, site), { playback: true });
       await scenario("an updated community keeps the profile window and its Previous cursor",
         page => profileRefresh(page, site), { playback: true, paginate: true });
+      await checkLottery(site, scenario);
       await scenario("a video-only page can disprove the edition playing in the audio bar",
         page => backingChange(page, site), { playback: true });
     }, "feed");

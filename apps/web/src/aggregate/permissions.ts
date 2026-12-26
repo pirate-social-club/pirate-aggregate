@@ -41,8 +41,8 @@ export function communitiesOf(page: Page): Community[] {
 }
 
 export function canConfirm(before: Page, after: Page, sent: number, lottery: boolean) {
-  const a = communitiesOf(before)[0];
   const b = communitiesOf(after)[0];
+  const a = communitiesOf(before).find(c => c.communityId === b?.communityId);
   if (!a || !b) return false;
   if ("authors" in after && "items" in after && after.profile) {
     if (!("authors" in before && "items" in before && before.profile) ||

@@ -1,4 +1,4 @@
-import type { FeedItem } from "../../../../packages/public-api/contract.ts";
+import type { FeedItem, Song } from "../../../../packages/public-api/contract.ts";
 import { button, el, icon, link } from "./elements.ts";
 import {
   communityPath, edition, isList, listsSong, livePath, nextDeadline, pageDeadline, Renewal, route, samePost, songPath, target, track,
@@ -11,7 +11,7 @@ import { inlinePlayer } from "./inline.ts";
 import { WindowMembership } from "./window-membership.ts";
 import { makePlayer } from "./player.ts";
 import { view } from "./views.ts";
-import { ApiError, ExpiredRead, now, reportUrl, suspend, type Options } from "./transport.ts";
+import { ApiError, ExpiredRead, now, post, reportUrl, suspend, type Options } from "./transport.ts";
 
 const header = el("header", "masthead");
 const brand = link("#/feed", "brand", "Pirate");
@@ -39,6 +39,8 @@ let hash = "";
 let page: Page | undefined;
 let request: AbortController | undefined;
 let pending: Action | undefined;
+let readFinished = Promise.resolve();
+let cardCheck: AbortController | undefined;
 const vetoed = new WeakSet<AbortController>();
 let previous: string[] = [];
 const renewal = new Renewal();
@@ -63,6 +65,8 @@ function unchanged(before: Page, after: Page, action: Action, time: number) {
 }
 
 function cancelRead() {
+  cardCheck?.abort();
+  cardCheck = undefined;
   request?.abort();
   request = undefined;
   pending = undefined;
@@ -246,7 +250,7 @@ function clearForRenewal(time: number) {
     if (time >= list.snapshotExpiresAtMs) {
       previous = [];
       membership.leave(player.current());
-    } else if (!request) {
+    } else if (!request || request === cardCheck) {
       deferredWindow = { cursor: list.pageCursor, snapshotExpiresAtMs: list.snapshotExpiresAtMs };
     }
   }
@@ -277,6 +281,10 @@ function paint(time: number) {
       paint(t);
       if (page === source) clips.watch(item, t);
     },
+    practice: song => {
+      const t = clock();
+      if (t !== null && page === source) void practice(source, song, t);
+    },
     open: action => {
       const t = clock();
       if (t !== null && page === source && !pending && target(source, action, t)) void load(action);
@@ -289,7 +297,7 @@ function paint(time: number) {
       if (next) previous.push(source.pageCursor);
       void load(undefined, cursor);
     },
-    checking: !!pending,
+    checking: !!pending || !!cardCheck,
   });
   clips.paint(content, page, time);
   player.syncButtons();
@@ -349,6 +357,110 @@ function handoff(url: string) {
   anchor.click();
 }
 
+// A card click retains the exact window and the offer the visitor saw.
+// A list or player answer can veto it. Only a fresh post can authorize it.
+async function practice(source: Page, song: Song, time: number) {
+  if (!("items" in source) || !song.openDraw || pending || cardCheck) return;
+  const pin = edition(song);
+  const shown = target(source, "lottery", time, pin);
+  if (!shown) return;
+  const { pageCursor, snapshotExpiresAtMs } = source;
+  const { key: approved } = shown;
+  const end = Math.min(pageDeadline(source), song.openDraw.deadlineMs, song.openDraw.cutoffAtMs);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const scope = song.communityId;
+  cardCheck = controller;
+  notice.textContent = "";
+  paint(time);
+  let sent = checkpoint();
+  let refresh = false;
+  let leaving = false;
+  function eligible(value: Page | undefined, at: number) {
+    return value && "items" in value && value.pageCursor === pageCursor &&
+      value.snapshotExpiresAtMs === snapshotExpiresAtMs && at < end &&
+      !vetoed.has(controller) && target(value, "lottery", at, pin)?.key === approved;
+  }
+  try {
+    // Do not cancel a renewal that may already have observed a withdrawal.
+    if (request) await readFinished;
+    if (signal.aborted || request) return;
+    request = controller;
+    pending = "lottery";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const checks = player.pendingChecks(scope);
+      if (checks.length) await Promise.all(checks);
+      const at = clock();
+      if (signal.aborted || at === null || !eligible(page, at)) return;
+      const completed = player.completedChecks(scope);
+      const playing = player.current();
+      const minimum = playing && songPath(playing.song) === songPath(song) ? Math.max(floor, playing.evaluated) : floor;
+      sent = checkpoint();
+      const result = await post(scope, song.postId, { signal, minEvaluatedAtMs: minimum });
+      const now = clock();
+      if (signal.aborted || now === null || !page) return;
+      if (readExpired(result, now, sent)) {
+        applyLoss({ evidence: result, upper: now, sent }, now);
+        refresh = true;
+        return;
+      }
+      const confirmed = target(result, "lottery", now)?.key === shown.key;
+      observe(result, sent);
+      player.limit(now, result.snapshot.deadlineMs);
+      const valid = restrict(result, now, sent);
+      const visible = restrict(page, now);
+      if (!visible && actionScope(page)) {
+        clearForRenewal(now);
+        refresh = true;
+        return;
+      }
+      if (valid) reconcilePlayer(result, now);
+      paint(now);
+      renewal.schedule(now, expiry, true);
+      const click = clock();
+      if (signal.aborted || click === null || !page) return;
+      if (!confirmed || !valid || !visible || !eligible(page, click) ||
+          target(result, "lottery", click)?.key !== shown.key ||
+          !canConfirm(page, result, sent, true)) {
+        refresh = true;
+        return;
+      }
+      if (player.pendingChecks(scope).length || completed !== player.completedChecks(scope)) continue;
+      leaving = true;
+      handoff(shown.url);
+      return;
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    const at = clock();
+    if (signal.aborted || at === null) return;
+    if (error instanceof ExpiredRead) {
+      applyLoss({ evidence: error.evidence, upper: error.upper, sent }, at);
+    } else if (error instanceof ApiError && error.status === 404) {
+      const playing = player.current();
+      if (playing && songPath(playing.song) === songPath(song)) player.stop();
+      clearForRenewal(at);
+    } else if (!(error instanceof ApiError) || !error.status || error.status === 503) {
+      return unavailable();
+    }
+    refresh = true;
+  } finally {
+    if (controller === cardCheck) {
+      cardCheck = undefined;
+      if (request === controller) {
+        request = undefined;
+        pending = undefined;
+      }
+      const at = clock();
+      if (at !== null && !leaving && !signal.aborted) {
+        notice.textContent = "The offer or destination changed. Check the details before continuing.";
+        paint(at);
+        if ((refresh || !page) && !request) void load();
+      }
+    }
+  }
+}
+
 function deferRead(action: boolean, options?: Options) {
   pending = undefined;
   if (!page) {
@@ -385,7 +497,10 @@ function refreshConflict(retry: Retry, time: number, options: Options) {
 async function load(action?: Action, cursor?: string, retry: Retry = {}): Promise<void> {
   const read = route(hash);
   if (!active || !read || hash !== location.hash) return;
-  request?.abort();
+  if (cursor) cancelRead();
+  else request?.abort();
+  const done = Promise.withResolvers<void>();
+  readFinished = done.promise;
   const controller = new AbortController();
   request = controller;
   const sent = checkpoint();
@@ -529,6 +644,7 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     status(code === 404 ? "This page is no longer available." : code === 429 ?
       "The library is busy. Try again shortly." : "Couldn’t load this page. Check your connection and retry.", true);
   } finally {
+    done.resolve();
     if (controller === request) {
       request = undefined;
       pending = undefined;

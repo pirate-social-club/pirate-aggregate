@@ -107,7 +107,7 @@ export function draw(song: Song, time: number) {
 
 // Readers checked the URLs. Compare the visible identity and destination
 // across click-time reads without binding the action to a renewable deadline.
-export function target(page: Page, action: Action, time: number) {
+export function target(page: Page, action: Action, time: number, pin?: string) {
   if (time >= pageDeadline(page)) return null;
   function destination(c: Community, url: string | null, ...identity: unknown[]) {
     if (!url || time >= c.deadlineMs || !c.httpsVerified || !c.discoveryFresh || !c.canonicalOrigin) return null;
@@ -117,13 +117,15 @@ export function target(page: Page, action: Action, time: number) {
     if ("items" in page || action !== "community") return null;
     return destination(page.item, page.item.communityUrl);
   }
-  if ("items" in page) {
+  if ("items" in page && !pin) {
     const a = page.profile;
     if (action !== "author" || !a) return null;
     const c = page.communities.find(c => c.communityId === a.communityId);
     return c ? destination(c, a.authorUrl, authorPath(a), a.displayName, a.bio) : null;
   }
-  const item = page.item;
+  const item = "items" in page ? page.items.find(row =>
+    action === "lottery" && row.kind === "song" && edition(row) === pin) : page.item;
+  if (!item || time >= item.deadlineMs) return null;
   const c = page.communities.find(c => c.communityId === item.communityId);
   if (!c) return null;
   const credit = page.authors.find(a => a.communityId === item.communityId && a.authorId === item.authorId &&
