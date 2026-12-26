@@ -5,6 +5,7 @@ import {
   insist,
   LIVE_SLUG_RE,
   liveVersionOf,
+  MAX_UINT64,
   normalizePublicReportUrl,
   parseStrictJson,
   requireBytes32,
@@ -16,8 +17,29 @@ import {
   requireUint64String,
   requireUuidV4,
   songKeyOf,
+  UINT64_DECIMAL_RE,
   videoPostIdOf,
 } from "./identity.ts";
+
+/**
+ * Thrown when HTTP 200 discovery binding or generation validation fails (either mismatch
+ * or malformed field/type), preserving the exact AggregateError code while signaling that
+ * the caller must immediately invalidate any active grant under the responseVersion guard.
+ */
+export class DiscoveryBindingError extends AggregateError {
+  constructor(code: string, message: string, status = 400) {
+    super(code, message, status);
+    this.name = "DiscoveryBindingError";
+  }
+}
+
+function asDiscoveryBindingError(error: unknown, fallbackCode: string): never {
+  if (error instanceof DiscoveryBindingError) throw error;
+  if (error instanceof AggregateError) {
+    throw new DiscoveryBindingError(error.code, error.message, error.status);
+  }
+  throw new DiscoveryBindingError(fallbackCode, error instanceof Error ? error.message : fallbackCode);
+}
 
 export const MAX_DISCOVERY_BYTES = 1024 * 1024;
 export const MAX_GRANT_SPAN_MS = 30_000;
@@ -656,10 +678,19 @@ export function validateDiscoveryResponse(
       ],
       "discovery snapshot",
     );
-    validateBinding(o.binding, ctx.expectedBinding);
-    const generation = requireUuidV4(o.generation, "generation");
-    if (ctx.expectedGeneration !== undefined) {
-      insist(generation === ctx.expectedGeneration, "generation_mismatch");
+    try {
+      validateBinding(o.binding, ctx.expectedBinding);
+    } catch (error) {
+      asDiscoveryBindingError(error, "binding_malformed");
+    }
+    let generation: string;
+    try {
+      generation = requireUuidV4(o.generation, "generation");
+      if (ctx.expectedGeneration !== undefined) {
+        insist(generation === ctx.expectedGeneration, "generation_mismatch");
+      }
+    } catch (error) {
+      asDiscoveryBindingError(error, "generation_malformed");
     }
     insist(typeof o.snapshotId === "string" && o.snapshotId.length > 0 && o.snapshotId.length <= 128, "invalid_snapshot_id");
     if (ctx.expectedSnapshotId !== undefined) {
@@ -751,6 +782,45 @@ export function validateDiscoveryResponse(
   }
 
   if (rec.mode === "delta") {
+    // Reject stale same-generation replies BEFORE checking missing/malformed binding or
+    // generation so an older reply arriving after a newer success never triggers spurious
+    // grant invalidation (PR2-R2 #10, PR2-R3 #8).
+    if (
+      ctx.previousResponseVersion !== undefined &&
+      ctx.expectedGeneration !== undefined &&
+      rec.generation === ctx.expectedGeneration &&
+      typeof rec.responseVersion === "string" &&
+      UINT64_DECIMAL_RE.test(rec.responseVersion)
+    ) {
+      const rv = BigInt(rec.responseVersion);
+      if (rv <= MAX_UINT64 && rv <= ctx.previousResponseVersion) {
+        throw new AggregateError("stale_response_version", "Stale delta responseVersion");
+      }
+    }
+    // Check top-level presence and validity of binding and generation BEFORE requireExactKeys
+    // so an HTTP 200 delta omitting top-level binding or generation classifies as
+    // DiscoveryBindingError and immediately revokes the active grant, while unrelated
+    // missing payload keys still fail through the generic path (PR2-R3 #8, Neon-R3 #6).
+    if (!Object.prototype.hasOwnProperty.call(rec, "binding")) {
+      throw new DiscoveryBindingError("binding_malformed", "Discovery delta response is missing binding");
+    }
+    try {
+      validateBinding(rec.binding, ctx.expectedBinding);
+    } catch (error) {
+      asDiscoveryBindingError(error, "binding_malformed");
+    }
+    if (!Object.prototype.hasOwnProperty.call(rec, "generation")) {
+      throw new DiscoveryBindingError("generation_malformed", "Discovery delta response is missing generation");
+    }
+    let generation: string;
+    try {
+      generation = requireUuidV4(rec.generation, "generation");
+      if (ctx.expectedGeneration !== undefined) {
+        insist(generation === ctx.expectedGeneration, "generation_mismatch");
+      }
+    } catch (error) {
+      asDiscoveryBindingError(error, "generation_malformed");
+    }
     const o = requireExactKeys(
       rec,
       [
@@ -776,11 +846,6 @@ export function validateDiscoveryResponse(
       ],
       "discovery delta",
     );
-    validateBinding(o.binding, ctx.expectedBinding);
-    const generation = requireUuidV4(o.generation, "generation");
-    if (ctx.expectedGeneration !== undefined) {
-      insist(generation === ctx.expectedGeneration, "generation_mismatch");
-    }
     const since = requireUint64String(o.since, "since");
     if (ctx.expectedSince !== undefined) {
       insist(since === ctx.expectedSince, "delta_since_mismatch");

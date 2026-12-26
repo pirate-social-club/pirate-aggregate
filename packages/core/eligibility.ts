@@ -4,7 +4,7 @@ import {
   MAX_PRODUCTION_WATCHER_STALE_SECONDS,
 } from "./deployments.ts";
 import type { DiscoveryFeatures } from "./discovery.ts";
-import { insist, requireCanonicalHttpsOrigin, songKeyOf, videoPostIdOf } from "./identity.ts";
+import { insist, requireBytes32, requireCanonicalHttpsOrigin, songKeyOf, videoPostIdOf } from "./identity.ts";
 
 export const MAX_WEB2_PROOF_AGE_SEC = 30 * 86_400;
 export const MAX_HNS_PROOF_AGE_SEC = 86_400;
@@ -667,6 +667,7 @@ export function buildSongUrl(
   decision: PostVisibilityDecision,
   nowMs: number,
 ): string | null {
+  requireBytes32(postId, "postId");
   if (
     !ctx.httpsVerified ||
     !decision.visible ||
@@ -746,6 +747,7 @@ export function buildAuthorUrl(
   decision: AuthorVisibilityDecision,
   nowMs: number,
 ): string | null {
+  requireBytes32(authorId, "authorId");
   if (
     !ctx.httpsVerified ||
     !decision.visible ||
@@ -828,6 +830,7 @@ export function buildPracticeUrls(
   readonly studyUrl: string | null;
   readonly danceUrl: string | null;
 } {
+  requireBytes32(input.postId, "postId");
   if (
     !ctx.httpsVerified ||
     !input.songDecision.visible ||
