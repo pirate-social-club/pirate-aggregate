@@ -63,7 +63,7 @@ function cancelRead() {
 function unavailable() {
   cancelRead();
   membership.leave();
-  player.stop();
+  player.reset();
   suspend();
   clearPage();
   status("Couldn’t refresh the library. Check your connection and retry.", true);
@@ -102,8 +102,9 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
     const affected = global || samePost(hash, song) || listsSong(hash, song) ||
       (page && communitiesOf(page).some(c => c.communityId === song.communityId));
     if (affected && request) vetoed.add(request);
+    const refresh = affected && page && !request;
     applyLoss(result, time);
-    if (affected && !request && route(hash)) renewal.defer(true);
+    if (refresh && !request && route(hash)) renewal.defer(true);
     return;
   }
   const detail = typeof result === "number" ? undefined : result;
@@ -142,10 +143,11 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
     }
     if (detail.snapshot.evaluatedAtMs < floor && !revoked) return;
     if (revoked && (!page || replaced || detail.snapshot.evaluatedAtMs < floor)) {
-      cancelRead();
+      if (request) vetoed.add(request);
       clearPage();
       floor = Math.max(floor, detail.snapshot.evaluatedAtMs);
-      void load();
+      if (request) status("Checking song availability…");
+      else void load();
       return;
     }
     // A successful player read must not cancel a detail read that could reveal
@@ -155,8 +157,7 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
       return;
     }
     if (!restrict(detail, time)) return;
-    if (revoked) cancelRead();
-    else if (request && pending && !unchanged(page, detail, pending, time)) vetoed.add(request);
+    if (request && pending && (revoked || !unchanged(page, detail, pending, time))) vetoed.add(request);
     accept(detail, time);
     return;
   }
@@ -362,19 +363,18 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}) {
       return refreshConflict(retry, time, options);
     }
     reconcilePlayer(result, time);
-    // A concurrent player check may return a withdrawal after this click read.
-    // Wait for that one check, without chaining more requests or retrying an action.
-    const current = player.current();
-    const overlap = action && before && "item" in before && current &&
-      before.item.communityId === current.song.communityId &&
-      unchanged(before, result, action, time) && canConfirm(before, result, sent, action === "lottery") && player.checking();
-    if (overlap) {
+    // Audio may already have stopped on this response. Its outstanding
+    // permission check can still withdraw the whole song.
+    const overlap = action && before && "item" in before &&
+      unchanged(before, result, action, time) && canConfirm(before, result, sent, action === "lottery")
+      ? player.pendingChecks(before.item.communityId) : [];
+    if (overlap.length) {
       // Apply shorter deadlines and lost credits while waiting for the other read.
       if (page) {
         if (!restrict(page, time)) return refreshConflict(retry, time, options);
         paint(time);
       }
-      await overlap;
+      await Promise.all(overlap);
       time = clock();
       if (controller.signal.aborted || time === null) return;
       if (readExpired(result, time, sent)) return lost(time, { evidence: result, upper: time });
@@ -402,7 +402,8 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}) {
       if (controller.signal.aborted || atClick === null || page !== result) return;
       if (readExpired(result, atClick, sent)) return lost(atClick, { evidence: result, upper: atClick });
       const url = unchanged(before, result, action, atClick);
-      if (url && !vetoed.has(controller) && canConfirm(before, result, sent, action === "lottery")) handoff(url);
+      if (url && "item" in before && !player.pendingChecks(before.item.communityId).length &&
+          !vetoed.has(controller) && canConfirm(before, result, sent, action === "lottery")) handoff(url);
       else notice.textContent = "The destination or availability changed. Check the details before continuing.";
     }
   } catch (error) {
@@ -446,7 +447,7 @@ function pause() {
   window.clearTimeout(timer);
   suspend();
   cancelRead();
-  player.stop();
+  player.reset();
   clearPage();
   status(navigator.onLine ? "Listening paused." : "You’re offline.", true);
 }

@@ -42,7 +42,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
   let audio: HTMLAudioElement | undefined;
   let request: AbortController | undefined;
   let capped: AbortController | undefined;
-  let inFlight: Promise<void> | undefined;
+  const checks = new Map<AbortController, { communityId: string; done: Promise<void> }>();
   const renewal = new Renewal();
   let expiry = Infinity;
   let attempt = 0;
@@ -94,8 +94,9 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     syncButtons();
   }
 
+  // Stopping audio does not cancel a permission check. It may still report a
+  // withdrawal to the visible page or veto a click in the same community.
   function stop(reason = "") {
-    request?.abort();
     request = undefined;
     capped = undefined;
     renewal.reset();
@@ -123,6 +124,16 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     bar.classList.toggle("stopped", !!reason);
     message.textContent = reason;
     if (reason) label.append(message);
+  }
+
+  function reset() {
+    for (const controller of checks.keys()) controller.abort();
+    checks.clear();
+    stop();
+  }
+
+  function pendingChecks(communityId: string) {
+    return Array.from(checks.values()).filter(check => check.communityId === communityId).map(check => check.done);
   }
 
   function limit(time: number, until = Infinity) {
@@ -185,17 +196,21 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     position();
     media.src = origin + item.song.mediaUrl;
     void toggleAudio();
-    if (current && !request) inFlight = renew(current);
+    if (current && !request) check(current);
   }
 
-  async function renew(previous: Track) {
+  function check(item: Track) {
     const controller = new AbortController();
     request = controller;
+    checks.set(controller, { communityId: item.song.communityId, done: renew(item, controller) });
+  }
+
+  async function renew(previous: Track, controller: AbortController) {
     const { communityId, postId } = previous.song;
     const sent = checkpoint();
     function lost(time: number, { evidence, upper }: Omit<Loss, "sent">) {
       changed(previous, time, { evidence, upper, sent });
-      if (current && !controller.signal.aborted) renewal.defer(true);
+      if (current && request === controller) renewal.defer(true);
     }
     try {
       const detail = await post(communityId, postId, {
@@ -203,9 +218,12 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
       });
       if (controller.signal.aborted) return;
       const time = clock();
-      if (time === null) return;
+      if (time === null || controller.signal.aborted) return;
       if (detail.item.kind !== "song") throw new ApiError(404);
-      if (readExpired(detail, time, sent)) return lost(time, { evidence: detail, upper: time });
+      // A result for a stopped or replaced player can only restrict data.
+      if (request !== controller || readExpired(detail, time, sent)) {
+        return lost(time, { evidence: detail, upper: time });
+      }
       observe(detail, sent);
       if (!restrict(detail, time, sent, true)) return lost(time, { evidence: detail, upper: time });
       const revoked = !detail.item.mediaUrl || edition(previous.song) !== edition(detail.item) ||
@@ -226,14 +244,17 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     } catch (error) {
       if (controller.signal.aborted) return;
       const time = clock();
-      if (time !== null) {
+      if (time !== null && !controller.signal.aborted) {
         if (error instanceof ExpiredRead) return lost(time, error);
-        stop("Playback stopped. Try the song again.");
+        if (request === controller || (current?.song.communityId === communityId && current.song.postId === postId)) {
+          stop("Playback stopped. Try the song again.");
+        }
         changed(previous, time, error instanceof ApiError ? error.status : 0);
       }
     } finally {
+      checks.delete(controller);
       if (request === controller) request = undefined;
-      clock();
+      if (!controller.signal.aborted) clock();
     }
   }
 
@@ -251,10 +272,9 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
       expiry = trackDeadline(current, time);
       if (!request) renewal.defer();
     }
-    if (!request && renewal.due(time, expiry)) inFlight = renew(current);
+    if (!request && renewal.due(time, expiry)) check(current);
     return Math.min(expiry, request ? Infinity : renewal.wake(time));
   }
 
-  return { bar, play, stop, tick, syncButtons, adopt, limit, current: () => current,
-    checking: () => request ? inFlight : undefined };
+  return { bar, play, stop, reset, tick, syncButtons, adopt, limit, pendingChecks, current: () => current };
 }

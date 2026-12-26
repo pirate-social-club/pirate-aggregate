@@ -13,6 +13,7 @@ import { checkRaces } from "./fixtures/web-races.ts";
 import { checkScope } from "./fixtures/web-scope.ts";
 import { checkExpiry } from "./fixtures/web-expiry.ts";
 import { checkWindows } from "./fixtures/web-windows.ts";
+import { checkSuppression } from "./fixtures/web-suppression.ts";
 
 const base = "/v1/" + deploymentId;
 const detail = base + "/posts/" + north + "/" + post;
@@ -250,6 +251,7 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
       await checkScope(site, scenario);
       await checkExpiry(site, scenario);
       await checkWindows(site, scenario);
+      await checkSuppression(site, scenario);
 
       async function enter(page: Page) {
         await page.goto(web + "/?from=library#/songs");
