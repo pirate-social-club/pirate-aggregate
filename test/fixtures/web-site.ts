@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -87,6 +88,8 @@ export async function withSite(browser: Browser, clock: () => number, run: (site
       // the real loopback listener before the first navigation.
       const web = "https://aggregate.invalid";
       await buildWeb({ origin: web, reportUrl: null, outdir });
+      assert.throws(() => createReadService({ ...config, aggregateOrigin: "https://other.invalid", webRoot: outdir }),
+        /Build and aggregate origins must agree/);
       const site = createReadService({ ...config, aggregateOrigin: web, webRoot: outdir });
       try {
         await run({ pool, api: await listen(site.server), web });

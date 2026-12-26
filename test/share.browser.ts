@@ -14,13 +14,18 @@ import { browserJson, observeJson, withSite, type Site } from "./fixtures/web-si
 const screens = { desktop: { width: 1440, height: 960 }, phone: { width: 390, height: 844 } };
 type Size = keyof typeof screens;
 type Kind = "community" | "song" | "video";
+const mirror = "https://mirror.invalid";
 const song = scope + "/p/" + post;
 const songApi = base + "/posts/" + north + "/" + post;
 const request = { deploymentId, communityId: north, nowMs: start };
 const preview = 'meta[property^="og:"], link[rel="canonical"], [data-initial-route]';
 
+// A same-document navigation can discard a body from Chromium's network
+// inspector. Save the exact bytes the isolated router hands to the browser.
+const documents = new WeakMap<Page, string>();
+
 async function isolated(browser: Browser, site: Site, size: Size, run: (page: Page) => Promise<void>,
-  afterHtml?: () => Promise<void>) {
+  afterHtml?: () => Promise<void>, mirrorEntry = false) {
   const { web, api } = site;
   assert.equal(web, "https://aggregate.invalid");
   assert.match(api, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/);
@@ -31,6 +36,7 @@ async function isolated(browser: Browser, site: Site, size: Size, run: (page: Pa
   try {
     context.setDefaultTimeout(10_000);
     const page = await context.newPage();
+    await page.addInitScript(() => Object.defineProperty(window, "entryLength", { value: history.length }));
     await installClock(page);
     await observeJson(page, web);
     const errors: Error[] = [];
@@ -40,7 +46,11 @@ async function isolated(browser: Browser, site: Site, size: Size, run: (page: Pa
       const req = route.request();
       const url = new URL(req.url());
       const headers = await req.allHeaders();
-      if (url.origin !== web || url.username || url.password || req.method() !== "GET" ||
+      // The mirror can serve only the three static files. All data still
+      // comes from the configured aggregate, including the artwork.
+      const staticFile = mirrorEntry && url.origin === mirror &&
+        ["/index.html", "/styles.css", "/app.js"].includes(url.pathname);
+      if ((!staticFile && url.origin !== web) || url.username || url.password || req.method() !== "GET" ||
           headers.cookie || headers.authorization || headers.referer) {
         blocked++;
         return route.abort();
@@ -53,6 +63,7 @@ async function isolated(browser: Browser, site: Site, size: Size, run: (page: Pa
       }
       const response = await route.fetch({ url: api + url.pathname + url.search, maxRedirects: 0 });
       assert.equal(response.headers()["set-cookie"], undefined);
+      if (req.isNavigationRequest()) documents.set(page, await response.text());
       await route.fulfill({ response });
     });
     await run(page);
@@ -62,7 +73,13 @@ async function isolated(browser: Browser, site: Site, size: Size, run: (page: Pa
     assert.equal(context.pages().length, 1);
     assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
   } finally {
-    await context.close();
+    // A renewal can leave a reauthorized picture in flight. Finish its
+    // real HTTP read before closing the context, even on assertion failure.
+    try {
+      await context.unrouteAll({ behavior: "wait" });
+    } finally {
+      await context.close();
+    }
   }
 }
 
@@ -82,6 +99,8 @@ async function open(page: Page, web: string, path: string, detail: string, suffi
   assert.match(script.headers()["content-type"], /^text\/javascript/);
   assert.match(style.headers()["content-type"], /^text\/css/);
   // Parse the server response separately from the already running application.
+  const documentText = documents.get(page);
+  assert.ok(documentText);
   const tags = await page.evaluate(source => {
     const doc = new DOMParser().parseFromString(source, "text/html");
     const og = (key: string) => doc.querySelector('meta[property="og:' + key + '"]')?.getAttribute("content");
@@ -91,13 +110,14 @@ async function open(page: Page, web: string, path: string, detail: string, suffi
       route: doc.querySelector("[data-initial-route]")?.getAttribute("data-initial-route"),
       assets: !!doc.querySelector('script[src="/app.js"]') && !!doc.querySelector('link[href="/styles.css"]'),
     };
-  }, await html.text());
+  }, documentText);
   assert.ok(tags.assets && tags.title?.trim());
   assert.equal(tags.url, canonical);
   assert.equal(tags.canonical, canonical);
   assert.equal(await page.locator(preview).count(), 0);
-  // The canonical document must be replaced in the fresh tab's only history entry.
-  assert.equal(await page.evaluate(() => history.length), 1);
+  // The application must replace the entry even if the browser retained
+  // an earlier about:blank document in the tab.
+  assert.ok(await page.evaluate(() => history.length === Reflect.get(window, "entryLength")));
   return { tags, canonical, data: await browserJson(page, response) };
 }
 
@@ -260,7 +280,8 @@ async function withdrawn(page: Page, { web, pool }: Site) {
     assert.ok(hidden && [404, 410].includes(hidden.status()));
     assert.match(hidden.headers()["content-type"], /^text\/html/);
     assert.match(hidden.headers()["cache-control"], /no-store/);
-    const raw = await hidden.text();
+    const raw = documents.get(page);
+    assert.ok(raw);
     assert.match(raw, /<title>[^<]+<\/title>/i);
     for (const value of [post, north, item.manifestSha256, "Backing track", artist, community,
       "data-initial-route", "og:image"]) assert.ok(!raw.includes(value));
@@ -285,6 +306,17 @@ test("Canonical links in the anonymous browser", { timeout: 120_000 }, async t =
           assert.equal(response?.status(), 200);
           await manualCopy(page, site.web + song.slice(1));
         }));
+      await t.test("Mirror fragments share the configured HTTPS page", () =>
+        isolated(browser, site, "phone", async page => {
+          const [response] = await Promise.all([
+            page.waitForResponse(site.web + songApi),
+            page.goto(mirror + "/index.html?from=mirror" + song),
+          ]);
+          assert.equal(response.status(), 200);
+          await manualCopy(page, site.web + song.slice(1));
+          assert.equal(new URL(page.url()).origin, mirror);
+          assert.equal(await page.locator(preview).count(), 0);
+        }, undefined, true));
       await t.test("A clipboard prompt and manual copy field survive matching renewals", () =>
         isolated(browser, site, "desktop", page => keepManualLink(page, site)));
       await t.test("Renewal removes the withdrawn song and its manual link", () =>
