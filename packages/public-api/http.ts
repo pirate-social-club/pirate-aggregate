@@ -72,8 +72,10 @@ async function read(client: PgClient, service: ReadService, request: Route,
   const renewed = "cursor" in request && request.cursor ? await resume(client, request, head) : undefined;
   const filter = "communityId" in request ? request.communityId : undefined;
   const ids = renewed ? [...new Set(renewed.members.map(m => m.community_id))] : filter ? [filter] : undefined;
-  const communities = request.endpoint === "songs" && !renewed
+  const firstSongs = request.endpoint === "songs" && !renewed;
+  const communities = firstSongs && !filter
     ? new Map<string, Community>() : await directory(client, head, ids);
+  if (firstSongs && filter && !communities.has(filter)) throw new Missing();
 
   // A new directory window freezes all eligible IDs. Only its first page
   // needs counts. For renewals the original ordinal slice is already loaded.

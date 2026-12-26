@@ -35,13 +35,33 @@ function matchesPins(d: QueryResultRow) {
     d.directory_abi_sha256 === pins.directory.abiSha256;
 }
 
+const pinFailures = new Set([
+  "deployment_pin_mismatch", "chain_id_mismatch", "genesis_hash_mismatch", "directory_abi_mismatch",
+  "directory_runtime_mismatch", "posts_runtime_mismatch", "posts_directory_mismatch",
+  "directory_code_before_start", "posts_code_before_start", "safe_block_before_deployment",
+  "safe_below_admitted_start",
+]);
+const historyFailures = new Set([
+  "safe_anchor_walk_limit_exceeded", "scan_log_header_mismatch", "duplicate_scanned_log",
+  "reverted_tx_log_rejected", "invalid_log_encoding", "invalid_log_topics", "pruned_4444",
+]);
+const reconciliationFailures = new Set([
+  "safe_head_changed_during_scan", "safe_head_changed_during_publish", "safe_head_changed_during_recovery",
+  "served_head_changed_during_recovery", "onchain_state_reconciliation_failed",
+  "onchain_state_reconciliation_mismatch", "scan_parent_mismatch", "safe_header_not_canonical",
+  "safe_ahead_of_scanned", "backward_publication_rejected", "conflicting_proof_baseline",
+  "scan_batch_header_gap", "scan_batch_parent_mismatch", "scan_batch_start_mismatch",
+  "scan_header_conflict", "scan_log_conflict", "ancestor_header_missing", "ancestor_header_mismatch",
+]);
+
 function reason(stored: string): FreezeReason {
   const code = stored.startsWith(SCANNER_RESUME_PREFIX) ? stored.slice(SCANNER_RESUME_PREFIX.length) : stored;
-  if (code === "directory_code_before_start" || code === "posts_code_before_start") return "pins";
-  if (/^(deployment_pin|chain_id|genesis_hash|directory_abi|directory_runtime|posts_runtime|posts_directory)_mismatch$/.test(code)) return "pins";
-  if (/^(history_|dual_source_|rpc_|receipt_|log_|stale_safe_anchor)/.test(code)) return "history";
-  if (/^(chain_reorg|reorg|recovery|reconciliation|rollback|scan_range|canonical_)/.test(code)) return "reconciliation";
-  if (/^(tip_watcher|watcher|safe_head|stale_head|freshness|clock)/.test(code)) return "freshness";
+  if (pinFailures.has(code)) return "pins";
+  if (historyFailures.has(code) || /^(history_|dual_source_|rpc_|receipt_|log_|stale_safe_anchor)/.test(code)) return "history";
+  // A replacement at the pinned height requires reconciliation even when the head is recent.
+  if (reconciliationFailures.has(code) ||
+      /^(chain_reorg|reorg|recovery|reconciliation|rollback|scan_range|canonical_)/.test(code)) return "reconciliation";
+  if (/^(tip_watcher|watcher|safe_head|stale_head|stale_safe_head|stale_watcher_|freshness|clock)/.test(code)) return "freshness";
   return "other";
 }
 

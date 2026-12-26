@@ -129,7 +129,8 @@ function candidate(r: QueryResultRow, c: Community, head: Authority) {
           opensAtMs, cutoffAtMs, deadlineMs: drawDecision.deadlineMs, rewardPillUrl } : null,
   };
   // Validate a single card before it can contribute to any count or reference.
-  const provisional = item.openDraw ? { ...c, openDrawCount: 1, countDeadlineMs: drawDecision.deadlineMs } : c;
+  const provisional = { ...c, openDrawCount: item.openDraw ? 1 : 0,
+    countDeadlineMs: item.openDraw?.deadlineMs ?? c.deadlineMs };
   function validate(credit?: Credit) {
     const parsed = parsePost({ ...scope, snapshot, communities: [provisional], authors: credit ? [credit] : [],
       item: { ...item, lyrics: null, authorId: credit?.authorId ?? null } },
