@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright";
-import { deploymentId, parseCommunity, parsePost } from "../../packages/public-api/contract.ts";
-import { author, north, post, second, start } from "./public-projection.ts";
+import { deploymentId, parseCommunity, parsePost, parseSongs } from "../../packages/public-api/contract.ts";
+import { addCatalogRows, author, north, post, second, start } from "./public-projection.ts";
 import { artist, bindHost, community, host, newHost, title } from "./web-catalog.ts";
 import { browserJson, type Site } from "./web-site.ts";
 
@@ -25,7 +25,7 @@ async function play(page: Page, site: Site, id: string) {
 }
 
 // Hold completed reads in the browser. Optionally gate dispatch of a separate
-// player renewal until the new origin is committed. Never replace a response.
+// player check until the fixture changes. Never replace a response.
 async function hold(page: Page, target: string, delayDispatch = false) {
   const state = await page.evaluateHandle(({ target, delayDispatch }) => {
     const send = window.fetch.bind(window);
@@ -182,9 +182,157 @@ async function creditLoss(page: Page, site: Site) {
   }
 }
 
+// Keep the initial post check pending while the audio plays from its list
+// grant. Dispatch it only after the route or click has read the old state.
+async function buffered(page: Page, site: Site, id = post) {
+  const url = site.api + song(id);
+  const gate = await hold(page, url, true);
+  await row(page, id === post ? title : "Night Ferry").getByTestId("play").click();
+  await page.waitForFunction(() => window.playedMedia && !window.playedMedia.paused &&
+    window.playedMedia.currentTime > 0);
+  const audio = await page.evaluateHandle(() => window.playedMedia!);
+  async function dispatch() {
+    const [response] = await Promise.all([page.waitForResponse(url), gate.dispatch()]);
+    return response;
+  }
+  async function update() {
+    const response = await dispatch();
+    const fresh = parsePost(await browserJson(page, response), { ...context, postId: id });
+    await gate.release();
+    return fresh;
+  }
+  return { audio, dispatch, update };
+}
+
+async function closedLottery(page: Page, site: Site) {
+  const { pool, web, api } = site;
+  const cutoff = (value: number) => pool.query(`UPDATE community_open_draws SET cutoff_at_ms=$1
+    WHERE community_id=$2 AND post_id=$3`, [value, north, post]);
+  await page.goto(web);
+  const player = await buffered(page, site, second);
+  await row(page, title).getByTestId("song-detail").click();
+  const lottery = page.getByTestId("lottery");
+  await lottery.waitFor();
+  const check = api + song(post);
+  const click = await hold(page, check);
+  const [old] = await Promise.all([page.waitForResponse(check), lottery.click()]);
+  await click.wait();
+  const previous = parsePost(await browserJson(page, old), { ...context, postId: post });
+  assert.ok(previous.item.kind === "song" && previous.item.openDraw);
+  const { cutoffAtMs } = previous.item.openDraw;
+  const before = previous.communities[0];
+  assert.equal(before.openDrawCount, 1);
+  try {
+    await cutoff(start);
+    const current = (await player.update()).communities[0];
+    assert.equal(current.openDrawCount, 0);
+    assert.equal(current.canonicalOrigin, before.canonicalOrigin);
+    assert.equal(current.deadlineMs, before.deadlineMs);
+    assert.deepEqual(current.features, before.features);
+    await click.release();
+    // Wait until the click is settled. The pill is hidden during any check.
+    const karaoke = page.locator('[data-testid="karaoke"]:enabled');
+    const retry = page.getByTestId("retry");
+    await karaoke.or(retry).first().waitFor();
+    if (await retry.isVisible()) await retry.click();
+    await karaoke.waitFor();
+    assert.equal(await lottery.count(), 0);
+    assert.equal(new URL(page.url()).origin, web);
+  } finally {
+    await cutoff(cutoffAtMs);
+  }
+}
+
+async function removedPictures(page: Page, site: Site) {
+  const { pool, web, api } = site;
+  await page.goto(web);
+  const player = await buffered(page, site);
+  const [response] = await Promise.all([page.waitForResponse(api + group), groupLink(page).click()]);
+  const before = parseCommunity(await browserJson(page, response), context).item;
+  assert.ok(before.display?.avatar && before.display.cover);
+  const sources = [api + before.display.avatar.url, api + before.display.cover.url];
+  await page.waitForFunction(urls => urls.every(url => Array.from(document.images).some(img =>
+    img.closest("main") && img.currentSrc === url && img.naturalWidth && img.getClientRects().length)), sources);
+  const { rows: [original] } = await pool.query(`SELECT display_json, avatar_binding, cover_binding,
+    avatar_poll, cover_poll FROM community_discovery_state WHERE community_id=$1`, [north]);
+  try {
+    await pool.query(`UPDATE community_discovery_state SET display_json=display_json || $1::jsonb
+      WHERE community_id=$2`, [{ avatarUrl: null, coverUrl: null }, north]);
+    const fresh = await player.update();
+    const current = fresh.communities[0];
+    assert.ok(current.display && !current.display.avatar && !current.display.cover);
+    assert.equal(current.canonicalOrigin, before.canonicalOrigin);
+    assert.ok(fresh.item.mediaUrl);
+    const withdrawn = page.locator(sources.map(url => 'main img[src="' + url + '"]').join(", "));
+    await withdrawn.first().waitFor({ state: "detached" });
+    await page.getByTestId("open-community").waitFor();
+    const position = await player.audio.evaluate(a => a.currentTime);
+    await page.waitForFunction(at => window.playedMedia!.currentTime > at, position);
+    assert.ok(await player.audio.evaluate(a => a === window.playedMedia && !a.paused));
+    assert.equal(await withdrawn.count(), 0);
+  } finally {
+    // Restore bindings after the display change has fired the rotation trigger.
+    await pool.query("UPDATE community_discovery_state SET display_json=$1 WHERE community_id=$2",
+      [original.display_json, north]);
+    await pool.query(`UPDATE community_discovery_state SET avatar_binding=$1,cover_binding=$2,
+      avatar_poll=$3,cover_poll=$4 WHERE community_id=$5`,
+      [original.avatar_binding, original.cover_binding, original.avatar_poll, original.cover_poll, north]);
+  }
+}
+
+async function nextDuringWithdrawal(page: Page, site: Site) {
+  const { pool, web, api } = site;
+  const list = api + base + "/songs?limit=30";
+  const withdraw = (value: boolean) => pool.query(`UPDATE community_post_overlays SET withdrawn=$1
+    WHERE community_id=$2 AND post_id=$3`, [value, north, post]);
+  const remove = await addCatalogRows(pool, 25);
+  try {
+    const [response] = await Promise.all([page.waitForResponse(list), page.goto(web)]);
+    const first = parseSongs(await browserJson(page, response), { deploymentId, nowMs: start });
+    assert.ok(first.nextCursor && first.items.length === 30);
+    const player = await buffered(page, site);
+    const url = list + "&cursor=" + first.nextCursor;
+    const transition = await hold(page, url);
+    const next = page.getByRole("button", { name: /next page/i });
+    const previous = page.getByRole("button", { name: /previous/i });
+    const [success] = await Promise.all([page.waitForResponse(url), next.click()]);
+    await transition.wait();
+    const successor = parseSongs(await browserJson(page, success), {
+      deploymentId, nowMs: start, cursor: first.nextCursor, snapshotExpiresAtMs: first.snapshotExpiresAtMs,
+    });
+    assert.equal(successor.items.length, 1);
+    const [last] = successor.items;
+    const finalRow = row(page, last.titleOverride ?? last.originalTitle);
+
+    await withdraw(true);
+    assert.equal((await player.dispatch()).status(), 404);
+    await page.waitForFunction(a => a.paused && !a.ended, player.audio);
+    await transition.release();
+    // Either filtering or re-reading the successor must keep this ordinal.
+    await previous.waitFor();
+    await finalRow.waitFor();
+    const rows = page.getByTestId("song");
+    assert.equal(await rows.count(), 1);
+    assert.equal(await next.count(), 0);
+    await previous.click();
+    await row(page, "Night Ferry").waitFor();
+    await next.waitFor();
+    assert.equal(await rows.count(), 29);
+    assert.equal(await row(page, title).count(), 0);
+    assert.equal(await finalRow.count(), 0);
+    assert.equal(await previous.count(), 0);
+  } finally {
+    await withdraw(false);
+    await remove();
+  }
+}
+
 export async function checkScope(site: Site, scenario: Scenario) {
   await scenario("a newer player host vetoes an earlier community click", page => hostChange(page, site, false));
   await scenario("a newer player host vetoes practice on another song", page => hostChange(page, site, true));
   await scenario("a shorter community grant bounds buffered playback", page => shortGrant(page, site));
   await scenario("shared credit loss preserves overrides and unrelated credits", page => creditLoss(page, site));
+  await scenario("zero open draws vetoes a pending lottery click on another song", page => closedLottery(page, site));
+  await scenario("withdrawn community pictures disappear while audio continues", page => removedPictures(page, site));
+  await scenario("a player 404 during Next preserves the successor and Previous", page => nextDuringWithdrawal(page, site));
 }

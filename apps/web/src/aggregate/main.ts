@@ -99,9 +99,8 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
       return;
     }
     if (!samePost(hash, song) && !listsSong(hash, song)) {
-      // Directory imagery and counts stay with the directory response.
-      if ("authors" in page) paint(time);
-      else expiry = nextDeadline(page, time);
+      // Rebuild from the view's own remaining grants, including pictures and counts.
+      paint(time);
       renewal.schedule(time, expiry, true);
     }
   }
@@ -129,6 +128,7 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
       floor = Math.max(floor, detail.snapshot.evaluatedAtMs);
       return;
     }
+    if (!restrict(detail, time)) return;
     if (revoked) cancelRead();
     else if (request && pending && !unchanged(page, detail, pending, time)) vetoed.add(request);
     accept(detail, time);
@@ -169,11 +169,11 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
 });
 document.getElementById("root")!.replaceChildren(header, notice, main, footer, player.bar);
 
-function status(text: string, retry = false) {
+function status(text: string, retry = false, onRetry: () => void = start) {
   const box = el("section", "status");
   box.role = "status";
   box.append(el("p", "", text));
-  if (retry) box.append(button("primary", "Retry", start, "retry"));
+  if (retry) box.append(button("primary", "Retry", onRetry, "retry"));
   main.replaceChildren(box);
 }
 
@@ -286,23 +286,26 @@ function deferRead(time: number, action: boolean, options?: Options) {
   renewal.defer(true);
 }
 
-function refreshConflict(restarted: boolean, time: number) {
+type Retry = { conflict?: boolean; invalidated?: boolean };
+
+function refreshConflict(retry: Retry, time: number, options: Options) {
   // Resolve the active route without carrying the click through a binding change.
   pending = undefined;
-  if (restarted) {
-    clearPage();
-    status("Community details changed. Try again.", true);
-  } else {
-    if (page) {
-      if (restrict(page, time) || "items" in page) paint(time);
-      else clearPage();
-    }
-    if (!page) previous = [];
-    void load(undefined, undefined, true);
+  if (retry.conflict) clearPage();
+  else if (page) {
+    if (restrict(page, time) || "items" in page) paint(time);
+    else clearPage();
   }
+  // Next and Previous have already moved the history. Replay only the requested
+  // window, even when there isn't an installed page to supply its cursor.
+  if (options.cursor) {
+    deferredWindow = { cursor: options.cursor, snapshotExpiresAtMs: options.snapshotExpiresAtMs };
+  }
+  if (retry.conflict) status("Community details changed. Try again.", true, () => void load());
+  else void load(undefined, undefined, { ...retry, conflict: true });
 }
 
-async function load(action?: Action, cursor?: string, restarted = false) {
+async function load(action?: Action, cursor?: string, retry: Retry = {}) {
   const read = route(hash);
   if (!active || !read || hash !== location.hash) return;
   request?.abort();
@@ -315,7 +318,7 @@ async function load(action?: Action, cursor?: string, restarted = false) {
   const playing = player.current();
   const minimum = playing && samePost(hash, playing.song) ? Math.max(floor, playing.evaluated) : floor;
   if (minimum) options.minEvaluatedAtMs = minimum;
-  if (before && "items" in before) {
+  if (before && "items" in before && !options.cursor) {
     options.cursor = cursor ?? before.pageCursor;
     options.snapshotExpiresAtMs = before.snapshotExpiresAtMs;
   }
@@ -341,7 +344,7 @@ async function load(action?: Action, cursor?: string, restarted = false) {
     // Even a page that needs a fresh read can restrict an independent player.
     for (const c of communitiesOf(result)) player.limit(c, time);
     if (("items" in result && vetoed.has(controller)) || !restrict(result, time, sent)) {
-      return refreshConflict(restarted, time);
+      return refreshConflict(retry, time, options);
     }
     reconcilePlayer(result, time);
     // A concurrent player check may return a withdrawal after this click read.
@@ -349,14 +352,17 @@ async function load(action?: Action, cursor?: string, restarted = false) {
     const current = player.current();
     const overlap = action && before && "item" in before && current &&
       before.item.communityId === current.song.communityId &&
-      unchanged(before, result, action, time) && canConfirm(before, result, sent) && player.checking();
+      unchanged(before, result, action, time) && canConfirm(before, result, sent, action === "lottery") && player.checking();
     if (overlap) {
       // Apply shorter deadlines and lost credits while waiting for the other read.
-      if (page && restrict(page, time)) paint(time);
+      if (page) {
+        if (!restrict(page, time)) return refreshConflict(retry, time, options);
+        paint(time);
+      }
       await overlap;
       time = clock();
       if (controller.signal.aborted || time === null) return;
-      if (!restrict(result, time, sent)) return refreshConflict(restarted, time);
+      if (!restrict(result, time, sent)) return refreshConflict(retry, time, options);
       if (!page) {
         status("This page needs a fresh check.", true);
         return;
@@ -382,7 +388,7 @@ async function load(action?: Action, cursor?: string, restarted = false) {
       const atClick = clock();
       if (controller.signal.aborted || atClick === null || page !== result) return;
       const url = unchanged(before, result, action, atClick);
-      if (url && !vetoed.has(controller) && canConfirm(before, result, sent)) handoff(url);
+      if (url && !vetoed.has(controller) && canConfirm(before, result, sent, action === "lottery")) handoff(url);
       else notice.textContent = "The destination or availability changed. Check the details before continuing.";
     }
   } catch (error) {
@@ -395,10 +401,10 @@ async function load(action?: Action, cursor?: string, restarted = false) {
     const code = error instanceof ApiError ? error.status : 0;
     if (!code || code === 503) return unavailable();
     clearPage();
-    if (code === 409 && !restarted && (hash === "#/communities" || hash.endsWith("/songs"))) {
+    if (code === 409 && !retry.invalidated && (hash === "#/communities" || hash.endsWith("/songs"))) {
       previous = [];
       membership = undefined;
-      void load(undefined, undefined, true);
+      void load(undefined, undefined, { ...retry, invalidated: true });
       return;
     }
     const playingNow = player.current();

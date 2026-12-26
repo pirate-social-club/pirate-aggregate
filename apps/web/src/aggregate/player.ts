@@ -212,7 +212,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
         return;
       }
       observe(detail, sent);
-      if (!restrict(detail, time, sent)) return stop();
+      if (!restrict(detail, time, sent, true)) return stop();
       const revoked = !detail.item.mediaUrl || edition(previous.song) !== edition(detail.item) ||
         previous.song.songUrl !== detail.item.songUrl;
       if (revoked) stop("This recording is no longer available.");
@@ -220,7 +220,9 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
         if (!current || controller.signal.aborted) return;
         if (detail.snapshot.evaluatedAtMs < current.evaluated) {
           limit(detail.communities[0], time);
-          renewal.schedule(time, expiry);
+          // A list may advance the evaluation but cannot extend playback.
+          // This out-of-order response used up the early check, so read again.
+          if (current) renewal.defer();
           return;
         }
         adopt(track(detail, detail.item), time);

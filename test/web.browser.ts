@@ -7,6 +7,7 @@ import { deploymentId, parsePost, parseSongs } from "../packages/public-api/cont
 import { north, post, start } from "./fixtures/public-projection.ts";
 import { artist, bindHost, community, host, newHost, sourceText, title } from "./fixtures/web-catalog.ts";
 import { browserJson, observeJson, withSite, type Site } from "./fixtures/web-site.ts";
+import { checkRenewals, refreshGrants } from "./fixtures/web-playback.ts";
 import { checkPages } from "./fixtures/web-pages.ts";
 import { checkRaces } from "./fixtures/web-races.ts";
 import { checkScope } from "./fixtures/web-scope.ts";
@@ -32,13 +33,20 @@ async function capture(page: Page, name: string, fullPage = false) {
   const output = process.env.WEB_SCREENSHOTS;
   if (!output) return;
   await mkdir(output, { recursive: true });
-  await page.evaluate(async () => {
-    await document.fonts.ready;
-    await Promise.all(Array.from(document.images).filter(img => {
-      const rect = img.getBoundingClientRect();
-      return rect.width && rect.bottom > 0 && rect.top < innerHeight;
-    }).map(img => img.decode()));
-  });
+  await page.evaluate(async () => { await document.fonts.ready; });
+  // Chromium can reject decode() before a newly mounted lazy image starts
+  // loading. All visible sleeves in this catalog must have a real picture,
+  // including after resume, even if the failure handler removed an img.
+  await page.waitForFunction(full => {
+    const frames = Array.from(document.querySelectorAll(".art")).filter(frame => {
+      const rect = frame.getBoundingClientRect();
+      return rect.width && (full || (rect.bottom > 0 && rect.top < innerHeight));
+    });
+    return frames.length > 0 && frames.every(frame => {
+      const image = frame.querySelector("img");
+      return image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0;
+    });
+  }, fullPage);
   await page.screenshot({ path: join(output, name + ".png"), animations: "disabled", fullPage });
 }
 
@@ -169,7 +177,7 @@ async function browse(page: Page, site: Site, size: keyof typeof screens) {
 
 test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
   const browser = await chromium.launch({ args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] });
-  // Start advancing the service clock for the last three scenarios. Its
+  // Start advancing the service clock for the final scenarios. Its
   // monotonicity guard spans all requests, including those between cases.
   let epoch: number | undefined;
   const clock = () => start + (epoch === undefined ? 0 : Math.floor(performance.now() - epoch));
@@ -344,55 +352,14 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
         await audio.dispose();
       });
 
-      await scenario("playback renews after a page extends its grant and the listener leaves", async page => {
-        const until = (deadline: number | null) => pool.query(`UPDATE community_post_overlays SET item_expires_at_ms=$1
-          WHERE community_id=$2 AND post_id=$3`, [deadline, north, post]);
-        const initial = clock() + 6000;
-        const extended = initial + 4500;
-        const url = api + detail;
-        async function nextGrant() {
-          const pending = page.waitForResponse(url);
-          await page.evaluate(url => { window.observedJson.delete(url); }, url);
-          const response = await pending;
-          return parsePost(await browserJson(page, response), {
-            deploymentId, communityId: north, postId: post, nowMs: Number(response.headers()["x-pirate-evaluated-at"]),
-          }).item.deadlineMs;
-        }
-        try {
-          await until(initial);
-          await page.goto(web);
-          await row(page).waitFor();
-          const playing = nextGrant();
-          await play(page);
-          assert.equal(await playing, initial);
-          const audio = await page.evaluateHandle(() => window.playedMedia!);
-          await until(extended);
-          const adopted = nextGrant();
-          await row(page).getByTestId("song-detail").click();
-          await page.getByTestId("lyrics").waitFor();
-          assert.equal(await adopted, extended);
-          const early = nextGrant();
-          await page.getByRole("link", { name: "Communities", exact: true }).click();
-          await page.getByTestId("community").first().waitFor();
-          assert.equal(await early, extended);
-          // Only a later post check can renew the track beyond this deadline.
-          const refreshed = nextGrant();
-          await until(null);
-          assert.ok(await refreshed > extended);
-          await new Promise(resolve => setTimeout(resolve, Math.max(0, extended - clock() + 350)));
-          assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused && a.currentTime > 5));
-          await audio.dispose();
-        } finally {
-          await until(null);
-        }
-      });
+      await checkRenewals(site, clock, scenario, play);
 
       await scenario("retry after loss of authority and stop independently on withdrawal", async page => {
         await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)", [start / 1000 - 60]);
         await page.goto(web);
         await page.getByTestId("retry").first().waitFor();
         assert.equal(await page.getByTestId("song").count(), 0);
-        await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)", [start / 1000]);
+        await refreshGrants(site, clock());
         await pool.query(`UPDATE community_post_overlays SET item_expires_at_ms=$1
           WHERE community_id=$2 AND post_id=$3`, [clock() + 7500,north,post]);
         await page.getByTestId("retry").first().click();
