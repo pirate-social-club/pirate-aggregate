@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { chromium, type Page } from "playwright";
 import { backingChange } from "./fixtures/feed-edition.ts";
-import { anonymousLive, renewedTitle } from "./fixtures/feed-labels.ts";
+import { anonymousLive, renewedTitle, titleFromSong, titleFromVideo } from "./fixtures/feed-labels.ts";
 import { profileWithdrawal } from "./fixtures/feed-races.ts";
 import { base, browse, credit, filters, playClip, profile, readFeed, released, scope } from "./fixtures/feed-journey.ts";
 import { live, uuid, video } from "./fixtures/mixed-projection.ts";
@@ -310,6 +310,10 @@ test("For You in the built anonymous site", { timeout: 180_000 }, async t => {
         page => anonymousLive(page, site), { playback: true });
       await scenario("an inline renewal updates the accessible title without replacing the video",
         page => renewedTitle(page, site), { playback: true });
+      await scenario("a song title edit preserves its playing video and updates both labels",
+        page => titleFromSong(page, site), { playback: true });
+      await scenario("a video-only title edit refreshes the audio bar without stopping playback",
+        page => titleFromVideo(page, site), { playback: true });
       await scenario("a video-only page can disprove the edition playing in the audio bar",
         page => backingChange(page, site), { playback: true });
     }, "feed");

@@ -1,8 +1,8 @@
 import { edition, livePath, songPath, title, type Song } from "./library.ts";
 import type { FeedItem, Live, Video } from "../../../../packages/public-api/contract.ts";
 
-// Store ceilings only. A failed read can tighten a ceiling or clear a field,
-// but it can never supply a replacement value to a view or player.
+// Share only restrictions and the effective title of an exact backing
+// edition. A failed read cannot supply replacement text to a view or player.
 export type Read = {
   at: number;
   sent: number;
@@ -28,7 +28,10 @@ export function postKey(item: FeedItem) {
   return item.kind === "live" ? livePath(item) : songPath(item);
 }
 
-type ClipGrant = Stamp & { pin: string | null; media: boolean; until: number; changed: number };
+type ClipGrant = Stamp & {
+  pin: string | null; media: boolean; until: number; changed: number;
+  label: string | null; labelUntil: number;
+};
 const clips = new Map<string, ClipGrant>();
 
 function backingPath(item: Video) {
@@ -37,8 +40,8 @@ function backingPath(item: Video) {
 
 function backingPin(item: Song | Video) {
   return JSON.stringify(item.kind === "song"
-    ? [item.displayedRevision, item.manifestSha256, title(item)]
-    : [item.backingSongRev, item.backingSongManifestSha256, item.backingSongTitle]);
+    ? [item.displayedRevision, item.manifestSha256]
+    : [item.backingSongRev, item.backingSongManifestSha256]);
 }
 
 function clipPin(item: Live | Video) {
@@ -46,16 +49,24 @@ function clipPin(item: Live | Video) {
     JSON.stringify([edition(item), item.videoUrl, backingPath(item), backingPin(item)]);
 }
 
-function record(path: string, pin: string, media: boolean, until: number, read: Read) {
+function record(path: string, pin: string, media: boolean, until: number, read: Read,
+  backing?: Song | Video) {
   const old = clips.get(path);
   const prior = old && overlaps(read, old) ? old : undefined;
   if (old && read.at < old.at && !prior) return;
   const value = prior && prior.pin !== pin ? null : pin;
   until = Math.min(until, prior?.until ?? Infinity);
   media &&= !prior || prior.media;
-  const changed = old && (old.pin !== value || until < old.until || (old.media && !media))
+  // The effective title can change without changing the edition. A failed
+  // or ambiguous read can clear a label, but can never supply a new one.
+  const name = !backing ? null : backing.kind === "song" ? title(backing) : backing.backingSongTitle;
+  const conflict = prior && read.at <= prior.at && prior.label !== name;
+  const label = conflict || (read.rejected && old?.label !== name) ? null : name;
+  const labelUntil = label === null ? 0 : read.rejected ? old?.labelUntil ?? 0 :
+    Math.max(backing?.deadlineMs ?? 0, old?.seen === read.seen ? old.labelUntil : 0);
+  const changed = old && (old.pin !== value || old.label !== label || until < old.until || (old.media && !media))
     ? read.seen : old?.changed ?? 0;
-  clips.set(path, { pin: value, media, until, changed, at: Math.max(read.at, old?.at ?? 0), seen: read.seen });
+  clips.set(path, { pin: value, media, until, changed, label, labelUntil, at: Math.max(read.at, old?.at ?? 0), seen: read.seen });
 }
 
 export function observeClip(item: Live | Video, read: Read) {
@@ -64,7 +75,7 @@ export function observeClip(item: Live | Video, read: Read) {
   // another video using the same song, or the independent audio player.
   if (item.kind === "video") {
     const path = backingPath(item);
-    record(path, backingPin(item), true, Infinity, read);
+    record(path, backingPin(item), true, Infinity, read, item);
     // The API only admits video for the current displayed backing edition.
     // This can disprove an audio grant even on a video-only page. Changes
     // to the clip's title, suppression or deadline must not stop that song.
@@ -83,6 +94,10 @@ export function limitClip(item: Live | Video, time: number, until: number) {
     const backing = clips.get(backingPath(item));
     if (!backing || backing.pin !== backingPin(item)) return false;
     until = Math.min(until, backing.until);
+    if (backing.label !== item.backingSongTitle) {
+      item.backingSongTitle = backing.label && backing.labelUntil >= Math.min(until, item.deadlineMs)
+        ? backing.label : "Backing song";
+    }
     if (!grant.media || !backing.media) item.mediaUrl = null;
   }
   item.deadlineMs = Math.min(item.deadlineMs, grant.until, until);
@@ -95,7 +110,8 @@ export function confirmClip(before: FeedItem, after: Live | Video, sent: number)
   if (!grant || grant.pin !== clipPin(after) || sent < grant.changed) return false;
   if (after.kind === "live") return true;
   const backing = clips.get(backingPath(after));
-  return !!backing && backing.pin === backingPin(after) && sent >= backing.changed;
+  return !!backing && backing.pin === backingPin(after) && backing.label === after.backingSongTitle &&
+    sent >= backing.changed;
 }
 
 type Edition = Stamp & {
@@ -129,7 +145,7 @@ export function supersededPlayback(song: Song, at: number) {
 
 export function observeSong(song: Song, read: Read) {
   const path = songPath(song);
-  record(path, backingPin(song), !!song.mediaUrl, read.cap(song.deadlineMs), read);
+  record(path, backingPin(song), !!song.mediaUrl, read.cap(song.deadlineMs), read, song);
   const old = editions.get(path);
   if (old && read.at < old.at && !read.rejected) return;
   const prior = old && intersects(read, old) ? old : undefined;
@@ -163,7 +179,16 @@ export function limitSong(song: Song, time: number, until: number, noDraws: bool
   if (time >= song.deadlineMs) return false;
   if (!grant.media) song.mediaUrl = null;
   if (!grant.artwork || !song.mediaUrl) song.artworkUrl = null;
-  if (grant.title !== song.titleOverride) song.titleOverride = null;
+  const backing = clips.get(songPath(song));
+  if (!backing || backing.pin !== backingPin(song)) {
+    if (grant.title !== song.titleOverride) song.titleOverride = null;
+  } else if (backing.label !== title(song)) {
+    // Do not make a clip's shorter grant the lifetime of the song. Use its
+    // label only if valid through this display, otherwise fall back to the
+    // song's own verified original title until the next post check.
+    song.titleOverride = backing.labelUntil >= song.deadlineMs && backing.label !== song.originalTitle
+      ? backing.label : null;
+  }
   if (grant.artist !== song.artistOverride) song.artistOverride = null;
   if (grant.author !== song.authorId) song.authorId = null;
   if (!grant.lyrics && "lyrics" in song) song.lyrics = null;
