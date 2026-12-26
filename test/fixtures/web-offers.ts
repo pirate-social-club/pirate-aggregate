@@ -193,6 +193,36 @@ async function independentOffer(page: Page, site: Site, player: boolean) {
 }
 
 export async function checkOffers(site: Site, scenario: Scenario) {
+  await scenario("a lower count during a lottery click requires another target check", async page => {
+    try {
+      await cutoff(site, second, start + 15000);
+      const { play, enter, song, release } = await checks(page, site);
+      await play();
+      const original = await enter(1);
+      assert.equal(original.community.openDrawCount, 2);
+      const location = page.url();
+      const lottery = page.getByTestId("lottery");
+      await lottery.click();
+      const click = await song(2);
+      assert.ok(click.item.openDraw);
+      await cutoff(site, post, start);
+      const sibling = await song(0, second);
+      assert.equal(sibling.community.openDrawCount, 1);
+      assert.ok(sibling.item.openDraw);
+      // The sibling finishes before the older click response arrives.
+      // There is no pending player check left to force a second read.
+      await release(0);
+      await release(2);
+      const fresh = await song(3);
+      assert.equal(fresh.item.openDraw, null);
+      await release(3);
+      await page.getByText(/destination or availability changed/i).waitFor();
+      assert.equal(await lottery.count(), 0);
+      assert.equal(page.url(), location);
+    } finally {
+      await Promise.all([cutoff(site, post, start + 24000), cutoff(site, second, start)]);
+    }
+  });
   await scenario("Open song rechecks a withdrawal after waiting on another song",
     page => withdrawnDuringWait(page, site));
   await scenario("a sibling cutoff expires the count without closing this lottery",

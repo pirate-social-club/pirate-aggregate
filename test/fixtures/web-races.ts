@@ -163,6 +163,33 @@ export async function checkRaces(site: Site, scenario: Scenario) {
     }
   }
 
+  await scenario("an old player check preserves a withdrawal on a different edition link", async page => {
+    const { read, deliver, stopped } = await begin(page, site);
+    const href = await row(page).getByTestId("song-detail").getAttribute("href");
+    assert.ok(href?.includes("/r/2/"));
+    const pin = href!.replace("/r/2/", "/r/1/");
+    const withdraw = (value: boolean) => pool.query(
+      "UPDATE community_post_overlays SET withdrawn=$1 WHERE community_id=$2 AND post_id=$3",
+      [value, north, post]);
+    try {
+      await read("player", 200);
+      await withdraw(true);
+      await page.evaluate(next => { location.hash = next; }, pin);
+      await read("route", 404);
+      await deliver("player");
+      await deliver("route");
+      const main = page.getByRole("main");
+      await main.getByText(/no longer available/i).waitFor();
+      await main.getByTestId("retry").waitFor();
+      await stopped();
+      assert.equal(new URL(page.url()).hash, pin);
+      assert.equal(await main.locator("article, img, a[href]").count(), 0);
+      assert.ok(!(await main.innerText()).includes(title));
+    } finally {
+      await withdraw(false);
+    }
+  });
+
   await scenario("community detail 404 stops its buffered song", async page => {
     const { read, deliver, stopped } = await begin(page, site);
     await read("player", 200);

@@ -4,7 +4,7 @@ import {
   type Action, type Page,
 } from "./library.ts";
 import {
-  canConfirm, checkpoint, communitiesOf, limitSnapshot, readExpired, observe, restrict, type Loss,
+  canConfirm, checkpoint, communitiesOf, countChangedSince, limitSnapshot, readExpired, observe, restrict, type Loss,
 } from "./permissions.ts";
 import { WindowMembership } from "./window-membership.ts";
 import { makePlayer } from "./player.ts";
@@ -111,6 +111,14 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
   const detail = typeof result === "number" ? undefined : result;
   const fresh = detail?.item.kind === "song" ? detail.item : undefined;
   if (fresh && samePost(hash, song) && hash !== songPath(song) && hash !== edition(fresh)) {
+    // Both editions read the same post URL. The route may already have
+    // observed a replacement or withdrawal that this player check predates.
+    if (request) {
+      vetoed.add(request);
+      clearPage();
+      status("Checking song availability…");
+      return;
+    }
     return editionChanged();
   }
   // A post can shorten a shared grant or remove a scoped credit on another
@@ -358,6 +366,10 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     // A valid removal takes effect before a conflicting positive response
     // is retried. A retry can be slow or never finish.
     if (membership.removeMissing(result, page, player.current())) player.stop();
+    // A sibling check can lower the count while a lottery click is in
+    // flight. Only the target can say which offer closed.
+    const recount = action === "lottery" && before && "item" in before &&
+      countChangedSince(before.item.communityId, sent);
     observe(result, sent);
     player.limit(time, result.snapshot.deadlineMs);
     if (("items" in result && vetoed.has(controller)) || !restrict(result, time, sent)) {
@@ -405,7 +417,7 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
       const url = unchanged(before, result, action, atClick);
       if (url && "item" in before && !player.pendingChecks(before.item.communityId).length &&
           !vetoed.has(controller) && canConfirm(before, result, sent, action === "lottery")) {
-        if (!overlap.length) return handoff(url);
+        if (!overlap.length && !recount) return handoff(url);
         // The target could have been withdrawn while another check finished.
         // Fetch it once more. A second wait requires a new deliberate click.
         if (!retry.rechecked) return void load(action, undefined, { rechecked: true });
