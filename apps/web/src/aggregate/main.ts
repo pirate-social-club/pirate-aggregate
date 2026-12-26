@@ -519,7 +519,7 @@ function clock(): number | null {
   }
   if (page && (time >= expiry || time >= pageDeadline(page))) {
     paint(time);
-    if (page && !request) renewal.defer();
+    if (page && !request) renewal.afterExpiry(time, expiry);
   }
   if (!request && renewal.due(time, expiry)) void load();
   const wake = Math.min(time + 500, expiry, nextPlayer, request ? Infinity : renewal.wake(time));

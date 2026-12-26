@@ -22,7 +22,7 @@ export async function refreshGrants({ pool }: Site, now: number) {
 }
 
 export async function checkRenewals(site: Site, clock: () => number, scenario: Scenario,
-  play: (page: Page) => Promise<void>) {
+  play: (page: Page) => Promise<void>, cachedScenario: Scenario) {
   const { api, pool, web } = site;
   await scenario("opening the playing song retries a detail older than the player check", async page => {
     await refreshGrants(site, clock());
@@ -83,7 +83,7 @@ export async function checkRenewals(site: Site, clock: () => number, scenario: S
     }
   });
 
-  await scenario("player renewal replaces verified artwork at the same URL while browsing Communities", async page => {
+  await cachedScenario("player renewal replaces verified artwork at the same URL while browsing Communities", async page => {
     await refreshGrants(site, clock());
     // The host-change case rotated the first community's picture binding.
     // Use two current JPEGs from the same unchanged community instead.
@@ -121,6 +121,7 @@ export async function checkRenewals(site: Site, clock: () => number, scenario: S
       const image = container.locator(".art:not(.avatar) img");
       await image.waitFor();
       const handle = await image.elementHandle();
+      assert.ok(handle);
       await page.waitForFunction(node => node instanceof HTMLImageElement && node.complete && node.naturalWidth > 0, handle);
       return handle.evaluate(node => {
         const picture = node as HTMLImageElement;

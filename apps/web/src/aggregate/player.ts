@@ -282,7 +282,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     }
     if (time >= expiry) {
       expiry = trackDeadline(current, time);
-      if (!request) renewal.defer();
+      if (!request) renewal.afterExpiry(time, expiry);
     }
     if (!request && renewal.due(time, expiry)) check(current);
     return Math.min(expiry, request ? Infinity : renewal.wake(time));

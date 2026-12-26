@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { chromium, type Page } from "playwright";
+import { chromium, type Page, type Request as BrowserRequest } from "playwright";
 import { deploymentId, parsePost, parseSongs } from "../packages/public-api/contract.ts";
 import { north, post, start } from "./fixtures/public-projection.ts";
 import { artist, bindHost, community, host, newHost, sourceText, title } from "./fixtures/web-catalog.ts";
@@ -191,7 +191,7 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
     await withSite(browser, clock, async site => {
       const { api, web, pool } = site;
       async function scenario(name: string, run: (page: Page) => Promise<void>, size: keyof typeof screens = "desktop",
-        destination?: string) {
+        destination?: string, useBrowserCache = false) {
         await t.test(name, async () => {
           const context = await browser.newContext({
             viewport: screens[size], isMobile: size === "phone", hasTouch: size === "phone",
@@ -203,24 +203,35 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
             await observeJson(page, api);
             let unexpected = 0, errors = 0, handoffs = 0;
             page.on("pageerror", () => errors++);
-            await context.route("**/*", async route => {
-              const request = route.request();
+            async function permitted(request: BrowserRequest) {
               const url = new URL(request.url());
               const headers = await request.allHeaders();
               const read = ["GET", "HEAD", "OPTIONS"].includes(request.method());
               const anonymous = read && !headers.cookie && !headers.authorization && !url.username && !url.password;
-              if (anonymous && url.origin === web) return route.continue();
-              if (anonymous && !headers.referer && url.origin === api && url.pathname.startsWith(base + "/")) {
-                return route.continue();
-              }
+              if (anonymous && url.origin === web) return "local";
+              if (anonymous && !headers.referer && url.origin === api && url.pathname.startsWith(base + "/")) return "local";
               if (anonymous && !headers.referer && destination && url.href.split("#")[0] === destination.split("#")[0]
-                  && request.isNavigationRequest() && request.frame() === page.mainFrame()) {
-                handoffs++;
-                return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Community</title>" });
-              }
-              unexpected++;
-              await route.abort();
-            });
+                  && request.isNavigationRequest() && request.frame() === page.mainFrame()) return "handoff";
+              return "reject";
+            }
+            const observed: Promise<string>[] = [];
+            if (useBrowserCache) {
+              // Routing disables the HTTP cache. Observe this loopback-only
+              // case passively with the same CSP and DNS isolation.
+              assert.equal(destination, undefined);
+              context.on("request", request => observed.push(permitted(request).catch(() => "reject")));
+            } else {
+              await context.route("**/*", async route => {
+                const access = await permitted(route.request());
+                if (access === "local") return route.continue();
+                if (access === "handoff") {
+                  handoffs++;
+                  return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Community</title>" });
+                }
+                unexpected++;
+                await route.abort();
+              });
+            }
             // Observe the real element even when it lives outside the DOM.
             await page.addInitScript(offset => {
               const wall = Date.now;
@@ -232,6 +243,7 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
               };
             }, start - Date.now() + (size === "phone" ? -1 : 1) * 31_536_000_000);
             await run(page);
+            if (useBrowserCache) assert.ok(observed.length && (await Promise.all(observed)).every(v => v === "local"));
             assert.equal(unexpected, 0, "Unexpected network, method, credentials or referrer");
             assert.equal(errors, 0, "Unhandled browser errors");
             assert.equal(handoffs, destination ? 1 : 0);
@@ -364,7 +376,8 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
         await audio.dispose();
       });
 
-      await checkRenewals(site, clock, scenario, play);
+      await checkRenewals(site, clock, scenario, play,
+        (name, run) => scenario(name, run, "desktop", undefined, true));
 
       await scenario("retry after loss of authority and stop independently on withdrawal", async page => {
         await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)", [start / 1000 - 60]);

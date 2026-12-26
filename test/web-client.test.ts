@@ -207,3 +207,20 @@ test("an earlier player check leaves the adopted page deadline eligible for rene
   assert.equal(renew.wake(65100), Infinity);
   assert.equal(renew.due(69999, 70000), false);
 });
+
+test("dropping a credit leaves time to renew a closely following item grant", () => {
+  const renew = new Renewal();
+  renew.schedule(0, 6000);
+  assert.ok(renew.due(3000, 6000));
+  renew.schedule(3100, 6000);
+  assert.equal(renew.due(5999, 6000), false);
+  renew.afterExpiry(6000, 6400);
+  assert.equal(renew.wake(6000), 6000);
+  assert.ok(renew.due(6000, 6400));
+  assert.equal(renew.due(6000, 6400), false);
+  renew.schedule(6100, 6400);
+  assert.equal(renew.wake(6100), 6250);
+  assert.ok(renew.due(6250, 6400));
+  renew.schedule(6300, 30000);
+  assert.equal(renew.wake(6300), 25000);
+});

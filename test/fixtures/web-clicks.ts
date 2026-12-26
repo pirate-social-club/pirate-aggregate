@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright";
 import { deploymentId, parseCommunity, parsePost } from "../../packages/public-api/contract.ts";
-import { north, post, second, start } from "./public-projection.ts";
+import { author, north, post, second, south, start } from "./public-projection.ts";
 import { community, sourceText, title } from "./web-catalog.ts";
 import { browserJson, type Site } from "./web-site.ts";
 import { gateReads } from "./web-checks.ts";
@@ -270,7 +270,97 @@ async function expiresBeforeHandoff(page: Page, { api, web, pool }: Site) {
   assert.equal(page.url(), location);
 }
 
+async function closeDeadlines(page: Page, { api, web, pool }: Site, playing: boolean) {
+  // This song has a visible credit, no artist override and no open draws.
+  const name = "Static in Bloom";
+  const url = api + base + "/posts/" + south + "/" + post;
+  const path = "/#/d/" + deploymentId + "/c/" + south + "/p/" + post;
+  const credit = (at: number) => pool.query(`UPDATE community_authors SET expires_at_ms=$1
+    WHERE community_id=$2 AND author_id=$3`, [at, south, author]);
+  const item = (at: number | null) => pool.query(`UPDATE community_post_overlays SET item_expires_at_ms=$1
+    WHERE community_id=$2 AND post_id=$3`, [at, south, post]);
+  const advance = (ms: number) => page.evaluate(end => window.clickClock.advance(end), ms);
+  const grant = (data: unknown, ms: number) => parsePost(data, {
+    deploymentId, communityId: south, postId: post, nowMs: start + ms,
+  });
+  await installClock(page);
+  try {
+    await credit(start + 6000);
+    await item(start + 6400);
+    if (playing) await page.goto(web);
+    const [response] = await Promise.all([
+      page.waitForResponse(url),
+      playing ? row(page, name).getByTestId("play").click() : page.goto(web + path),
+    ]);
+    const first = grant(await browserJson(page, response), 0);
+    assert.ok(first.item.kind === "song" && first.item.mediaUrl && !first.item.openDraw);
+    assert.equal(first.item.deadlineMs, start + 6400);
+    assert.equal(first.authors[0].deadlineMs, start + 6000);
+    assert.ok(first.communities[0].deadlineMs > start + 10000);
+    const view = playing ? page.getByTestId("player") : page.getByRole("main");
+    const label = view.getByText("Platform Signals", { exact: true });
+    await label.waitFor();
+    if (playing) {
+      await page.waitForFunction(() => window.playedMedia && !window.playedMedia.paused &&
+        window.playedMedia.currentTime > 0);
+      await page.getByRole("link", { name: "Communities", exact: true }).click();
+      await page.getByTestId("community").first().waitFor();
+    }
+    const audio = playing ? await page.evaluateHandle(() => window.playedMedia!) : undefined;
+    const { read, release, count } = await gateReads(page);
+    await advance(2999);
+    assert.equal(await count(), 0);
+    await advance(3000);
+    assert.equal(await count(), 1);
+    const early = grant(await browserJson(page, await read(0, url)), 3000);
+    assert.deepEqual(early.item, first.item);
+    assert.deepEqual(early.authors, first.authors);
+    await release(0);
+
+    await advance(4000);
+    await item(null);
+    await advance(5999);
+    assert.ok(await label.isVisible());
+    assert.equal(await count(), 1);
+    await advance(6000);
+    assert.equal(await label.count(), 0);
+    assert.ok(await view.getByText("Unknown artist", { exact: true }).isVisible());
+    assert.equal(await count(), 2, "Recheck while the recording still has 400 ms left");
+
+    // The service clock is fixed. Omit the expired credit from the real
+    // response only after observing its removal in the browser.
+    await credit(start);
+    const extended = grant(await browserJson(page, await read(1, url)), 6000);
+    assert.equal(extended.authors.length, 0);
+    assert.ok(extended.item.kind === "song");
+    assert.equal(extended.item.mediaUrl, first.item.mediaUrl);
+    assert.equal(extended.item.manifestSha256, first.item.manifestSha256);
+    assert.ok(extended.item.deadlineMs > start + 10000);
+    await release(1);
+    await advance(7000);
+    assert.equal(await count(), 2);
+    assert.equal(await label.count(), 0);
+    assert.ok(await view.getByText(name, { exact: true }).isVisible());
+    if (audio) {
+      assert.ok(await page.getByTestId("community").first().isVisible());
+      const position = await audio.evaluate(a => a.currentTime);
+      await page.waitForFunction(at => window.playedMedia!.currentTime > at, position);
+      assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused && !a.ended));
+      await audio.dispose();
+    } else {
+      assert.ok(await view.getByTestId("play").isVisible());
+      assert.ok(await view.getByTestId("open-song").isEnabled());
+    }
+  } finally {
+    await Promise.all([credit(start + 26000), item(null)]);
+  }
+}
+
 export async function checkClicks(site: Site, scenario: Scenario) {
+  await scenario("player renews the recording as its credit expires in Communities",
+    page => closeDeadlines(page, site, true));
+  await scenario("song detail renews at credit expiry before the recording expires",
+    page => closeDeadlines(page, site, false));
   await scenario("an accepted detail expiring just before handoff refreshes without leaving",
     page => expiresBeforeHandoff(page, site));
   for (const group of [true, false]) {

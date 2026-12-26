@@ -37,6 +37,14 @@ export class Renewal {
     if (expiredRead) this.delay = Math.min(this.delay * 2, 3000);
   }
 
+  afterExpiry(time: number, nextDeadline: number) {
+    // A credit, draw or count has just gone away. If waiting 500 ms
+    // would spend at least half the next grant, read again now. This
+    // consumes the old timer only, leaving the next early check intact.
+    this.defer();
+    if (nextDeadline - time <= 1000) this.retryAt = performance.now();
+  }
+
   due(time: number, deadline: number) {
     if (performance.now() >= this.retryAt) {
       this.retryAt = this.early = Infinity;
