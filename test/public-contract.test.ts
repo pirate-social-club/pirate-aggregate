@@ -160,7 +160,7 @@ test("song detail pins the displayed edition, plain lyrics and practice destinat
     { chainRevision: "1" }, { displayedRevision: "02" }, { recoveryState: "ok" },
     { songKey: other, danceUrl: `${origin}/dance/${communityId}/songs/${other}`, openDraw: null },
     { songUrl: item.songUrl + "?x" }, { studyUrl: item.karaokeUrl }, { catalogState: "waiting" },
-    { rating: "unknown" }, { lyrics: ["text"] }, { deadlineMs: nowMs + 23_000 },
+    { rating: "unknown" }, { lyrics: ["text"] }, { lyrics: "x".repeat(32_769) }, { deadlineMs: nowMs + 23_000 },
     { titleOverride: "\u0000" }, { originalTitle: "\ud800" },
   ]) assert.throws(() => read(bad));
   for (const bad of [
@@ -188,6 +188,26 @@ test("videos bind to their UUID and exact visible backing song", () => {
     const disabled = { ...c, features: { ...c.features, [feature]: false } };
     assert.throws(() => parseFeed({ ...f.feed, communities: [disabled] }, request));
   }
+});
+
+test("a video-only page requires one edition and title per scoped backing song", () => {
+  assert(video.kind === "video");
+  const videoUuid = "550e8400-e29b-41d4-a716-446655440001";
+  const second = {
+    ...video, videoUuid, postId: videoPostIdOf(communityId, videoUuid),
+    videoUrl: `${origin}/#video-${videoUuid}`, mediaUrl: null, deadlineMs: video.deadlineMs - 1_000,
+  };
+  const read = (change: object) => parseFeed(
+    { ...f.feed, items: [video, { ...second, ...change }] }, { ...request, kind: "video" },
+  );
+  assert.deepEqual(read({}).items, [video, second]);
+  assert.throws(() => read({ backingSongRev: "1" }));
+  assert.throws(() => read({ backingSongManifestSha256: other }));
+  assert.throws(() => read({ backingSongTitle: "Other" }));
+  assert.equal(read({
+    backingSongPostId: waiting.postId, backingSongRev: waiting.displayedRevision,
+    backingSongManifestSha256: waiting.manifestSha256, backingSongTitle: waiting.originalTitle,
+  }).items.length, 2);
 });
 
 test("Live paths are exact and retention is an independent upper bound", () => {

@@ -291,7 +291,7 @@ const songFields = {
   songUrl: url, karaokeUrl: nullable(url), studyUrl: nullable(url), danceUrl: nullable(url),
 };
 const song = object(songFields);
-const songDetail = object({ ...songFields, lyrics: nullable(text(1_048_576, true)) });
+const songDetail = object({ ...songFields, lyrics: nullable(text(32_768, true)) });
 const video = object({
   ...chain, kind: oneOf("video"), backingSongPostId: hash, backingSongRev: revision,
   backingSongManifestSha256: digest, backingSongTitle: text(200),
@@ -451,10 +451,19 @@ function checkItems(items: FeedItem[], refs: References, s: Snapshot, request: R
     }
   }
   check(usedCommunities.size === communities.size && usedAuthors.size === authors.size);
+  const offPage = new Map<string, Video>();
   for (const item of items) {
     if (item.kind !== "video") continue;
     const key = scoped(item.communityId, item.backingSongPostId);
-    if (!seen.has(key)) continue;
+    if (!seen.has(key)) {
+      const first = offPage.get(key);
+      if (first) {
+        check(first.backingSongRev === item.backingSongRev &&
+          first.backingSongManifestSha256 === item.backingSongManifestSha256 &&
+          first.backingSongTitle === item.backingSongTitle);
+      } else offPage.set(key, item);
+      continue;
+    }
     const backing = songs.get(key);
     check(backing && backing.displayedRevision === item.backingSongRev &&
       backing.manifestSha256 === item.backingSongManifestSha256 &&
