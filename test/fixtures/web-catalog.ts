@@ -36,7 +36,7 @@ function lyricDocument() {
 
 // Draw original prints in an offline blank document. The worker must validate
 // and store these JPEGs before the application can request them.
-async function print(page: Page, index: number, wide = false) {
+export async function print(page: Page, index: number, wide = false) {
   const data = await page.evaluate(({ index, wide }) => {
     const canvas = document.createElement("canvas");
     const w = canvas.width = wide ? 960 : 384;
