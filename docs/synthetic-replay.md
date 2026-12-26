@@ -52,12 +52,11 @@ a rejected input is a failed run. intentional-faults.json records deliberately
 changed observations separately. Resolve actual differences in reviewed source
 and retain the failing artifact and resolution with the replacement run.
 
-This slice does not qualify public traffic. Section 10 still requires full
-history fault and recovery scenarios, multi-page discovery and generation
-changes, reorgs, publisher rotation and revocation recovery, overlapping
-holds, verifier changes and proof loss, pending policy, cross-deployment
-isolation, outages, moderation, video and Live dependencies, profile and
-picture removal, clock jumps and browser suppression measurements.
+The later sections extend this first slice. Public qualification still
+requires broader history and recovery cases, multi-page snapshots, listing
+changes, overlapping holds, emergency invalidation, cross-deployment
+isolation, moderation, video and Live dependencies, profile removal, clock
+jumps and browser suppression measurements.
 
 ## History windows
 
@@ -115,7 +114,7 @@ video, Live, moderation, clock jumps or return holds.
 
 ## Served block replacement
 
-The final replay in the job runs `test/reorg.integration.ts`. Read
+The replacement replay runs `test/reorg.integration.ts`. Read
 `reorg.json` with the file bytes named by digest. The original pair of
 histories served both songs. The second pair in `extra.branch` replaces
 the safe block at 100 and its empty tip at 101. The first transaction
@@ -128,7 +127,8 @@ checks the committed freeze before rollback. After rollback, both old
 grants must stay closed through explicit recovery and a new watcher pass.
 Only the surviving community receives a new discovery grant. A watcher
 and an artwork poll started on the old branch finish after that grant.
-Neither may write. A fresh artwork poll must then succeed.
+Neither may commit a reference or watcher update. Identical artwork bytes
+may reach content-addressed storage before that check. A fresh artwork poll must then succeed.
 
 Compare the database heads, posts, grants, overlays, picture references,
 feed, directory freshness, detail and original byte ranges at each step.
@@ -157,3 +157,25 @@ mismatch models a leaked audio range after a wrong-digest approval.
 This covers a single song update series with successful file retrieval,
 one cutoff, two rotations and one omitted revocation. It does not exercise
 partial delta delivery, video dependencies or concurrent publishers.
+
+## Authority and historical configuration
+
+The authority replay uses the first community's configuration transactions
+from blocks 102 and 104 without their song updates. It admits a synthetic
+registry at 106, renews Web2 and attaches Handshake. Both sources agree at
+safe 106. Check `authority.json` and the objects beside it. In
+`extra.deliveries`, a null digest means the historical URI was unavailable.
+The next attempt serves the current file under the historical URI. Only the
+third attempt returns the correct file. Apply only deliveries and discovery
+pages through the counts at each checkpoint.
+
+Pending policy must leave a bare directory entry. Authentic repair permits
+a new snapshot and catch-up. The scanner, watcher and pollers then stop.
+The first community loses Web2 at fourteen seconds and Handshake at sixteen.
+Check both directory surfaces, feed, song detail and both original byte
+routes through each boundary while the second community continues. The
+intentional difference simulates an HTTPS link on a Handshake-only entry.
+
+The fixture covers expiry at a fixed safe hash, one generation of each proof,
+one registry, one historical gap and a wrong-digest delivery. It does not test
+verifier compromise, registry replacement or live proof acquisition.

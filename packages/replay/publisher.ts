@@ -8,11 +8,20 @@ import type { Hex, History, Page } from "./types.ts";
 type Cut = { postsContract: Hex; publisher: Hex; fromBlock: string };
 export type Approval = { atMs: number; responses: string[]; picture?: string };
 
-async function policies(input: Evidence, first: Config, changes: Config[]) {
+export async function policies(input: Evidence, first: Config, changes: Config[], allowUnavailable = false) {
   const initial = JSON.parse(input.files.get(first.configUri)!.toString());
   const history = [{ ...first, cuts: [] as Cut[], status: "ok" }];
   const active = new Map<string, Cut>();
   for (const c of changes) {
+    // A missing or wrong-digest delivery cannot authenticate a configuration.
+    // Still check later configurations against their own chain commitments.
+    if (allowUnavailable && c.revision === 2) {
+      const delivery = input.files.get(c.configUri);
+      if (!delivery || digest(delivery) !== c.configSha256) {
+        history.push({ ...c, cuts: [], status: "missing" });
+        continue;
+      }
+    }
     const bytes = await read(input.files, c.configUri, c.configSha256, 65536);
     const cuts: Cut[] = JSON.parse(bytes.toString()).publisherRevocations;
     assert(Array.isArray(cuts));
