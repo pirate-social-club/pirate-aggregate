@@ -1,4 +1,5 @@
-import { edition, songPath, type Community, type Page, type Song } from "./library.ts";
+import { communityPath, nextDeadline, songPath, type Community, type Page, type Song, type Track } from "./library.ts";
+import { intersects, limitSong, observeSong, type Read } from "./edition-grants.ts";
 import type { Credit } from "../../../../packages/public-api/contract.ts";
 
 // The deployment is fixed by the readers. Retain only enough evidence to
@@ -14,14 +15,12 @@ type Scope = Grant & {
 };
 const observed = new WeakMap<Page, number>();
 const bindings = new Map<string, Scope>();
-const offers = new Map<string, { at: number; seen: number; interval: string | null; until: number }>();
 const owners = new Map<string, { id: string; at: number }>();
-const credits = new Map<string, Grant & { seen: number }>();
+const credits = new Map<string, Grant & { seen: number; name: string | null }>();
 const key = (c: Community) => JSON.stringify([c.canonicalOrigin, c.httpsVerified, c.discoveryFresh, c.features]);
 const text = (c: Community) => c.display && JSON.stringify([
   c.display.name, c.display.description, c.display.lang, c.display.dir,
 ]);
-const interval = (song: Song) => song.openDraw && song.openDraw.opensAtMs + "/" + song.openDraw.cutoffAtMs;
 const creditKey = (c: Credit) => c.communityId + "/" + c.authorId;
 
 export function communitiesOf(page: Page): Community[] {
@@ -39,24 +38,25 @@ export function canConfirm(before: Page, after: Page, sent: number, lottery: boo
 
 // When concurrent evaluations tie, keep only what both allow. A later read
 // started after the conflict can establish a new value for its own screen.
-function observeCommunity(c: Community, at: number, sent: number) {
+function observeCommunity(c: Community, read: Read) {
+  const { at } = read;
   const old = bindings.get(c.communityId);
-  if (old && at < old.at) return;
-  const overlap = old && at === old.at && sent < old.seen ? old : undefined;
+  if (old && at < old.at && !read.rejected) return;
+  const overlap = old && intersects(read, old) ? old : undefined;
   const value = key(c);
   const binding = overlap && overlap.key !== value ? null : value;
-  const origin = c.canonicalOrigin;
-  const until = Math.min(c.deadlineMs, overlap?.until ?? Infinity);
+  const origin = overlap && overlap.origin !== c.canonicalOrigin ? null : c.canonicalOrigin;
+  const until = Math.min(read.cap(c.deadlineMs), overlap?.until ?? Infinity);
   const changed = old && (old.key !== binding || until < old.until) ? sequence : old?.changed ?? 0;
   const avatar = c.display?.avatar?.sha256 ?? null;
   const cover = c.display?.cover?.sha256 ?? null;
   const label = text(c);
   const count = overlap && overlap.count !== c.openDrawCount ? null : c.openDrawCount;
-  const countUntil = Math.min(c.countDeadlineMs ?? 0, overlap?.countUntil ?? Infinity);
+  const countUntil = Math.min(read.cap(c.countDeadlineMs ?? 0), overlap?.countUntil ?? Infinity);
   const countChanged = old && (old.count !== count || countUntil < old.countUntil)
     ? sequence : old?.countChanged ?? 0;
   bindings.set(c.communityId, {
-    at, seen: sequence, key: binding, origin, changed, until, count, countUntil, countChanged,
+    at: Math.max(at, old?.at ?? 0), seen: sequence, key: binding, origin, changed, until, count, countUntil, countChanged,
     avatar: overlap && overlap.avatar !== avatar ? null : avatar,
     cover: overlap && overlap.cover !== cover ? null : cover,
     text: overlap && overlap.text !== label ? null : label,
@@ -65,58 +65,69 @@ function observeCommunity(c: Community, at: number, sent: number) {
   });
 }
 
-function observeOffer(song: Song, at: number, sent: number) {
-  const path = edition(song);
-  const old = offers.get(path);
-  if (old && at < old.at) return;
-  const overlap = old && at === old.at && sent < old.seen ? old : undefined;
-  const value = interval(song);
-  offers.set(path, {
-    at, seen: sequence, interval: overlap && overlap.interval !== value ? null : value,
-    until: Math.min(song.openDraw?.deadlineMs ?? 0, overlap?.until ?? Infinity),
-  });
-}
-
-function observeAuthor(song: Song, at: number) {
+function observeAuthor(song: Song, { at, rejected }: Read) {
   const path = songPath(song);
   const previous = owners.get(path);
-  if (previous && at < previous.at) return;
+  if (previous && at < previous.at && !rejected) return;
   if (previous && song.authorId !== previous.id) {
     const id = song.communityId + "/" + previous.id;
     const prior = credits.get(id);
-    if (!prior || at >= prior.at) credits.set(id, { at, seen: sequence, changed: sequence, until: 0 });
+    if (rejected || !prior || at >= prior.at) {
+      credits.set(id, { at: Math.max(at, prior?.at ?? 0), seen: sequence, changed: sequence, until: 0, name: null });
+    }
   }
+  if (rejected) return;
   if (song.authorId) owners.set(path, { id: song.authorId, at });
   else if (previous) previous.at = at;
 }
 
-// Evaluation time orders responses. Also fence reads already in flight at
-// revocation, including two evaluations in the same millisecond.
-export function observe(page: Page, sent: number) {
+// A page and a player can both have outstanding reads. A response rejected
+// for elapsed time fences older requests, including equally timed results.
+const denied = new Map<string, number>();
+let deploymentDenied = 0;
+export type Loss = { evidence: Page; upper: number; sent: number };
+
+export function readExpired(page: Page, time: number, sent: number) {
+  return time >= nextDeadline(page, 0) || sent < deploymentDenied ||
+    communitiesOf(page).some(c => sent < (denied.get(c.communityId) ?? 0));
+}
+
+export function observe(page: Page, sent: number, loss?: { time: number; upper: number }) {
   observed.set(page, ++sequence);
   const at = page.snapshot.evaluatedAtMs;
-  for (const c of communitiesOf(page)) observeCommunity(c, at, sent);
+  const read: Read = {
+    at, sent, rejected: !!loss, seen: sequence,
+    cap: deadline => !loss ? deadline : deadline <= loss.upper ? 0 :
+      Math.min(deadline, loss.time + (deadline - loss.upper)),
+  };
+  if (loss && loss.upper >= page.snapshot.deadlineMs) deploymentDenied = sequence;
+  for (const c of communitiesOf(page)) {
+    if (loss && sent >= (denied.get(c.communityId) ?? 0)) denied.set(c.communityId, sequence);
+    observeCommunity(c, read);
+  }
   if ("authors" in page) {
     const songs = "items" in page ? page.items : page.item.kind === "song" ? [page.item] : [];
     for (const song of songs) {
-      observeAuthor(song, at);
-      observeOffer(song, at, sent);
+      observeAuthor(song, read);
+      observeSong(song, read);
     }
     for (const credit of page.authors) {
       const id = creditKey(credit);
       const old = credits.get(id);
-      if (old && (sent < old.changed || at < old.at)) continue;
-      const until = old && at === old.at && sent < old.seen ?
-        Math.min(old.until, credit.deadlineMs) : credit.deadlineMs;
-      credits.set(id, { at, seen: sequence, changed: old?.changed ?? 0, until });
+      if (!loss && old && (sent < old.changed || at < old.at)) continue;
+      const overlap = old && intersects(read, old) ? old : undefined;
+      const until = Math.min(read.cap(credit.deadlineMs), overlap?.until ?? Infinity);
+      const name = overlap && overlap.name !== credit.displayName ? null : credit.displayName;
+      credits.set(id, { at: Math.max(at, old?.at ?? 0), seen: sequence, changed: old?.changed ?? 0, until, name });
     }
   }
 }
 
-export function limitCredit(credit: Credit, sent = sequence) {
+function limitCredit(credit: Credit, sent = sequence) {
   const grant = credits.get(creditKey(credit));
   if (!grant) return true;
   if (!grant.until || sent < grant.changed) return false;
+  if (credit.displayName !== grant.name) credit.displayName = null;
   credit.deadlineMs = Math.min(credit.deadlineMs, grant.until);
   return true;
 }
@@ -148,27 +159,44 @@ export function restrict(page: Page, time: number, sent = sequence, playback = f
   }
   if ("authors" in page) {
     page.authors = page.authors.filter(a => limitCredit(a, sent));
-    const cap = (song: Song) => {
-      const grant = bindings.get(song.communityId);
-      if (!grant) return;
-      song.deadlineMs = Math.min(song.deadlineMs, grant.until);
-      if (!song.openDraw) return;
-      const offer = offers.get(edition(song));
+    const allowed = (song: Song) => {
       const local = page.communities.find(c => c.communityId === song.communityId);
-      if (!offer || !local?.openDrawCount || !local.countDeadlineMs || offer.interval !== interval(song)) {
-        song.openDraw = null;
-        return;
-      }
-      const end = Math.min(song.openDraw.deadlineMs, offer.until, local.countDeadlineMs, song.deadlineMs);
-      if (time >= end) song.openDraw = null;
-      else song.openDraw.deadlineMs = end;
+      if (!local || lost.has(song.communityId)) return false;
+      const countUntil = local.openDrawCount ? local.countDeadlineMs ?? 0 : 0;
+      return limitSong(song, time, local.deadlineMs, countUntil);
     };
-    if ("items" in page) {
-      page.items = page.items.filter(s => !lost.has(s.communityId));
-      for (const song of page.items) cap(song);
-    } else if (page.item.kind === "song") cap(page.item);
+    if ("items" in page) page.items = page.items.filter(allowed);
+    else if (page.item.kind === "song" && !allowed(page.item)) return false;
   } else if ("items" in page) {
-    page.items = page.items.filter(c => !lost.has(c.communityId));
-  }
+    page.items = page.items.filter(c => !lost.has(c.communityId) && time < c.deadlineMs);
+  } else if (time >= page.item.deadlineMs) return false;
   return lost.size === 0;
+}
+
+export function limitTrack(item: Track, time: number, until = Infinity) {
+  const scope = bindings.get(item.song.communityId);
+  if (!scope?.web2 || scope.origin !== new URL(item.song.songUrl).origin) return false;
+  if (!limitSong(item.song, time, Math.min(until, scope.until), scope.count ? scope.countUntil : 0)) return false;
+  if (item.credit && (item.credit.authorId !== item.song.authorId || !limitCredit(item.credit))) {
+    item.credit = undefined;
+  }
+  return !!item.song.mediaUrl;
+}
+
+export type Membership = { cursor: string; paths: Set<string> };
+export function windowPaths(value: Page): Membership | undefined {
+  if (!("items" in value)) return;
+  const paths = "authors" in value ? value.items.map(songPath) : value.items.map(communityPath);
+  return { cursor: value.pageCursor, paths: new Set(paths) };
+}
+
+export function removeMissing(evidence: Page, prior?: Membership, view?: Page, playing?: Track) {
+  const current = windowPaths(evidence);
+  if (!current || !prior || current.cursor !== prior.cursor) return false;
+  const missing = (path: string) => prior.paths.has(path) && !current.paths.has(path);
+  if (view && "items" in view && view.pageCursor === prior.cursor) {
+    if ("authors" in view) view.items = view.items.filter(song => !missing(songPath(song)));
+    else view.items = view.items.filter(c => !missing(communityPath(c)));
+  }
+  return !!playing && (missing(songPath(playing.song)) || missing(communityPath(playing.song)));
 }

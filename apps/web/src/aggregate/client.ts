@@ -1,4 +1,5 @@
 import { parseStrictJson } from "../../../../packages/core/wire.ts";
+import type { Page } from "./library.ts";
 import {
   deploymentId, parseCommunities, parseCommunity, parsePost, parseSongs,
   type ReadContext,
@@ -19,9 +20,17 @@ export class ApiError extends Error {
   }
 }
 
-// A valid server response lost a grant in transit. Nothing from it may be
-// displayed, but it does not invalidate independently checked permissions.
-export class ExpiredRead extends ApiError {}
+// A response valid when evaluated lost at least one permission in transit.
+// Its evidence can only restrict an existing view, never supply new content.
+export class ExpiredRead extends ApiError {
+  readonly evidence: Page;
+  readonly upper: number;
+  constructor(evidence: Page, upper: number) {
+    super("items" in evidence && upper >= evidence.snapshotExpiresAtMs ? 409 : 0);
+    this.evidence = evidence;
+    this.upper = upper;
+  }
+}
 
 const maxBytes = 1024 * 1024;
 const timeoutMs = 12_000;
@@ -89,7 +98,7 @@ export function createClient(origin: string, platform = browser) {
     return upper;
   }
 
-  async function read<T>(path: string, options: Options, parse: (data: unknown, context: ReadContext) => T) {
+  async function read<T extends Page>(path: string, options: Options, parse: (data: unknown, context: ReadContext) => T) {
     const timeout = AbortSignal.timeout(timeoutMs);
     const signals = [lifecycle.signal, timeout];
     if (options.signal) signals.push(options.signal);
@@ -116,10 +125,6 @@ export function createClient(origin: string, platform = browser) {
       // The device clock can signal a sleep gap but never grants time.
       ensure(elapsed < timeoutMs && Math.abs(platform.wall() - wall - elapsed) < 1000);
       const upper = Math.max(evaluated + Math.ceil(elapsed), estimate(tick));
-      // A cursor can expire after the server's final check. This invalidates
-      // only the ordinal window. It says nothing about the player's grant.
-      if (options.cursor && options.snapshotExpiresAtMs !== undefined &&
-          upper >= options.snapshotExpiresAtMs) throw new ApiError(409);
       ensure(Number.isSafeInteger(upper));
       const context = { deploymentId, nowMs: upper, minEvaluatedAtMs: options.minEvaluatedAtMs };
       let result: T;
@@ -127,10 +132,10 @@ export function createClient(origin: string, platform = browser) {
         result = parse(data, context);
       } catch (error) {
         if (upper === evaluated) throw error;
-        // Distinguish elapsed deadlines from malformed or regressing data.
-        // This diagnostic read cannot authorize data or advance the clock.
-        parse(data, { ...context, nowMs: evaluated });
-        throw new ExpiredRead();
+        // Recheck the complete contract, including identity and ordering.
+        // Even a window expiring in transit can also report a withdrawal.
+        const evidence = parse(data, { ...context, nowMs: evaluated });
+        throw new ExpiredRead(evidence, upper);
       }
       signal.throwIfAborted();
       // The parser must have verified the entire response before advancing time.

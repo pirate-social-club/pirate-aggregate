@@ -11,6 +11,7 @@ import { checkRenewals, refreshGrants } from "./fixtures/web-playback.ts";
 import { checkPages } from "./fixtures/web-pages.ts";
 import { checkRaces } from "./fixtures/web-races.ts";
 import { checkScope } from "./fixtures/web-scope.ts";
+import { checkExpiry } from "./fixtures/web-expiry.ts";
 
 const base = "/v1/" + deploymentId;
 const detail = base + "/posts/" + north + "/" + post;
@@ -246,6 +247,7 @@ test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
         page => checkPages(page, site));
       await checkRaces(site, scenario);
       await checkScope(site, scenario);
+      await checkExpiry(site, scenario);
 
       async function enter(page: Page) {
         await page.goto(web + "/?from=library#/songs");

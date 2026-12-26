@@ -1,6 +1,6 @@
 import { art, button, el, icon, link, playIcon } from "./elements.ts";
-import { artist, edition, Renewal, title, track, trackDeadline, type Community, type Track } from "./library.ts";
-import { checkpoint, limitCredit, observe, restrict } from "./permissions.ts";
+import { artist, edition, Renewal, title, track, trackDeadline, type Track } from "./library.ts";
+import { checkpoint, readExpired, limitTrack, observe, restrict, type Loss } from "./permissions.ts";
 import { ApiError, ExpiredRead, origin, post } from "./transport.ts";
 import type { PostDetail } from "../../../../packages/public-api/contract.ts";
 
@@ -8,7 +8,7 @@ function timestamp(seconds: number) {
   return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
 }
 
-export function makePlayer(clock: () => number | null, changed: (previous: Track, time: number, result: PostDetail | number | ExpiredRead) => void) {
+export function makePlayer(clock: () => number | null, changed: (previous: Track, time: number, result: PostDetail | number | Loss) => void) {
   const bar = el("aside", "player");
   bar.hidden = true;
   bar.dataset.testid = "player";
@@ -125,18 +125,12 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     if (reason) label.append(message);
   }
 
-  function limit(c: Community, time: number) {
-    if (!current || current.song.communityId !== c.communityId) return;
-    if (!c.httpsVerified || !c.discoveryFresh || c.canonicalOrigin !== new URL(current.song.songUrl).origin ||
-        time >= c.deadlineMs) return stop();
-    if (current.song.deadlineMs > c.deadlineMs) {
-      current.song = { ...current.song, deadlineMs: c.deadlineMs };
-      capped = request;
-    }
-    if (current.credit && !limitCredit(current.credit)) current.credit = undefined;
-    performer.textContent = artist(current, time);
-    expiry = trackDeadline(current, time);
-    renewal.schedule(time, expiry, true);
+  function limit(time: number, until = Infinity) {
+    if (!current) return;
+    // Keep the old artwork and labels separate until adopt can update the DOM.
+    const item = structuredClone(current);
+    if (!limitTrack(item, time, until)) return stop();
+    adopt(item, time, "list");
   }
 
   function adopt(item: Track, time: number, source: "player" | "list" | "post" = "player") {
@@ -154,7 +148,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     if (current?.song.artworkUrl !== s.artworkUrl) {
       label.replaceChildren(art(s.postId, s.artworkUrl), info);
     }
-    current = { ...item };
+    current = structuredClone(item);
     name.textContent = title(s);
     performer.textContent = artist(item, time);
     label.href = edition(s);
@@ -199,6 +193,10 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     request = controller;
     const { communityId, postId } = previous.song;
     const sent = checkpoint();
+    function lost(time: number, { evidence, upper }: Omit<Loss, "sent">) {
+      changed(previous, time, { evidence, upper, sent });
+      if (current && !controller.signal.aborted) renewal.defer(true);
+    }
     try {
       const detail = await post(communityId, postId, {
         signal: controller.signal, minEvaluatedAtMs: previous.evaluated,
@@ -207,19 +205,16 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
       const time = clock();
       if (time === null) return;
       if (detail.item.kind !== "song") throw new ApiError(404);
-      if (time >= detail.item.deadlineMs) {
-        if (current && !controller.signal.aborted) renewal.defer(true);
-        return;
-      }
+      if (readExpired(detail, time, sent)) return lost(time, { evidence: detail, upper: time });
       observe(detail, sent);
-      if (!restrict(detail, time, sent, true)) return stop();
+      if (!restrict(detail, time, sent, true)) return lost(time, { evidence: detail, upper: time });
       const revoked = !detail.item.mediaUrl || edition(previous.song) !== edition(detail.item) ||
         previous.song.songUrl !== detail.item.songUrl;
       if (revoked) stop("This recording is no longer available.");
       else {
         if (!current || controller.signal.aborted) return;
         if (detail.snapshot.evaluatedAtMs < current.evaluated) {
-          limit(detail.communities[0], time);
+          limit(time, detail.communities[0].deadlineMs);
           // A list may advance the evaluation but cannot extend playback.
           // This out-of-order response used up the early check, so read again.
           if (current) renewal.defer();
@@ -232,11 +227,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
       if (controller.signal.aborted) return;
       const time = clock();
       if (time !== null) {
-        if (error instanceof ExpiredRead) {
-          if (current && !controller.signal.aborted) renewal.defer(true);
-          changed(previous, time, error);
-          return;
-        }
+        if (error instanceof ExpiredRead) return lost(time, error);
         stop("Playback stopped. Try the song again.");
         changed(previous, time, error instanceof ApiError ? error.status : 0);
       }

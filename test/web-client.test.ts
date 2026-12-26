@@ -159,8 +159,35 @@ test("a cursor expiring in transit restarts only the window and cannot change ac
   state.body = JSON.stringify({ ...next, snapshotExpiresAtMs });
   state.latency = 80;
   await assert.rejects(client.songs(undefined, { cursor, snapshotExpiresAtMs,
-    minEvaluatedAtMs: first.snapshot.evaluatedAtMs }), { status: 409 });
+    minEvaluatedAtMs: first.snapshot.evaluatedAtMs }), e => e instanceof ExpiredRead && e.status === 409 &&
+      "items" in e.evidence && e.evidence.pageCursor === cursor && e.upper === snapshotExpiresAtMs);
   assert.equal(client.now(), upper + state.latency);
+});
+
+test("only fully validated, non-regressing responses can report a shorter expired grant", async () => {
+  const { client, state } = setup();
+  await client.songs();
+  const upper = client.now();
+  const detail = publicApiFixtures(start + 1000).songDetail;
+  assert.ok(detail.item.kind === "song");
+  detail.item.deadlineMs = start + 1200;
+  detail.item.openDraw = null;
+  detail.communities[0].openDrawCount = 0;
+  state.body = JSON.stringify(detail);
+  state.latency = 200;
+  await assert.rejects(client.post(communityId, postId), error => {
+    assert.ok(error instanceof ExpiredRead);
+    assert.equal(error.upper, start + 1200);
+    assert.deepEqual(error.evidence, detail);
+    return true;
+  });
+  assert.equal(client.now(), upper + state.latency);
+  const invalid = (error: unknown) => error instanceof ApiError && !(error instanceof ExpiredRead);
+  await assert.rejects(client.post(communityId, postId, { minEvaluatedAtMs: start + 1001 }), invalid);
+  await assert.rejects(client.post(communityId, communityId), invalid);
+  state.body = JSON.stringify({ ...detail, extra: true });
+  await assert.rejects(client.post(communityId, postId), invalid);
+  assert.equal(client.now(), upper + 4 * state.latency);
 });
 
 test("an earlier player check leaves the adopted page deadline eligible for renewal", () => {
