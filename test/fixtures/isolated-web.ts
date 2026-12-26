@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { Browser, Page, Request } from "playwright";
+import type { Browser, Page } from "playwright";
 import { deploymentId } from "../../packages/public-api/contract.ts";
 import { installClock } from "./web-clicks.ts";
 import type { Site } from "./web-site.ts";
@@ -14,16 +14,18 @@ export type Size = keyof typeof screens;
 export const documents = new WeakMap<Page, string>();
 export const firstDetails = new WeakMap<Page, { url: string; body: unknown }>();
 
-export async function isolated(browser: Browser, site: Pick<Site, "web" | "api">, size: Size, run: (page: Page) => Promise<void>,
+type Target = Pick<Site, "web" | "api"> | { web: string; loopbackHttps: true };
+
+export async function isolated(browser: Browser, site: Target, size: Size, run: (page: Page) => Promise<void>,
   afterHtml?: () => Promise<void>, mirrorEntry = false, destination?: string) {
-  const { web, api } = site;
+  const { web } = site;
+  const api = "api" in site ? site.api : undefined;
   assert.equal(web, "https://aggregate.invalid");
-  assert.match(api, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/);
+  if (api !== undefined) assert.match(api, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/);
   const context = await browser.newContext({
     viewport: screens[size], isMobile: size === "phone", hasTouch: size === "phone",
     serviceWorkers: "block", timezoneId: "UTC", permissions: ["clipboard-read", "clipboard-write"],
   });
-  const discarded: Request[] = [];
   try {
     context.setDefaultTimeout(10_000);
     const page = await context.newPage();
@@ -32,7 +34,10 @@ export async function isolated(browser: Browser, site: Pick<Site, "web" | "api">
     const errors: Error[] = [];
     page.on("pageerror", error => errors.push(error));
     let blocked = 0, handoffs = 0;
-    await context.route("**/*", async route => {
+    // The journey uses a native loopback HTTPS connection, including images
+    // and ranges Chromium may cancel. Intercept only attempts to leave it.
+    // The share suite still needs its relay for the mirror and held JSON.
+    await context.route(url => api !== undefined || url.origin !== web || !!url.username || !!url.password, async route => {
       const req = route.request();
       const url = new URL(req.url());
       const headers = await req.allHeaders();
@@ -47,7 +52,7 @@ export async function isolated(browser: Browser, site: Pick<Site, "web" | "api">
       // comes from the configured aggregate, including the artwork.
       const staticFile = mirrorEntry && url.origin === mirror &&
         ["/index.html", "/styles.css", "/app.js"].includes(url.pathname);
-      if ((!staticFile && url.origin !== web) || url.username || url.password || req.method() !== "GET" ||
+      if (!api || (!staticFile && url.origin !== web) || url.username || url.password || req.method() !== "GET" ||
           headers.cookie || headers.authorization || headers.referer) {
         blocked++;
         return route.abort();
@@ -67,18 +72,7 @@ export async function isolated(browser: Browser, site: Pick<Site, "web" | "api">
           response.headers()["content-type"]?.startsWith("application/json")) {
         firstDetails.set(page, { url: req.url(), body: await response.json() });
       }
-      try {
-        await route.fulfill({ response });
-      } catch (error) {
-        // A redraw or a top-level handoff can cancel an old image while
-        // the real HTTP read is in flight. Require Chromium's cancellation
-        // event for that exact request before accepting the scenario.
-        if (req.resourceType() !== "image" || !url.pathname.endsWith("/artwork") ||
-            !(error instanceof Error) || !error.message.includes("Route is already handled!")) {
-          throw new Error(`Failed to deliver ${req.resourceType()} ${url.pathname}`, { cause: error });
-        }
-        discarded.push(req);
-      }
+      await route.fulfill({ response });
     });
     await run(page);
     assert.equal(handoffs, destination ? 1 : 0);
@@ -92,9 +86,6 @@ export async function isolated(browser: Browser, site: Pick<Site, "web" | "api">
     // real HTTP read before closing the context, even on assertion failure.
     try {
       await context.unrouteAll({ behavior: "wait" });
-      for (const req of discarded) {
-        assert.equal(req.failure()?.errorText, "net::ERR_ABORTED", "Missing Chromium cancellation for " + req.url());
-      }
     } finally {
       await context.close();
     }

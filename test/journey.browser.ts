@@ -3,7 +3,6 @@ import { cp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { chromium } from "playwright";
 import { keccak256 } from "viem";
 import { buildWeb } from "../apps/web/build.ts";
 import { parseDeploymentRegistry } from "../packages/core/deployments.ts";
@@ -12,6 +11,7 @@ import { createReadService } from "../services/public-api.ts";
 import { exercise } from "./fixtures/journey-browser.ts";
 import { directoryCode, ingest, postsCode } from "./fixtures/journey-chain.ts";
 import { discover } from "./fixtures/journey-discovery.ts";
+import { withJourneyBrowser } from "./fixtures/journey-https.ts";
 import { checkPublished, rejectWrongPins } from "./fixtures/journey-http.ts";
 import { inputs } from "./fixtures/journey-inputs.ts";
 import { prepareMedia } from "./fixtures/journey-media.ts";
@@ -44,53 +44,50 @@ async function fixtureService(root: string) {
 }
 
 test("Synthetic journey from dual-source ingestion to Chromium and withdrawal", { timeout: 120_000 }, async () => {
-  const browser = await chromium.launch({ args: ["--host-resolver-rules=MAP * ~NOTFOUND"] });
   let time = start;
   const clock = () => time;
-  try {
-    await withDatabase(clock, async (pool, config, root) => {
-      const { deployment, create } = await fixtureService(root);
-      const web = "https://aggregate.invalid", webRoot = join(root, "web");
-      await buildWeb({ origin: web, reportUrl: null, outdir: webRoot });
-      const artwork: Buffer[] = [];
-      const canvas = await browser.newPage({ offline: true });
-      try {
-        for (const i of inputs.keys()) artwork.push(await print(canvas, i));
-      } finally {
-        await canvas.close();
-      }
+  await withDatabase(clock, async (pool, config, root) => {
+    const { deployment, create } = await fixtureService(root);
+    const web = "https://aggregate.invalid", webRoot = join(root, "web");
+    await buildWeb({ origin: web, reportUrl: null, outdir: webRoot });
+    const service = create({ ...config, aggregateOrigin: web, webRoot });
+    try {
+      await withJourneyBrowser(root, service.server, async browser => {
+        const artwork: Buffer[] = [];
+        const canvas = await browser.newPage({ offline: true });
+        try {
+          for (const i of inputs.keys()) artwork.push(await print(canvas, i));
+        } finally {
+          await canvas.close();
+        }
 
-      const advance = (offset: number) => {
-        assert.ok(start + offset >= time);
-        time = start + offset;
-      };
-      const blobs = createFileBlobStorage(config.blobRoot);
-      const { publications, hydrate } = await prepareMedia(deployment, inputs, artwork, clock);
-      const began = performance.now();
-      await ingest(pool, deployment, publications, clock);
-      await hydrate(pool, blobs);
-      const withdraw = await discover(pool, config.schema, blobs, deployment, publications, clock);
-      console.log("JOURNEY scanner through discovery ms", Math.round(performance.now() - began));
+        const advance = (offset: number) => {
+          assert.ok(start + offset >= time);
+          time = start + offset;
+        };
+        const blobs = createFileBlobStorage(config.blobRoot);
+        const { publications, hydrate } = await prepareMedia(deployment, inputs, artwork, clock);
+        const began = performance.now();
+        await ingest(pool, deployment, publications, clock);
+        await hydrate(pool, blobs);
+        const withdraw = await discover(pool, config.schema, blobs, deployment, publications, clock);
+        console.log("JOURNEY scanner through discovery ms", Math.round(performance.now() - began));
 
-      const normal = createReadService(config);
-      try {
-        await rejectWrongPins(await listen(normal.server));
-      } finally {
-        await normal.close();
-      }
+        const normal = createReadService(config);
+        try {
+          await rejectWrongPins(await listen(normal.server));
+        } finally {
+          await normal.close();
+        }
 
-      const service = create({ ...config, aggregateOrigin: web, webRoot });
-      try {
         const api = await listen(service.server);
         const { checkWithdrawal, checkExpiry } = await checkPublished(api, web, publications, clock);
-        await exercise(browser, web, api, publications, start, advance, withdraw, checkWithdrawal);
+        await exercise(browser, web, publications, start, advance, withdraw, checkWithdrawal);
         await checkExpiry(advance, start);
         console.log("JOURNEY independent item expiry at", clock() - start, "logical ms");
-      } finally {
-        await service.close();
-      }
-    });
-  } finally {
-    await browser.close();
-  }
+      });
+    } finally {
+      await service.close();
+    }
+  });
 });
