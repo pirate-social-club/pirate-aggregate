@@ -1,0 +1,363 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import test from "node:test";
+import pg from "pg";
+import { sha256Hex } from "../packages/core/identity.ts";
+import { admitDeployment, withTransaction } from "../packages/db/store.ts";
+import { pins } from "../packages/public-api/authority.ts";
+import { deploymentId, parseCommunities, parseCommunity, parseDeployments, parseHealth,
+  parsePost, parseSongs } from "../packages/public-api/contract.ts";
+import { createReadHandler } from "../packages/public-api/http.ts";
+import { openIsolatedTestDatabase } from "./fixtures/isolated-deployments.ts";
+import { seed, start, north, south, east, west, post, second, block, anchor,
+  sourceText, lines, author, publisher, generation } from "./fixtures/public-projection.ts";
+
+test("anonymous HTTP reads use the published projection and renewable ordinal windows", async t => {
+  const db = await openIsolatedTestDatabase(process.env.DATABASE_URL);
+  const { pool } = db;
+  let createdRoles = false;
+  t.after(async () => {
+    try {
+      if (createdRoles) {
+        await db.adminPool.query(`DROP SCHEMA ${db.schemaName} CASCADE`);
+        await db.adminPool.query("DROP ROLE aggregate_reader, aggregate_snapshot_writer");
+      }
+    } finally {
+      await db.close();
+    }
+  });
+  await admitDeployment(pool, pins);
+  await pool.query(`INSERT INTO feed_snapshots VALUES
+    (gen_random_uuid(),$1,'songs','legacy',$2,0,1,2)`, [deploymentId,anchor]);
+  await pool.query(`INSERT INTO feed_snapshot_items (snapshot_id,ordinal,item_kind,community_id)
+    SELECT snapshot_id,0,'community',$1 FROM feed_snapshots`, [north]);
+  const ddl = await readFile(new URL("../sql/0003_public_reads.sql", import.meta.url), "utf8");
+  await t.test("migration refuses either role with inherited projection writes", async () => {
+    for (const role of ["aggregate_reader", "aggregate_snapshot_writer"]) {
+      await assert.rejects(withTransaction(pool, async client => {
+        await client.query(`CREATE ROLE ${role} NOLOGIN INHERIT`);
+        await client.query(`CREATE ROLE ${db.schemaName}_editor NOLOGIN`);
+        await client.query(`GRANT UPDATE ON communities TO ${db.schemaName}_editor`);
+        await client.query(`GRANT ${db.schemaName}_editor TO ${role}`);
+        await client.query(ddl);
+      }), { code: "42710", message: `role "${role}" already exists` });
+      assert.equal((await pool.query("SELECT * FROM feed_snapshot_items")).rowCount, 1);
+    }
+  });
+  await withTransaction(pool, async client => { await client.query(ddl); });
+  createdRoles = true;
+  for (const relation of ["feed_snapshots","feed_snapshot_items"]) {
+    assert.equal((await pool.query("SELECT * FROM " + relation)).rowCount, 0);
+  }
+  const restricted = (role: string) => new pg.Pool({
+    connectionString: process.env.DATABASE_URL, options: `-c search_path=${db.schemaName} -c role=${role}`,
+  });
+  const reader = restricted("aggregate_reader"), writer = restricted("aggregate_snapshot_writer");
+  t.after(async () => { await Promise.all([reader.end(), writer.end()]); });
+  assert.equal((await reader.query("SELECT current_user")).rows[0].current_user, "aggregate_reader");
+  assert.equal((await writer.query("SELECT current_user")).rows[0].current_user, "aggregate_snapshot_writer");
+  for (const [connection, statement] of [
+    [reader, "UPDATE communities SET policy_state='ok'"],
+    [reader, "DELETE FROM feed_snapshots"],
+    [reader, "SELECT storage_path FROM blob_objects"],
+    [writer, "UPDATE deployments SET enabled=false"],
+    [writer, "SELECT * FROM posts"],
+    [writer, "UPDATE feed_snapshots SET projection_version=0"],
+  ] as const) await assert.rejects(connection.query(statement), { code: "42501" });
+
+  const { blobs, publish, digest } = await seed(pool);
+  let now = start, sent = start, calls = 0;
+  const server = createServer(createReadHandler({ reader, writer, blobs,
+    clock: () => calls++ === 0 ? now : sent }));
+  server.listen(0, "localhost");
+  await once(server, "listening");
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const origin = "http://localhost:" + (server.address() as AddressInfo).port;
+  const base = "/v1/" + deploymentId;
+  const ctx = () => ({ deploymentId, nowMs: now });
+  const detailPath = "/posts/" + north + "/" + post;
+  async function fetchPath(path: string, status = 200, method = "GET", headers: Record<string,string> = {}) {
+    calls = 0;
+    const res = await fetch(origin + (path.startsWith("/v1/") ? "" : base) + path, { method, headers });
+    const raw = await res.text();
+    assert.equal(res.status, status, path + " " + raw.slice(0,200));
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("access-control-allow-origin"), "*");
+    assert.equal(res.headers.get("access-control-allow-methods"), "GET, HEAD, OPTIONS");
+    assert.equal(res.headers.get("access-control-allow-headers"), "Range, If-Range");
+    assert.equal(res.headers.get("access-control-allow-credentials"), null);
+    assert.equal(res.headers.get("set-cookie"), null);
+    if (method === "HEAD" || status === 204) {
+      assert.equal(raw, "");
+      return null;
+    }
+    const data = JSON.parse(raw);
+    if (status >= 400) {
+      assert.deepEqual(Object.keys(data).sort(), ["error","message","retryable"]);
+      assert.ok(Buffer.byteLength(raw) <= 4096);
+      if (status === 409) assert.equal(data.error, "cursor_invalidated");
+    }
+    if (data.snapshot) {
+      assert.equal(res.headers.get("x-pirate-snapshot-block"), data.snapshot.blockNumber);
+      assert.equal(res.headers.get("x-pirate-evaluated-at"), String(now));
+    }
+    return data;
+  }
+  async function detail() {
+    const result = parsePost(await fetchPath(detailPath), { ...ctx(), communityId: north, postId: post });
+    if (result.item.kind !== "song") assert.fail("Expected a song");
+    return result.item;
+  }
+  async function community(id = north) {
+    return parseCommunity(await fetchPath("/communities/" + id), { ...ctx(), communityId: id }).item;
+  }
+  const health = async () => parseHealth(await fetchPath("/health"), deploymentId);
+  const songs = async () => parseSongs(await fetchPath("/songs"), ctx());
+  const page = async (cursor?: string, snapshotExpiresAtMs?: number) => parseSongs(
+    await fetchPath("/songs?limit=1" + (cursor ? "&cursor=" + cursor : "")),
+    { ...ctx(), cursor, snapshotExpiresAtMs, limit: 1 });
+
+  await t.test("routes, headers, anonymous scope and bounded health", async () => {
+    assert.equal(parseDeployments(await fetchPath("/v1/deployments")).deployments[1].enabled, false);
+    for (const invalid of ["/v1/megaeth-4326-v1/health","/posts/invalid/" + post,"/communities/",
+      "/health?cursor=123","/songs?limit=0","/songs?limit=01","/songs?limit=51","/songs?limit=1&limit=1",
+      "/songs?rating=general","/songs?cursor=short","/songs?community=" + north.toUpperCase(),
+      "/communities?limit=101","/songs?kind=song",detailPath + "?limit=1","/feed"]) await fetchPath(invalid,400);
+    await fetchPath("/songs",400,"POST");
+    await fetchPath("/songs",400,"GET",{ cookie: "invalid" });
+    await fetchPath("/songs",400,"GET",{ authorization: "invalid" });
+    await fetchPath(detailPath,200,"HEAD");
+    await fetchPath(detailPath,204,"OPTIONS");
+    await fetchPath("/posts/" + west + "/" + post,404,"HEAD");
+    assert.deepEqual((await health()).communityCounts, { fresh: 2, stale: 1, bare: 1 });
+    for (const [internal, coarse] of [["deployment_pin_mismatch","pins"],["dual_source_header_mismatch","history"],
+      ["chain_reorg_detected","reconciliation"],["sensitive diagnostics","other"]]) {
+      await pool.query("UPDATE deployments SET freeze_reason=$1",[internal]);
+      const h = await health();
+      assert.equal(h.freezeReason, coarse);
+      assert.deepEqual(h.communityCounts, { fresh: 0, stale: 0, bare: 0 });
+      assert.ok(!JSON.stringify(h).includes(internal));
+      await fetchPath("/songs?cursor=unknown_window_01",503);
+    }
+    await pool.query("UPDATE deployments SET freeze_reason=NULL");
+    await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp(1)");
+    assert.equal((await health()).freezeReason, "freshness");
+    await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)",[start/1000]);
+  });
+
+  await t.test("stale Web2, independent proofs, scoped credits and exact off-page counts", async () => {
+    const dir = parseCommunities(await fetchPath("/communities"), ctx());
+    assert.deepEqual(dir.items.map(c => c.communityId), [north,south,east,west].sort());
+    const stale = await community(east);
+    assert.ok(stale.httpsVerified && !stale.discoveryFresh);
+    assert.equal(stale.communityUrl, null);
+    assert.equal(stale.canonicalOrigin, null);
+    assert.equal(stale.openDrawCount, null);
+    assert.equal((await community(west)).httpsVerified, false);
+    const filtered = parseSongs(await fetchPath("/songs?community=" + south), { ...ctx(), communityId: south });
+    assert.deepEqual(filtered.items.map(i => i.communityId), [south]);
+    const list = await songs();
+    assert.deepEqual(list.items.map(i => i.postId), [post,second,post]);
+    assert.deepEqual(list.authors.map(a => a.displayName), ["Credit 0","Credit 1"]);
+    assert.equal(list.authors[0].authorId, list.authors[1].authorId);
+    assert.notEqual(list.authors[0].authorUrl, list.authors[1].authorUrl);
+    const first = await page();
+    assert.equal(first.communities[0].openDrawCount, 2);
+    assert.equal(first.communities[0].countDeadlineMs, start+3000);
+    assert.equal(first.items[0].openDraw?.deadlineMs, start+9000);
+    assert.equal(first.items[0].openDraw?.rewardPillUrl, first.items[0].karaokeUrl);
+    assert.equal(first.items[0].deadlineMs, start+27000);
+    assert.equal(first.authors[0].deadlineMs, start+6000);
+    assert.equal((await detail()).lyrics, sourceText);
+    await blobs.put(digest, Buffer.from("{}"));
+    assert.equal((await detail()).lyrics, null);
+    await pool.query("UPDATE community_discovery_state SET display_json=jsonb_set(display_json,'{lang}',to_jsonb(repeat('x',65))) WHERE community_id=$1",[north]);
+    assert.equal((await community()).discoveryFresh, false);
+    assert.deepEqual((await songs()).communities.map(c => c.communityId), [south]);
+    await pool.query("UPDATE community_discovery_state SET display_json=jsonb_set(display_json,'{lang}',to_jsonb('en'::text))");
+    await pool.query("UPDATE post_revisions SET original_title=repeat('x',201) WHERE community_id=$1",[north]);
+    const valid = await songs();
+    assert.deepEqual(valid.authors.map(a => a.communityId), [south]);
+    assert.equal((await community()).openDrawCount, 0);
+    await pool.query("UPDATE post_revisions SET original_title='Track'");
+    await pool.query("UPDATE community_post_overlays SET catalog_state='waiting' WHERE post_id=$1",[second]);
+    const waiting = (await songs()).items[1];
+    assert.equal(waiting.karaokeUrl, null);
+    assert.equal(waiting.openDraw, null);
+    assert.equal((await community()).openDrawCount, 1);
+    await pool.query("UPDATE community_post_overlays SET catalog_state='published'");
+  });
+
+  await t.test("holds, moderation, policy, tombstones and binding loss reauthorize the same window", async () => {
+    const first = await page();
+    const renew = () => page(first.pageCursor, first.snapshotExpiresAtMs);
+    const hold = `INSERT INTO adverse_holds
+      (hold_id,deployment_id,scope_kind,community_id,target_id,proof_type,reason_code,
+       observed_block_number,observed_block_hash,log_identity)
+      VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,'held',39000001,$6,'event')`;
+    await pool.query(hold,[deploymentId,"proof_type",north,null,"web2",anchor]);
+    assert.equal((await community()).httpsVerified, false);
+    assert.equal((await renew()).items.length, 0);
+    await pool.query(hold,[deploymentId,"community",north,null,null,anchor]);
+    await fetchPath("/communities/" + north,404);
+    await pool.query("DELETE FROM adverse_holds");
+    await pool.query(hold,[deploymentId,"post",north,post,null,anchor]);
+    assert.equal((await renew()).items.length, 0);
+    assert.equal((await community()).openDrawCount, 1);
+    await pool.query("DELETE FROM adverse_holds");
+    await pool.query(hold,[deploymentId,"deployment",null,null,null,anchor]);
+    await fetchPath(detailPath,503);
+    await pool.query("DELETE FROM adverse_holds");
+    const mod = `INSERT INTO moderation_overrides
+      (override_id,deployment_id,scope_kind,community_id,target_id,action,reason_code)
+      VALUES(gen_random_uuid(),$1,'post',$2,$3,$4,'review')`;
+    await pool.query(mod,[deploymentId,north,post,"suppress_media"]);
+    assert.equal((await renew()).items[0].mediaUrl, null);
+    await pool.query(mod,[deploymentId,north,post,"hide"]);
+    await fetchPath(detailPath,404);
+    await pool.query("UPDATE moderation_overrides SET cleared_at=now() WHERE action='hide'");
+    assert.equal((await detail()).mediaUrl, null);
+    await pool.query("DELETE FROM moderation_overrides");
+    await pool.query("UPDATE community_discovery_state SET bound_origin_rev=2 WHERE community_id=$1",[north]);
+    assert.equal((await community()).canonicalOrigin, null);
+    await pool.query("UPDATE community_discovery_state SET bound_origin_rev=1");
+    await pool.query("UPDATE config_revisions SET validation_state='missing' WHERE community_id=$1",[north]);
+    assert.equal((await community()).policyState, "pending");
+    await pool.query("UPDATE config_revisions SET validation_state='ok'");
+    await pool.query("INSERT INTO publisher_revocations VALUES($1,$2,$3,$4,$5,1)",
+      [deploymentId,north,pins.posts.address,publisher,block]);
+    assert.equal((await renew()).items.length, 0);
+    await pool.query("DELETE FROM publisher_revocations");
+    await pool.query("INSERT INTO discovery_post_tombstones VALUES($1,$2,$3,$4,5,NULL)",[deploymentId,north,generation,post]);
+    await fetchPath(detailPath,404);
+    await pool.query("DELETE FROM discovery_post_tombstones");
+    for (const gate of ["lost_files=true","visible=false","approved_for_display=false",
+        "catalog_state='unavailable'","bound_generation='retired'","item_expires_at_ms="+start]) {
+      await pool.query("UPDATE community_post_overlays SET " + gate + " WHERE community_id=$1",[north]);
+      assert.equal((await renew()).items.length, 0);
+      await pool.query(`UPDATE community_post_overlays SET lost_files=false,visible=true,approved_for_display=true,
+        catalog_state='published',bound_generation=$1,item_expires_at_ms=NULL WHERE community_id=$2`,[generation,north]);
+    }
+    await pool.query("UPDATE communities SET web2_valid_until=$1 WHERE community_id=$2",[start/1000,north]);
+    assert.deepEqual((await community()).proofs, { web2: false, hns: true });
+    await pool.query("UPDATE communities SET web2_valid_until=$1 WHERE community_id=$2",[start/1000+3600,north]);
+    await pool.query("UPDATE community_authors SET bound_generation='retired' WHERE community_id=$1",[north]);
+    assert.equal((await renew()).items[0].authorId, null);
+    await pool.query("UPDATE community_authors SET bound_generation=$1",[generation]);
+    await pool.query("UPDATE proof_authorities SET generation=2 WHERE proof_type='web2'");
+    assert.equal((await community()).httpsVerified, false);
+    await pool.query("UPDATE proof_authorities SET generation=1");
+  });
+
+  await t.test("original ordinals, edition recovery, changed bindings and exact lyrics identity", async () => {
+    const first = await page();
+    const renew = () => page(first.pageCursor, first.snapshotExpiresAtMs);
+    assert.deepEqual(await renew(), first);
+    const cursor = "&cursor=" + first.pageCursor;
+    for (const path of ["/communities?limit=1","/songs?limit=2","/songs?limit=1&community="+north]) {
+      await fetchPath(path + cursor,409);
+    }
+    await fetchPath("/songs?limit=1" + cursor.replace("_0_","_1_"),409);
+    await pool.query("UPDATE community_post_overlays SET withdrawn=true WHERE community_id=$1 AND post_id=$2",[north,post]);
+    const hole = await renew();
+    assert.deepEqual([hole.items,hole.communities,hole.authors], [[],[],[]]);
+    assert.ok(hole.hasMore && hole.nextCursor);
+    assert.equal((await page(hole.nextCursor)).items[0].postId, second);
+    await fetchPath(detailPath,404);
+    await pool.query("UPDATE community_post_overlays SET withdrawn=false");
+    await publish(north, post, 4, 2, { postId: second });
+    assert.equal((await renew()).items.length, 0);
+    assert.equal((await detail()).lyrics, null);
+    await pool.query("UPDATE post_revisions SET quarantined=true WHERE revision=2");
+    await pool.query("UPDATE posts SET recovery_state='recovered',displayed_rev=1 WHERE chain_latest_rev=2");
+    await fetchPath(detailPath,404);
+    await pool.query(`UPDATE community_post_overlays o SET chain_revision=1,manifest_sha256=r.manifest_sha256
+      FROM post_revisions r WHERE r.community_id=o.community_id AND r.post_id=o.post_id AND r.revision=1`);
+    assert.equal((await detail()).recoveryState, "recovered");
+    await publish(north,post,4,3,{ revision: 1 });
+    assert.equal((await detail()).lyrics, null);
+    await publish(north,post,4,4,{ sourceSha256: anchor });
+    assert.equal((await detail()).lyrics, null);
+    let revision = 5;
+    for (const invalid of [
+      { authorId: author },
+      { language: "invalid!" },
+      { lines: [lines[0]] },
+      { lines: [{ ...lines[0], text: lines[0].text.trim() }, lines[1]] },
+      { lines: [lines[0], { ...lines[1], lineId: lines[0].lineId }] },
+      { lines: [lines[0], { ...lines[1], lineVersion: 1000001 }] },
+      { lines: [lines[0], { ...lines[1], order: 0 }] },
+      { lines: [lines[0], { ...lines[1], extra: true }] },
+      { lines: [lines[0], { ...lines[1], lineId: "0x" + "0".repeat(64) }] },
+    ]) {
+      await publish(north, post, 4, revision++, invalid);
+      assert.equal((await detail()).lyrics, null);
+    }
+    await publish(north, post, 4, revision++, { sourceText: "", sourceSha256: sha256Hex(""), lines: [] });
+    assert.equal((await detail()).lyrics, "");
+    await publish(north, post, 4, revision);
+    assert.equal((await detail()).lyrics, sourceText);
+  });
+
+  await t.test("clock at send, independent expiry, projection advance, lost anchor, reconciliation and cleanup", async () => {
+    const first = await page();
+    const renew = () => page(first.pageCursor, first.snapshotExpiresAtMs);
+    sent = start + 3000;
+    await fetchPath(detailPath,503);
+    now = sent;
+    assert.equal((await renew()).communities[0].openDrawCount, 1);
+    sent = start + 6000;
+    await fetchPath(detailPath,503);
+    now = sent;
+    assert.equal((await renew()).items[0].authorId, null);
+    sent = start + 9000;
+    await fetchPath(detailPath,503);
+    now = sent;
+    const closed = await detail();
+    assert.equal(closed.openDraw, null);
+    assert.ok(closed.karaokeUrl && closed.deadlineMs > now);
+    const advanced = sha256Hex("advanced");
+    await pool.query("INSERT INTO block_headers VALUES($1,$2,$3,$4,$5,true)",[deploymentId,block+1,advanced,anchor,start/1000]);
+    await pool.query(`UPDATE deployments SET served_block=$1,reconciled_block=$1,scanned_block=$1,
+      served_block_hash=$2,reconciled_block_hash=$2,scanned_block_hash=$2,
+      served_block_ts=$3,reconciled_block_ts=$3,projection_version=projection_version+1`,
+      [block+1,advanced,start/1000]);
+    assert.equal((await renew()).snapshot.blockHash, advanced);
+    await pool.query("UPDATE block_headers SET canonical=false WHERE block_hash=$1",[anchor]);
+    await fetchPath("/songs?limit=1&cursor="+first.pageCursor,409);
+    await pool.query("UPDATE block_headers SET canonical=true");
+    const dir = parseCommunities(await fetchPath("/communities"), ctx());
+    await pool.query("UPDATE communities SET listed_at_block=false WHERE community_id=$1",[west]);
+    const updated = parseCommunities(await fetchPath("/communities?cursor="+dir.pageCursor),
+      { ...ctx(), cursor: dir.pageCursor, snapshotExpiresAtMs: dir.snapshotExpiresAtMs });
+    assert.equal(updated.items.length, 3);
+    await pool.query("UPDATE deployments SET reconciliation_version=1");
+    await fetchPath("/communities?cursor="+dir.pageCursor,409);
+    await pool.query("UPDATE community_discovery_state SET bound_reconciliation_version=1");
+    const current = await page();
+    now = sent = start + 27000;
+    assert.equal((await page(current.pageCursor)).items.length, 0);
+    assert.equal((await community()).discoveryFresh, false);
+    now = sent = current.snapshotExpiresAtMs;
+    await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)",[now/1000]);
+    await fetchPath("/songs?limit=1&cursor="+current.pageCursor,409);
+    const before = (await pool.query("SELECT * FROM feed_snapshots")).rowCount!;
+    await page();
+    const after = (await pool.query("SELECT * FROM feed_snapshots")).rowCount!;
+    assert.equal(after, before-Math.min(8,before)+1);
+    await pool.query(`INSERT INTO feed_snapshots
+       (snapshot_id,deployment_id,endpoint,filters_hash,block_hash,projection_version,reconciliation_version,
+        created_at_ms,expires_at_ms,member_count,slot)
+      SELECT gen_random_uuid(),$1,'songs',$2,$2,1,1,$3,$4,0,n FROM generate_series(1,256) AS slots(n)
+      WHERE NOT EXISTS (SELECT FROM feed_snapshots WHERE slot=n)`,[deploymentId,advanced,now,now+300000]);
+    await pool.query("UPDATE feed_snapshots SET created_at_ms=$1,expires_at_ms=$2",[now,now+300000]);
+    await fetchPath("/communities",429);
+    assert.equal((await pool.query("SELECT slot FROM feed_snapshots")).rowCount, 256);
+    now = sent = now-1;
+    assert.equal((await health()).freezeReason, "freshness");
+    await fetchPath("/communities",503);
+  });
+});

@@ -1,6 +1,6 @@
 # Pirate Aggregate Site Specification (v1, Revision 4)
 
-Phase 1 clarifies the aggregate public responses in section 7. The frozen community protocol and schema are unchanged.
+Phase 1 clarifies the aggregate public responses in section 7. The community protocol is unchanged. The aggregate adds a migration for public read windows.
 
 The community baseline is `pirate-operators` at `5f686caf7f87669ad3b0fda1333cd3aa5b2b32f9` (batch 30). Section 11 lists the separate checks required before public traffic.
 
@@ -765,6 +765,10 @@ CREATE TABLE feed_snapshots (
   filters_hash TEXT NOT NULL,
   block_hash TEXT NOT NULL,
   projection_version NUMERIC(20,0) NOT NULL,
+  reconciliation_version NUMERIC(20,0) NOT NULL,
+  nonce UUID NOT NULL DEFAULT gen_random_uuid(),
+  slot INTEGER NOT NULL UNIQUE CHECK (slot BETWEEN 1 AND 256),
+  member_count INTEGER NOT NULL CHECK (member_count BETWEEN 0 AND 4096),
   created_at_ms BIGINT NOT NULL,
   expires_at_ms BIGINT NOT NULL
 );
@@ -843,7 +847,7 @@ CORS on `/v1/*` including partial, conditional, preflight, and error responses: 
 
 ### 7.1 Public JSON and scope
 
-This slice provides TypeScript wire types and readers in `packages/public-api/contract.ts` and synthetic examples in `test/public-api-fixtures.ts`. It implements no HTTP handlers, snapshot writer, media server, client or HTML renderer. The routes below specify their future behavior. The readers accept decoded JSON values and throw on invalid responses. The HTTP layer must bound bytes before decoding, reject invalid UTF-8 and duplicate keys, and ensure it is reading the configured aggregate origin. The client never treats JSON from a community as aggregate authority.
+The Node handler in `packages/public-api/http.ts` serves deployments, health, community pages and detail, song pages and song detail under `/posts`. It validates responses with `packages/public-api/contract.ts`. The remaining endpoints, media bytes, client and HTML renderer are planned. Synthetic examples live in `test/public-api-fixtures.ts`. The readers accept decoded JSON values and throw on invalid responses. The HTTP layer must bound bytes before decoding, reject invalid UTF-8 and duplicate keys, and ensure it is reading the configured aggregate origin. The client never treats JSON from a community as aggregate authority.
 
 Only `GET /v1/deployments` spans deployments. Its sole field `deployments` is an ordered array of the two section 3 entries projected to `deploymentId`, `chainId`, `isTestnet`, `networkLabel` and `enabled`. The second is a disabled reservation. Never route to it. All other successful JSON responses carry exactly `deploymentId: "megaeth-6343-v1"`, `chainId: 6343`, `isTestnet: true` as their scope. Pass the requested deployment, route IDs, applied filters, limit and cursor to the appropriate reader. Discard late responses after a route or deployment change.
 
@@ -883,7 +887,7 @@ Refresh before the earliest visible deadline. On sleep, offline failure or resum
 
 Every page includes `pageCursor` and `snapshotExpiresAtMs`. The former renews this same ordinal window, including page one. The latter is fixed at snapshot creation plus 300000 ms. `nextCursor` is distinct and non-null exactly when `hasMore` is true. Cursors are opaque server-issued tokens of 16 to 256 ASCII letters, digits, underscores or hyphens. Send the cursor as `cursor` with the same normalized filters and limit. Pass the original `snapshotExpiresAtMs` to the reader on subsequent requests. Discard the old window when replacing a page. Follow the successor even on an empty page.
 
-The narrow snapshot writer binds each token to deployment, endpoint, normalized filter hash including scope and limit, captured canonical block hash, captured projection version, reconciliation version, starting ordinal and expiry. The server PR must migrate `feed_snapshots` to store `reconciliation_version` and invalidate old snapshots without it. Ordinary safe-head advances and later projection versions leave the captured membership valid. A lost canonical anchor, reconciliation change, changed binding or expiry returns `409 cursor_invalidated` and requires a restart. Never compare the captured projection to the latest version to decide expiry.
+The narrow snapshot writer binds each token to deployment, endpoint, normalized filter hash including scope and limit, captured canonical block hash, captured projection version, reconciliation version, starting ordinal and expiry. Migration `sql/0003_public_reads.sql` adds `reconciliation_version` and discards unfenced windows. In this slice the schema admits up to 256 simultaneous directory or song snapshots with up to 4096 members each. Allocation removes up to eight expired snapshots and their members in the same transaction. Capacity exhaustion returns 429 without truncating membership or evicting a live page. Ordinary safe-head advances and later projection versions leave the captured membership valid. A lost canonical anchor, reconciliation change, changed binding or expiry returns `409 cursor_invalidated` and requires a restart. Never compare the captured projection to the latest version to decide expiry.
 
 Freeze only positive membership and order. Store community IDs, exact displayed chain revisions and manifest digests, or Live versions in `feed_snapshot_items` as specified in section 5. Scan the original window on each read. Reapply all current gates, holds, removals, bindings, editions and author permissions. Suppress changed editions and Live versions until restart. Do not fill holes with later ordinals or add new members. The five minutes confer no right to display, navigate or fetch media. Cursor expiry alone does not extend or truncate an independently renewed grant.
 
