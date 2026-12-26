@@ -64,7 +64,7 @@ name or gateway status. A real API choice requires a separate reviewed build.
 Any future use of `piratex.eth` via `piratex.eth.limo` needs separate
 owner approval, a verified content path, redundant retention and a dedicated
 IPNS renewal monitor with alerts well before the 168-hour validity window ends.
-Use HTTPS with a dedicated origin and the correct trailing slash, MIME types and security headers.
+Use HTTPS with a dedicated origin and the correct trailing slash.
 A shared path gateway cannot isolate unrelated scripts or service workers.
 Confirm the directory CID with a second implementation. Verify the served
 files against the approved inventory and test independent resolvers, hash
@@ -80,8 +80,10 @@ against the approved inventory. Test playback, withdrawal and hash navigation.
 Confirm that copied links use the canonical HTTPS site. If a check fails,
 keep the mirror offline. A plain unavailable page is sufficient.
 
-Require cookie-free origins for static delivery and the API. Even the
-initial navigation and same-origin assets can carry ambient cookies.
+Serve both mirrors with correct MIME types and security headers, including
+CSP with `frame-ancestors`. Require cookie-free origins for static delivery
+and the API. Even the initial navigation and same-origin assets can carry
+ambient cookies.
 Require credential-free CORS for the API, no redirects and no service
 worker. The meta policy restricts API, image and media requests to the
 fixed origin. Confirm the separate replay and public traffic gates before
