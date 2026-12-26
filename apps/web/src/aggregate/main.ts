@@ -3,6 +3,7 @@ import {
   communityPath, edition, listsSong, nextDeadline, Renewal, route, samePost, songPath, target, track,
   type Action, type Page,
 } from "./library.ts";
+import { canConfirm, checkpoint, communitiesOf, observe, restrict } from "./permissions.ts";
 import { makePlayer } from "./player.ts";
 import { view } from "./views.ts";
 import { ApiError, ExpiredRead, now, reportUrl, suspend, type Options } from "./transport.ts";
@@ -32,6 +33,7 @@ let hash = "";
 let page: Page | undefined;
 let request: AbortController | undefined;
 let pending: Action | undefined;
+const vetoed = new WeakSet<AbortController>();
 let previous: string[] = [];
 const renewal = new Renewal();
 let deferredWindow: Pick<Options, "cursor" | "snapshotExpiresAtMs"> | undefined;
@@ -75,14 +77,34 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
   if (result === 503 || result === 0) return unavailable();
   const song = previousTrack.song;
   if (result instanceof ExpiredRead) {
-    if (pending && samePost(hash, song)) {
-      cancelRead();
-      deferRead(time, true);
+    if (pending && request && page && "item" in page && page.item.communityId === song.communityId) {
+      vetoed.add(request);
     }
     return;
   }
   const detail = typeof result === "number" ? undefined : result;
   const fresh = detail?.item.kind === "song" ? detail.item : undefined;
+  // A post can shorten a shared grant or remove a scoped credit on another
+  // screen. Leave a pending read alive so a 404 or 503 still takes effect.
+  if (detail && page && communitiesOf(page).some(c => c.communityId === song.communityId)) {
+    const valid = restrict(page, time);
+    if (!valid) {
+      if (request) vetoed.add(request);
+      if ("items" in page) paint(time);
+      else {
+        clearPage();
+        status("Checking updated community details…");
+      }
+      if (!request) void load();
+      return;
+    }
+    if (!samePost(hash, song) && !listsSong(hash, song)) {
+      // Directory imagery and counts stay with the directory response.
+      if ("authors" in page) paint(time);
+      else expiry = nextDeadline(page, time);
+      renewal.schedule(time, expiry, true);
+    }
+  }
   const replaced = !!fresh && edition(fresh) !== edition(song);
   const revoked = !fresh?.mediaUrl || replaced;
   if (samePost(hash, song) && route(hash)) {
@@ -107,7 +129,8 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
       floor = Math.max(floor, detail.snapshot.evaluatedAtMs);
       return;
     }
-    if (revoked || (pending && !unchanged(page, detail, pending, time))) cancelRead();
+    if (revoked) cancelRead();
+    else if (request && pending && !unchanged(page, detail, pending, time)) vetoed.add(request);
     accept(detail, time);
     return;
   }
@@ -116,9 +139,8 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
   // The first page or a successor can still be in flight with no installed rows.
   // On withdrawal, invalidate that read even if the row isn't on screen.
   const restricted = revoked || (!!fresh && (fresh.deadlineMs < song.deadlineMs ||
-    (!!song.artworkUrl && !fresh.artworkUrl) || (!!song.authorId && fresh.authorId !== song.authorId)));
-  const restart = restricted && !!request;
-  if (restart) cancelRead();
+    (!!song.artworkUrl && !fresh.artworkUrl)));
+  if (restricted && request) vetoed.add(request);
   if (page && "items" in page && "authors" in page) {
     const row = page.items.find(s => songPath(s) === songPath(song));
     if (row && (!fresh || edition(row) !== edition(fresh) || (revoked && detail && detail.snapshot.evaluatedAtMs < floor))) {
@@ -138,16 +160,12 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
         }
       }
     }
-    if (row) {
+    if (row || (detail && page.communities.some(c => c.communityId === song.communityId))) {
       paint(time);
       renewal.schedule(time, expiry, true);
     }
   }
   if (restricted) floor = Math.max(floor, detail?.snapshot.evaluatedAtMs ?? previousTrack.evaluated);
-  if (restart) {
-    if (!page) previous = [];
-    void load();
-  }
 });
 document.getElementById("root")!.replaceChildren(header, notice, main, footer, player.bar);
 
@@ -214,15 +232,16 @@ function reconcilePlayer(value: Page, time: number) {
       value.item.kind === "song" && songPath(value.item) === songPath(song) ? value.item : null;
     if (match) {
       if (edition(match) !== edition(song) || !match.mediaUrl) player.stop();
-      else if (playing.evaluated <= value.snapshot.evaluatedAtMs) player.adopt(track(value, match), time, true);
+      else if (playing.evaluated <= value.snapshot.evaluatedAtMs) {
+        player.adopt(track(value, match), time, "items" in value ? "list" : "post");
+      }
     } else if (prior?.has(songPath(song))) {
       player.stop("This recording is no longer available.");
     }
   } else {
-    const id = song.communityId;
-    const community = "items" in value ? value.items.find(c => c.communityId === id) : value.item;
-    if (community?.communityId === id && !community.discoveryFresh) player.stop();
-    if (!community && prior?.has(communityPath(song))) player.stop();
+    if (prior?.has(communityPath(song)) && !communitiesOf(value).some(c => c.communityId === song.communityId)) {
+      player.stop();
+    }
   }
 }
 
@@ -267,12 +286,29 @@ function deferRead(time: number, action: boolean, options?: Options) {
   renewal.defer(true);
 }
 
+function refreshConflict(restarted: boolean, time: number) {
+  // Resolve the active route without carrying the click through a binding change.
+  pending = undefined;
+  if (restarted) {
+    clearPage();
+    status("Community details changed. Try again.", true);
+  } else {
+    if (page) {
+      if (restrict(page, time) || "items" in page) paint(time);
+      else clearPage();
+    }
+    if (!page) previous = [];
+    void load(undefined, undefined, true);
+  }
+}
+
 async function load(action?: Action, cursor?: string, restarted = false) {
   const read = route(hash);
   if (!active || !read || hash !== location.hash) return;
   request?.abort();
   const controller = new AbortController();
   request = controller;
+  const sent = checkpoint();
   const before = page;
   const options: Options = { ...deferredWindow, signal: controller.signal };
   deferredWindow = undefined;
@@ -301,18 +337,28 @@ async function load(action?: Action, cursor?: string, restarted = false) {
     if (time >= result.snapshot.deadlineMs || ("item" in result && time >= result.item.deadlineMs)) {
       return deferRead(time, !!action, options);
     }
+    observe(result, sent);
+    // Even a page that needs a fresh read can restrict an independent player.
+    for (const c of communitiesOf(result)) player.limit(c, time);
+    if (("items" in result && vetoed.has(controller)) || !restrict(result, time, sent)) {
+      return refreshConflict(restarted, time);
+    }
     reconcilePlayer(result, time);
     // A concurrent player check may return a withdrawal after this click read.
     // Wait for that one check, without chaining more requests or retrying an action.
     const current = player.current();
-    const overlap = action && before && current && samePost(hash, current.song) &&
-      unchanged(before, result, action, time) && player.checking();
+    const overlap = action && before && "item" in before && current &&
+      before.item.communityId === current.song.communityId &&
+      unchanged(before, result, action, time) && canConfirm(before, result, sent) && player.checking();
     if (overlap) {
+      // Apply shorter deadlines and lost credits while waiting for the other read.
+      if (page && restrict(page, time)) paint(time);
       await overlap;
       time = clock();
       if (controller.signal.aborted || time === null) return;
+      if (!restrict(result, time, sent)) return refreshConflict(restarted, time);
       if (!page) {
-        status("This song needs a fresh check.", true);
+        status("This page needs a fresh check.", true);
         return;
       }
     }
@@ -336,7 +382,7 @@ async function load(action?: Action, cursor?: string, restarted = false) {
       const atClick = clock();
       if (controller.signal.aborted || atClick === null || page !== result) return;
       const url = unchanged(before, result, action, atClick);
-      if (url) handoff(url);
+      if (url && !vetoed.has(controller) && canConfirm(before, result, sent)) handoff(url);
       else notice.textContent = "The destination or availability changed. Check the details before continuing.";
     }
   } catch (error) {

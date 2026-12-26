@@ -9,6 +9,7 @@ import { artist, bindHost, community, host, newHost, sourceText, title } from ".
 import { browserJson, observeJson, withSite, type Site } from "./fixtures/web-site.ts";
 import { checkPages } from "./fixtures/web-pages.ts";
 import { checkRaces } from "./fixtures/web-races.ts";
+import { checkScope } from "./fixtures/web-scope.ts";
 
 const base = "/v1/" + deploymentId;
 const detail = base + "/posts/" + north + "/" + post;
@@ -88,9 +89,17 @@ async function browse(page: Page, site: Site, size: keyof typeof screens) {
   await row(page).getByText(title, { exact: true }).waitFor();
   assert.equal(await page.getByTestId("song").count(), catalog.items.length);
   assert.ok((await row(page).textContent())?.includes(artist));
+  assert.equal(await page.getByRole("main").evaluate(node => getComputedStyle(node).outlineStyle), "none");
   await page.waitForFunction(src => Array.from(document.images).some(img =>
     img.src === src && img.naturalWidth > 0), site.api + first.artworkUrl);
   await capture(page, size + "-songs");
+  if (size === "desktop") {
+    await page.keyboard.press("Tab");
+    assert.ok(await page.evaluate(() => {
+      const active = document.activeElement;
+      return active?.matches("a:focus-visible, button:focus-visible") && getComputedStyle(active).outlineStyle === "solid";
+    }), "Keyboard focus remains visible on the first control");
+  }
 
   await play(page);
   assert.equal(await page.evaluate(() => window.playedMedia!.currentSrc), site.api + first.mediaUrl);
@@ -120,6 +129,14 @@ async function browse(page: Page, site: Site, size: keyof typeof screens) {
   assert.match(await group.textContent() ?? "", /hns/i);
   await page.waitForFunction(url => Array.from(document.images).some(img =>
     img.src.startsWith(url) && img.naturalWidth > 0), site.api + directory + "/");
+  const heading = page.getByRole("heading", { name: "Communities", exact: true });
+  for (const viewport of size === "phone" ? [{ width: 320, height: 720 }, screens.phone] : [screens.desktop]) {
+    await page.setViewportSize(viewport);
+    assert.ok(await heading.evaluate(node => {
+      const height = parseFloat(getComputedStyle(node).lineHeight);
+      return node.getBoundingClientRect().height <= height + 1 && document.documentElement.scrollWidth <= innerWidth;
+    }), "Directory heading fits on one line at " + viewport.width);
+  }
   await capture(page, size + "-communities");
   await group.getByTestId("community-detail").click();
   const browseSongs = page.getByRole("link", { name: "Browse songs", exact: true });
@@ -150,9 +167,9 @@ async function browse(page: Page, site: Site, size: keyof typeof screens) {
   await audio.dispose();
 }
 
-test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
+test("anonymous listening in the built site", { timeout: 180_000 }, async t => {
   const browser = await chromium.launch({ args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] });
-  // Start advancing the service clock for the last two scenarios. Its
+  // Start advancing the service clock for the last three scenarios. Its
   // monotonicity guard spans all requests, including those between cases.
   let epoch: number | undefined;
   const clock = () => start + (epoch === undefined ? 0 : Math.floor(performance.now() - epoch));
@@ -220,6 +237,7 @@ test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
       await scenario("renew an empty page, follow its successor and recover from invalidation",
         page => checkPages(page, site));
       await checkRaces(site, scenario);
+      await checkScope(site, scenario);
 
       async function enter(page: Page) {
         await page.goto(web + "/?from=library#/songs");
@@ -324,6 +342,49 @@ test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
         await page.getByTestId("lyrics").waitFor();
         assert.equal(await audio.evaluate(a => a === window.playedMedia && !a.paused), true);
         await audio.dispose();
+      });
+
+      await scenario("playback renews after a page extends its grant and the listener leaves", async page => {
+        const until = (deadline: number | null) => pool.query(`UPDATE community_post_overlays SET item_expires_at_ms=$1
+          WHERE community_id=$2 AND post_id=$3`, [deadline, north, post]);
+        const initial = clock() + 6000;
+        const extended = initial + 4500;
+        const url = api + detail;
+        async function nextGrant() {
+          const pending = page.waitForResponse(url);
+          await page.evaluate(url => { window.observedJson.delete(url); }, url);
+          const response = await pending;
+          return parsePost(await browserJson(page, response), {
+            deploymentId, communityId: north, postId: post, nowMs: Number(response.headers()["x-pirate-evaluated-at"]),
+          }).item.deadlineMs;
+        }
+        try {
+          await until(initial);
+          await page.goto(web);
+          await row(page).waitFor();
+          const playing = nextGrant();
+          await play(page);
+          assert.equal(await playing, initial);
+          const audio = await page.evaluateHandle(() => window.playedMedia!);
+          await until(extended);
+          const adopted = nextGrant();
+          await row(page).getByTestId("song-detail").click();
+          await page.getByTestId("lyrics").waitFor();
+          assert.equal(await adopted, extended);
+          const early = nextGrant();
+          await page.getByRole("link", { name: "Communities", exact: true }).click();
+          await page.getByTestId("community").first().waitFor();
+          assert.equal(await early, extended);
+          // Only a later post check can renew the track beyond this deadline.
+          const refreshed = nextGrant();
+          await until(null);
+          assert.ok(await refreshed > extended);
+          await new Promise(resolve => setTimeout(resolve, Math.max(0, extended - clock() + 350)));
+          assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused && a.currentTime > 5));
+          await audio.dispose();
+        } finally {
+          await until(null);
+        }
       });
 
       await scenario("retry after loss of authority and stop independently on withdrawal", async page => {

@@ -1,5 +1,6 @@
 import { art, button, el, icon, link, playIcon } from "./elements.ts";
-import { artist, edition, Renewal, title, track, trackDeadline, type Track } from "./library.ts";
+import { artist, edition, Renewal, title, track, trackDeadline, type Community, type Track } from "./library.ts";
+import { checkpoint, limitCredit, observe, restrict } from "./permissions.ts";
 import { ApiError, ExpiredRead, origin, post } from "./transport.ts";
 import type { PostDetail } from "../../../../packages/public-api/contract.ts";
 
@@ -40,6 +41,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
   let current: Track | undefined;
   let audio: HTMLAudioElement | undefined;
   let request: AbortController | undefined;
+  let capped: AbortController | undefined;
   let inFlight: Promise<void> | undefined;
   const renewal = new Renewal();
   let expiry = Infinity;
@@ -95,6 +97,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
   function stop(reason = "") {
     request?.abort();
     request = undefined;
+    capped = undefined;
     renewal.reset();
     expiry = Infinity;
     attempt++;
@@ -122,7 +125,27 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     if (reason) label.append(message);
   }
 
-  function adopt(item: Track, time: number, fromPage = false) {
+  function limit(c: Community, time: number) {
+    if (!current || current.song.communityId !== c.communityId) return;
+    if (!c.httpsVerified || !c.discoveryFresh || c.canonicalOrigin !== new URL(current.song.songUrl).origin ||
+        time >= c.deadlineMs) return stop();
+    if (current.song.deadlineMs > c.deadlineMs) {
+      current.song = { ...current.song, deadlineMs: c.deadlineMs };
+      capped = request;
+    }
+    if (current.credit && !limitCredit(current.credit)) current.credit = undefined;
+    performer.textContent = artist(current, time);
+    expiry = trackDeadline(current, time);
+    renewal.schedule(time, expiry, true);
+  }
+
+  function adopt(item: Track, time: number, source: "player" | "list" | "post" = "player") {
+    const fromPage = source !== "player";
+    // Only a post check started after a shorter grant can lift its cap.
+    if (current && fromPage && item.song.deadlineMs < current.song.deadlineMs) capped = request;
+    if (current && (source === "list" || (!fromPage && request && request === capped))) {
+      item.song = { ...item.song, deadlineMs: Math.min(item.song.deadlineMs, current.song.deadlineMs) };
+    }
     const s = item.song;
     if (!s.mediaUrl || time >= s.deadlineMs || (current && edition(current.song) !== edition(s))) {
       stop("This recording is no longer available.");
@@ -131,7 +154,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     if (current?.song.artworkUrl !== s.artworkUrl) {
       label.replaceChildren(art(s.postId, s.artworkUrl), info);
     }
-    current = item;
+    current = { ...item };
     name.textContent = title(s);
     performer.textContent = artist(item, time);
     label.href = edition(s);
@@ -175,6 +198,7 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     const controller = new AbortController();
     request = controller;
     const { communityId, postId } = previous.song;
+    const sent = checkpoint();
     try {
       const detail = await post(communityId, postId, {
         signal: controller.signal, minEvaluatedAtMs: previous.evaluated,
@@ -187,11 +211,15 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
         if (current && !controller.signal.aborted) renewal.defer(true);
         return;
       }
-      const revoked = !detail.item.mediaUrl || edition(previous.song) !== edition(detail.item);
+      observe(detail, sent);
+      if (!restrict(detail, time, sent)) return stop();
+      const revoked = !detail.item.mediaUrl || edition(previous.song) !== edition(detail.item) ||
+        previous.song.songUrl !== detail.item.songUrl;
       if (revoked) stop("This recording is no longer available.");
       else {
         if (!current || controller.signal.aborted) return;
         if (detail.snapshot.evaluatedAtMs < current.evaluated) {
+          limit(detail.communities[0], time);
           renewal.schedule(time, expiry);
           return;
         }
@@ -234,6 +262,6 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     return Math.min(expiry, request ? Infinity : renewal.wake(time));
   }
 
-  return { bar, play, stop, tick, syncButtons, adopt, current: () => current,
+  return { bar, play, stop, tick, syncButtons, adopt, limit, current: () => current,
     checking: () => request ? inFlight : undefined };
 }

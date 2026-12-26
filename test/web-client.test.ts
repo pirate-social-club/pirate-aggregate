@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { publicSettings } from "../apps/web/build.ts";
 import { ApiError, ExpiredRead, createClient } from "../apps/web/src/aggregate/client.ts";
+import { Renewal } from "../apps/web/src/aggregate/renewal.ts";
 import { deploymentId } from "../packages/public-api/contract.ts";
 import { publicApiFixtures } from "./public-api-fixtures.ts";
 
@@ -160,4 +161,22 @@ test("a cursor expiring in transit restarts only the window and cannot change ac
   await assert.rejects(client.songs(undefined, { cursor, snapshotExpiresAtMs,
     minEvaluatedAtMs: first.snapshot.evaluatedAtMs }), { status: 409 });
   assert.equal(client.now(), upper + state.latency);
+});
+
+test("an earlier player check leaves the adopted page deadline eligible for renewal", () => {
+  const renew = new Renewal();
+  renew.schedule(5000, 30000);
+  renew.schedule(22000, 50000, true);
+  assert.equal(renew.wake(22000), 25000);
+  assert.ok(renew.due(25000, 50000));
+  // The server still has the same grant as the page, then polls again.
+  renew.schedule(25100, 50000);
+  assert.equal(renew.wake(25100), 45000);
+  assert.ok(renew.due(45000, 50000));
+  renew.schedule(45100, 70000);
+  assert.equal(renew.wake(45100), 65000);
+  assert.ok(renew.due(65000, 70000));
+  renew.schedule(65100, 70000);
+  assert.equal(renew.wake(65100), Infinity);
+  assert.equal(renew.due(69999, 70000), false);
 });

@@ -26,7 +26,9 @@ button:disabled { opacity: .6; cursor: wait }
 #root { min-height: 100svh; display: flex; flex-direction: column }
 #root:has(.player:not([hidden])) { padding-bottom: calc(112px + env(safe-area-inset-bottom)) }
 main, .notice, .masthead, footer, .deck { width: var(--width); margin-inline: auto }
-main { flex: 1; outline: none }
+main { flex: 1 }
+/* Route changes focus this reading landmark, never a control inside it. */
+main:focus-visible { outline: none }
 .icon { width: 1.25em; height: 1.25em; flex: none }
 .clip { display: block; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .art { display: block; position: relative; overflow: hidden; background: var(--rule); border-radius: 6px; aspect-ratio: 1; flex: none }
@@ -42,6 +44,7 @@ nav a { position: relative; display: grid; place-items: center; height: 100%; co
 nav a:hover, [aria-current] { color: var(--ink) }
 [aria-current]::after { content: ""; position: absolute; inset: auto 0 -1px; height: 4px; background: var(--accent) }
 .heading { padding: 50px 0 42px; gap: 12px }
+.heading h1 { overflow-wrap: normal }
 h1 { font-size: clamp(3rem, 8vw, 6.7rem); line-height: 1.07; font-weight: 780; letter-spacing: -.077em; overflow-wrap: anywhere }
 .record { width: min(22%, 215px); flex: none }
 .record circle { stroke: #57564e; stroke-width: .9; fill: none }
@@ -149,7 +152,7 @@ h2 { font-size: 1.4rem; line-height: 1.25; letter-spacing: -.035em }
   .brand { font-size: 1.42rem; gap: 4px }
   nav { font-size: .88rem; gap: 16px }
   .heading { padding: 32px 0 24px; border-bottom: 1px solid var(--ink) }
-  .heading h1 { font-size: clamp(2.3rem, 10.6vw, 4.1rem) }
+  .heading h1 { font-size: min(9.2vw, 4rem) }
   .heading:has(+ .columns) h1 { font-size: 15vw }
   .record { width: 21% }
   .heading:has(+ .columns) .record { width: 31% }
@@ -165,6 +168,7 @@ h2 { font-size: 1.4rem; line-height: 1.25; letter-spacing: -.035em }
   .directory { margin-top: 18px; gap: 18px }
   .feature { display: block }
   .feature > .art { width: min(75%, 300px); margin: 0 auto 18px }
+  #root:has(.player:not([hidden])) .feature > .art { width: min(60%, 230px) }
   .intro .play { margin-top: 16px; width: 52px; height: 52px }
   .destination { margin: 28px 0; padding-block: 22px }
   .community-view .banner { aspect-ratio: 2.6 }
