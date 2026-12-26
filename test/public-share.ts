@@ -80,7 +80,9 @@ export async function publicShare(pool: PgPool, config: Parameters<typeof create
       assert.equal(result.status,status,method+" "+path+" returned "+result.status);
       if (status !== 204) assert.match(result.headers["content-type"] ?? "",/^text\/html\b/i);
       assert.equal(result.headers["referrer-policy"],"no-referrer");
-      assert.match(result.headers["content-security-policy"] ?? "",/frame-ancestors 'none'/);
+      const policy = result.headers["content-security-policy"];
+      assert.ok(typeof policy === "string");
+      assert.match(policy,/frame-ancestors 'none'/);
       const html = result.bytes.toString();
       assert.doesNotMatch(html,/other\.invalid|section-0\.example\.invalid|Credit 0|Local releases|quicknet|\?sing=|#song-|#video-/i);
       assert.ok(!html.includes(author));
@@ -125,7 +127,10 @@ export async function publicShare(pool: PgPool, config: Parameters<typeof create
     await page(community.replace(north,live),404);
     await visible(community,"Section 0","",cover);
     await page(community+"/p/"+live,404);
-    for (const bad of ["/d/",community+"/p/bad",song+"/",song+track,song+"?",community+"?x=1"]) {
+    assert.equal((await page(song+"?")).html,html);
+    assert.equal((await page(song+"?url=https://other.invalid&edition=2")).html,html);
+    assert.equal((await page(community+"?from=feed")).html,(await page(community)).html);
+    for (const bad of ["/d/",community+"/p/bad",song+"/",song+track,community+"/?x=1"]) {
       await page(bad,400);
     }
     await page(song,400,"POST");
@@ -197,7 +202,7 @@ export async function publicShare(pool: PgPool, config: Parameters<typeof create
       await page(community,503);
       await page(song,503);
       await artwork(503);
-      await page(song+"?x=1",400);
+      await page(song+"?x=1",503);
     } finally { await freeze(null); }
   });
 }

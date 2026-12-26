@@ -1,12 +1,24 @@
 import { button, el } from "./elements.ts";
-import { communityPath, songPath, type Community, type Song, type Video } from "./library.ts";
+import { communityPath, edition, songPath, type Community, type Song, type Video } from "./library.ts";
 import { origin } from "./transport.ts";
 
-export function detailBar(back: HTMLAnchorElement, item: Community | Song | Video, canShare: () => boolean) {
-  if (!origin.startsWith("https://")) return back;
-  const path = item.kind === "community" ? communityPath(item) : songPath(item);
+export function createDetailBar(main: HTMLElement, clock: () => number | null) {
+  return (back: HTMLAnchorElement, item: Community | Song | Video) => {
+    if (!origin.startsWith("https://")) return back;
+    const pin = item.kind === "community" ? communityPath(item) : edition(item);
+    // Preserve the field and any pending clipboard prompt on a matching
+    // renewal. Navigation, suspension and loss of permission clear main.
+    const current = main.querySelector<HTMLElement>(".share-bar");
+    if (current?.dataset.pin === pin) return current;
+    const path = item.kind === "community" ? pin : songPath(item);
+    return makeBar(back, path, pin, clock);
+  };
+}
+
+function makeBar(back: HTMLAnchorElement, path: string, pin: string, clock: () => number | null) {
   const url = origin + path.slice(1);
   const bar = el("div", "share-bar");
+  bar.dataset.pin = pin;
   const status = el("span", "share-status");
   status.role = "status";
   const copy = button("action", "Copy link", copyLink, "copy-link");
@@ -16,7 +28,7 @@ export function detailBar(back: HTMLAnchorElement, item: Community | Song | Vide
 
   function current() {
     // Checking the clock can itself replace the view.
-    return copy.isConnected && canShare() && copy.isConnected;
+    return copy.isConnected && clock() !== null && copy.isConnected;
   }
 
   async function copyLink() {
@@ -48,8 +60,6 @@ export function detailBar(back: HTMLAnchorElement, item: Community | Song | Vide
     input.readOnly = true;
     input.value = url;
     input.dataset.testid = "share-link";
-    // A redraw returns focus to the matching copy button.
-    input.dataset.key = copy.dataset.key;
     input.setAttribute("aria-label", "Link to copy");
     input.onclick = () => { if (input.isConnected && current()) input.select(); };
     bar.append(input);

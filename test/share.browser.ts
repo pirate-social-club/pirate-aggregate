@@ -66,15 +66,15 @@ async function isolated(browser: Browser, site: Site, size: Size, run: (page: Pa
   }
 }
 
-async function open(page: Page, web: string, path: string, detail: string, fragment = "") {
+async function open(page: Page, web: string, path: string, detail: string, suffix = "") {
   const canonical = web + path.slice(1);
   const [response, script, style, html] = await Promise.all([
     page.waitForResponse(web + detail),
     page.waitForResponse(web + "/app.js"),
     page.waitForResponse(web + "/styles.css"),
-    page.goto(canonical + fragment),
+    page.goto(canonical + suffix),
   ]);
-  assert.ok(html && html.status() === 200 && html.url() === canonical);
+  assert.ok(html && html.status() === 200 && html.url().split(/[?#]/, 1)[0] === canonical);
   assert.match(html.headers()["content-type"], /^text\/html/);
   assert.match(html.headers()["cache-control"], /no-store/);
   assert.equal(script.status(), 200);
@@ -193,6 +193,50 @@ async function unavailable(page: Page) {
   for (const label of ["Backing track", artist, community]) assert.ok(!text.includes(label));
 }
 
+async function keepManualLink(page: Page, { web, pool }: Site) {
+  const set = (ms: number) => pool.query(
+    "UPDATE community_post_overlays SET item_expires_at_ms=$1 WHERE community_id=$2 AND post_id=$3",
+    [start + ms, north, post]);
+  async function renew(time: number, until: number) {
+    await set(until);
+    const prior = await page.locator("main h1").elementHandle();
+    assert.ok(prior);
+    const [result] = await Promise.all([
+      page.waitForResponse(web + songApi),
+      page.evaluate(at => window.clickClock.advance(at), time),
+    ]);
+    assert.equal(result.status(), 200);
+    await page.waitForFunction(node => !node.isConnected, prior);
+    await page.getByTestId("open-song").waitFor();
+  }
+  try {
+    await set(4000);
+    const { canonical } = await open(page, web, song, songApi);
+    const deny = await page.evaluateHandle(() => {
+      let reject!: () => void;
+      Object.defineProperty(navigator.clipboard, "writeText", {
+        value: () => new Promise<void>((_, denied) => { reject = () => denied(new Error("Denied")); }),
+      });
+      return () => reject();
+    });
+    await page.getByTestId("copy-link").click();
+    await renew(2000, 8000);
+    await deny.evaluate(finish => finish());
+    const input = page.getByTestId("share-link");
+    await input.waitFor();
+    assert.equal(await input.inputValue(), canonical);
+    await input.focus();
+    await renew(5000, 12000);
+    assert.equal(await input.inputValue(), canonical);
+    assert.ok(await input.evaluate(field => field === document.activeElement));
+    await page.locator('header nav a[href="#/feed"]').click();
+    await page.getByTestId("feed-video").waitFor();
+    assert.equal(await input.count(), 0);
+  } finally {
+    await set(26000);
+  }
+}
+
 async function withdrawn(page: Page, { web, pool }: Site) {
   const update = (withdrawn: boolean, deadline: number) => pool.query(
     "UPDATE community_post_overlays SET withdrawn=$1,item_expires_at_ms=$2 WHERE community_id=$3 AND post_id=$4",
@@ -235,6 +279,14 @@ test("Canonical links in the anonymous browser", { timeout: 120_000 }, async t =
             isolated(browser, site, size, page => journey(page, site.web, size, kind)));
         }
       }
+      await t.test("Root entry ignores query settings and copies only the configured origin", () =>
+        isolated(browser, site, "desktop", async page => {
+          const response = await page.goto(site.web + "/?from=library&origin=https://other.invalid" + song);
+          assert.equal(response?.status(), 200);
+          await manualCopy(page, site.web + song.slice(1));
+        }));
+      await t.test("A clipboard prompt and manual copy field survive matching renewals", () =>
+        isolated(browser, site, "desktop", page => keepManualLink(page, site)));
       await t.test("Renewal removes the withdrawn song and its manual link", () =>
         isolated(browser, site, "phone", page => withdrawn(page, site)));
       await t.test("An edit between HTML and detail cannot replace the shared edition", async () => {
@@ -243,7 +295,7 @@ test("Canonical links in the anonymous browser", { timeout: 120_000 }, async t =
         try {
           await isolated(browser, site, "desktop", async page => {
             // An appended fragment must not bypass the server-selected edition.
-            const { tags, data } = await open(page, site.web, song, songApi, song);
+            const { tags, data } = await open(page, site.web, song, songApi, "?edition=2" + song);
             const hash = song + "/r/1/" + first;
             assert.equal(tags.route?.replace(/^#/, ""), hash.slice(1));
             const { item } = parsePost(data, { ...request, postId: post });

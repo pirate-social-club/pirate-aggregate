@@ -214,8 +214,11 @@ export function createReadHandler(service: ReadService): RequestListener {
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff");
     const raw = req.url ?? "";
-    const share = raw.startsWith("/d/");
-    const file = files.get(raw);
+    // Ignore query parameters on human pages only. Never forward them
+    // to the reader, the preview, or the browser's initial route.
+    const [path] = raw.split("?", 1);
+    const share = path.startsWith("/d/");
+    const file = files.get(path === "/" || path === "/index.html" ? path : raw);
     if (share || file?.type === "text/html") {
       res.setHeader("Content-Security-Policy", origin ? documentPolicy(origin) : "default-src 'none'; frame-ancestors 'none'");
     }
@@ -228,7 +231,7 @@ export function createReadHandler(service: ReadService): RequestListener {
         req.headers.cookie !== undefined || req.headers["transfer-encoding"] !== undefined ||
         (req.headers["content-length"] ?? "0") !== "0") return fail(400);
     if (file) return send(res, method, 200, file.data, file.type);
-    const request = share ? shareRoute(raw) : route(raw);
+    const request = share ? shareRoute(path) : route(raw);
     if (!request) return fail(400);
     if (share && !origin) return fail(503);
     if (request.endpoint === "deployments") return send(res, method, 200, JSON.stringify(deployments));

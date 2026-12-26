@@ -4,10 +4,10 @@ import {
   artist, authorPath, communityPath, draw, edition, feedPath, itemPath, songPath, title, track,
   type Action, type Community, type LibraryList, type Page, type Track,
 } from "./library.ts";
-import { detailBar } from "./share.ts";
+import type { createDetailBar } from "./share.ts";
 
 export interface Controls {
-  canShare: () => boolean;
+  detailBar: ReturnType<typeof createDetailBar>;
   play: (item: Track) => void;
   watch: (item: Video) => void;
   practice: (song: Song) => void;
@@ -153,7 +153,7 @@ function communityView(c: Community, time: number, controls: Controls) {
   name.dir = "auto";
   body.append(art(c.communityId, c.display?.avatar?.url, "avatar"), proofs(c, time), name, description(c));
   const back = link("#/communities", "back", "← Communities");
-  view.append(detailBar(back, c, controls.canShare), art(c.communityId, c.display?.cover?.url, "banner"), body);
+  view.append(controls.detailBar(back, c), art(c.communityId, c.display?.cover?.url, "banner"), body);
   if (c.communityUrl) {
     const browse = link(feedPath("all", c.communityId), "primary", "Browse feed");
     browse.dataset.testid = "browse-feed";
@@ -194,7 +194,7 @@ function songView(item: Track, c: Community, lyrics: string | null, time: number
   if (song.mediaUrl) text.append(playable(item, controls));
   else text.append(el("p", "", "Audio unavailable"));
   top.append(art(song.postId, song.artworkUrl), text);
-  view.append(detailBar(link("#/songs", "back", "← Songs"), song, controls.canShare), top);
+  view.append(controls.detailBar(link("#/songs", "back", "← Songs"), song), top);
 
   const box = destination(c, controls);
   const actions = el("div", "actions");
@@ -372,7 +372,7 @@ function postView(item: Video | Live, c: Community, credit: Credit | undefined, 
   meta.append(published(item.sortTsMs));
   top.append(text);
   const back = link(feedPath(), "back", "← For You");
-  view.append(item.kind === "video" ? detailBar(back, item, controls.canShare) : back, top, box);
+  view.append(item.kind === "video" ? controls.detailBar(back, item) : back, top, box);
   return view;
 }
 
