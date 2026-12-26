@@ -16,7 +16,7 @@ const row = (page: Page) => page.getByTestId("song").filter({ hasText: title });
 // identical URL. Gate each call once, leaving subsequent revalidation alone.
 async function begin(page: Page, { web, api }: Site, list = false) {
   const songs = api + base + "/songs?limit=30";
-  const [response] = await Promise.all([page.waitForResponse(songs), page.goto(web)]);
+  const [response] = await Promise.all([page.waitForResponse(songs), page.goto(web + "/#/songs")]);
   const first = parseSongs(await browserJson(page, response), { deploymentId, nowMs: start });
   await row(page).waitFor();
   const urls = {

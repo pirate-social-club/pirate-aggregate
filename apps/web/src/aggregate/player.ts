@@ -293,5 +293,5 @@ export function makePlayer(clock: () => number | null, changed: (previous: Track
     return Math.min(expiry, request ? Infinity : renewal.wake(time));
   }
 
-  return { bar, play, stop, reset, tick, syncButtons, adopt, limit, pendingChecks, completedChecks, current: () => current };
+  return { bar, play, stop, pause: () => audio?.pause(), reset, tick, syncButtons, adopt, limit, pendingChecks, completedChecks, current: () => current };
 }

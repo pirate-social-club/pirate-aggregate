@@ -1,6 +1,8 @@
-import { edition, nextDeadline, songPath, type Community, type Page, type Song, type Track } from "./library.ts";
-import { intersects, limitSong, observeSong, type Read } from "./edition-grants.ts";
-import type { Credit } from "../../../../packages/public-api/contract.ts";
+import { edition, nextDeadline, type Community, type Page, type Song, type Track } from "./library.ts";
+import {
+  confirmClip, limitClip, limitSong, observeClip, observeSong, overlaps, postKey, type Read,
+} from "./edition-grants.ts";
+import type { Credit, FeedItem } from "../../../../packages/public-api/contract.ts";
 
 // The deployment is fixed by the readers. Retain only enough evidence to
 // restrict a second reader. No grant here can authorize display or navigation.
@@ -15,14 +17,23 @@ type Scope = Grant & {
   draws?: Set<string>; lastClosure: number;
 };
 const observed = new WeakMap<Page, number>();
+const credited = new WeakSet<Page>();
 const bindings = new Map<string, Scope>();
-const owners = new Map<string, { id: string; at: number }>();
+const owners = new Map<string, { id: string | null; known: string | null; at: number; seen: number }>();
 const credits = new Map<string, Grant & { seen: number; name: string | null }>();
 const key = (c: Community) => JSON.stringify([c.canonicalOrigin, c.httpsVerified, c.discoveryFresh, c.features]);
 const text = (c: Community) => c.display && JSON.stringify([
   c.display.name, c.display.description, c.display.lang, c.display.dir,
 ]);
-const creditKey = (c: Credit) => c.communityId + "/" + c.authorId;
+const creditKey = (c: Credit | FeedItem) => c.communityId + "/" + c.authorId;
+
+// A missing profile withdraws the scoped credit, including from playback
+// and from checks already in flight. It need not withdraw the audio.
+export function withdrawCredit(communityId: string, authorId: string) {
+  const id = communityId + "/" + authorId;
+  const seen = ++sequence;
+  credits.set(id, { at: credits.get(id)?.at ?? 0, seen, changed: seen, until: 0, name: null });
+}
 
 export function communitiesOf(page: Page): Community[] {
   if ("authors" in page) return page.communities;
@@ -32,9 +43,28 @@ export function communitiesOf(page: Page): Community[] {
 export function canConfirm(before: Page, after: Page, sent: number, lottery: boolean) {
   const a = communitiesOf(before)[0];
   const b = communitiesOf(after)[0];
+  if (!a || !b) return false;
+  if ("authors" in after && "items" in after && after.profile) {
+    if (!("authors" in before && "items" in before && before.profile) ||
+        !sameCredit(before.profile, after.profile, sent) || before.profile.bio !== after.profile.bio) return false;
+  }
+  if ("authors" in after && "item" in after && after.item.kind !== "song") {
+    // Restriction can remove the credit from both objects while a check
+    // is pending. That is not the same as two uncredited responses.
+    if (!("authors" in before && "item" in before) || !confirmClip(before.item, after.item, sent) ||
+        before.item.authorId !== after.item.authorId ||
+        (!after.item.authorId && (credited.has(before) || credited.has(after))) ||
+        (after.item.authorId && !sameCredit(before.authors[0], after.authors[0], sent))) return false;
+  }
   const scope = bindings.get(a.communityId);
   return !!scope && a.communityId === b.communityId && key(a) === key(b) && text(a) === text(b) &&
-    scope.key === key(b) && scope.changed <= sent && (!lottery || scope.lastClosure <= sent);
+    scope.key === key(b) && scope.text === text(b) && scope.changed <= sent && (!lottery || scope.lastClosure <= sent);
+}
+
+function sameCredit(a: Credit | undefined, b: Credit | undefined, sent: number) {
+  if (!a || !b || creditKey(a) !== creditKey(b) || a.displayName !== b.displayName || a.authorUrl !== b.authorUrl) return false;
+  const grant = credits.get(creditKey(b));
+  return !!grant && !!grant.until && grant.name === b.displayName && grant.changed <= sent;
 }
 
 // A count alone cannot identify a closed offer. If the response accounts
@@ -51,21 +81,21 @@ function drawExcluded(scope: Scope, song: Song, sent = sequence) {
   return sent < scope.lastClosure || (!!scope.draws && !scope.draws.has(edition(song)));
 }
 
-// When concurrent evaluations tie, keep only what both allow. A later read
+// When reads overlap, keep only what both allow. A later read
 // started after the conflict can establish a new value for its own screen.
 function observeCommunity(c: Community, read: Read, songs: Song[]) {
   const { at } = read;
   const old = bindings.get(c.communityId);
-  if (old && at < old.at && !read.rejected) return;
-  const overlap = old && intersects(read, old) ? old : undefined;
+  const overlap = old && overlaps(read, old) ? old : undefined;
+  if (old && at < old.at && !overlap) return;
   const value = key(c);
   const binding = overlap && overlap.key !== value ? null : value;
   const origin = overlap && overlap.origin !== c.canonicalOrigin ? null : c.canonicalOrigin;
   const until = Math.min(read.cap(c.deadlineMs), overlap?.until ?? Infinity);
-  const changed = old && (old.key !== binding || until < old.until) ? sequence : old?.changed ?? 0;
   const avatar = c.display?.avatar?.sha256 ?? null;
   const cover = c.display?.cover?.sha256 ?? null;
   const label = text(c);
+  const changed = old && (old.key !== binding || old.text !== label || until < old.until) ? sequence : old?.changed ?? 0;
   const count = overlap && overlap.count !== c.openDrawCount ? null : c.openDrawCount;
   const countUntil = Math.min(read.cap(c.countDeadlineMs ?? 0), overlap?.countUntil ?? Infinity);
   const countChanged = old && (old.count !== count || countUntil < old.countUntil)
@@ -83,20 +113,28 @@ function observeCommunity(c: Community, read: Read, songs: Song[]) {
   });
 }
 
-function observeAuthor(song: Song, { at, rejected }: Read) {
-  const path = songPath(song);
+function observeAuthor(item: FeedItem, read: Read) {
+  const path = postKey(item);
   const previous = owners.get(path);
-  if (previous && at < previous.at && !rejected) return;
-  if (previous && song.authorId !== previous.id) {
-    const id = song.communityId + "/" + previous.id;
+  const overlap = previous && overlaps(read, previous);
+  const older = previous && read.at < previous.at;
+  function remove(authorId: string) {
+    const id = item.communityId + "/" + authorId;
     const prior = credits.get(id);
-    if (rejected || !prior || at >= prior.at) {
-      credits.set(id, { at: Math.max(at, prior?.at ?? 0), seen: sequence, changed: sequence, until: 0, name: null });
+    if (!prior || read.at >= prior.at || overlaps(read, prior)) {
+      credits.set(id, { at: Math.max(read.at, prior?.at ?? 0), seen: sequence, changed: sequence, until: 0, name: null });
     }
   }
-  if (rejected) return;
-  if (song.authorId) owners.set(path, { id: song.authorId, at });
-  else if (previous) previous.at = at;
+  // Remember an anonymous first answer as well. A late positive result
+  // can identify the credit that answer removed from sibling cards.
+  if (previous?.known && item.authorId !== previous.known && (!older || overlap)) remove(previous.known);
+  const conflict = previous && item.authorId !== previous.id && (older || overlap);
+  if (conflict && item.authorId) remove(item.authorId);
+  if (older && !overlap) return;
+  owners.set(path, {
+    id: conflict ? null : item.authorId, known: item.authorId ?? previous?.known ?? null,
+    at: Math.max(read.at, previous?.at ?? 0), seen: sequence,
+  });
 }
 
 // A page and a player can both have outstanding reads. A response rejected
@@ -129,14 +167,14 @@ export function observe(page: Page, sent: number, loss?: { time: number; upper: 
     cap: deadline => !loss ? deadline : deadline <= loss.upper ? 0 :
       Math.min(deadline, loss.time + (deadline - loss.upper)),
   };
-  if (loss || at >= deployment.at) {
-    const prior = intersects(read, deployment) ? deployment.until : Infinity;
+  if (overlaps(read, deployment) || at >= deployment.at) {
+    const prior = overlaps(read, deployment) ? deployment.until : Infinity;
     deployment = { at: Math.max(at, deployment.at), seen: sequence,
       until: Math.min(read.cap(page.snapshot.deadlineMs), prior) };
   }
   if (loss && loss.upper >= page.snapshot.deadlineMs) deploymentDenied = sequence;
-  const songs = !("authors" in page) ? [] :
-    "items" in page ? page.items : page.item.kind === "song" ? [page.item] : [];
+  const items: FeedItem[] = !("authors" in page) ? [] : "items" in page ? page.items : [page.item];
+  const songs = items.filter(item => item.kind === "song");
   for (const c of communitiesOf(page)) {
     // A still-valid answer for a replaced track can tighten grants, but a
     // song change alone must not reject the next song's simultaneous check.
@@ -144,29 +182,31 @@ export function observe(page: Page, sent: number, loss?: { time: number; upper: 
     observeCommunity(c, read, songs);
   }
   if ("authors" in page) {
-    for (const song of songs) {
-      observeAuthor(song, read);
-      observeSong(song, read);
+    if ("item" in page && page.item.authorId) credited.add(page);
+    for (const item of items) {
+      observeAuthor(item, read);
+      if (item.kind === "song") observeSong(item, read);
+      else observeClip(item, read);
     }
     for (const credit of page.authors) {
       const id = creditKey(credit);
       const old = credits.get(id);
-      if (!loss && old && (sent < old.changed || at < old.at)) continue;
-      const overlap = old && intersects(read, old) ? old : undefined;
+      const overlap = old && overlaps(read, old) ? old : undefined;
+      if (old && at < old.at && !overlap) continue;
       const until = Math.min(read.cap(credit.deadlineMs), overlap?.until ?? Infinity);
       const name = overlap && overlap.name !== credit.displayName ? null : credit.displayName;
-      credits.set(id, { at: Math.max(at, old?.at ?? 0), seen: sequence, changed: old?.changed ?? 0, until, name });
+      const changed = old && (old.name !== name || until < old.until) ? sequence : old?.changed ?? 0;
+      credits.set(id, { at: Math.max(at, old?.at ?? 0), seen: sequence, changed, until, name });
     }
   }
 }
 
-function limitCredit(credit: Credit, sent = sequence) {
+function limitCredit(credit: Credit, time: number) {
   const grant = credits.get(creditKey(credit));
-  if (!grant) return true;
-  if (!grant.until || sent < grant.changed) return false;
+  if (!grant) return false;
   if (credit.displayName !== grant.name) credit.displayName = null;
-  credit.deadlineMs = Math.min(credit.deadlineMs, grant.until);
-  return true;
+  credit.deadlineMs = Math.min(credit.deadlineMs, grant.until, bindings.get(credit.communityId)?.until ?? 0, deployment.until);
+  return time < credit.deadlineMs;
 }
 
 // Never transplant counts, actions or other post data between responses.
@@ -197,15 +237,26 @@ export function restrict(page: Page, time: number, sent = sequence, playback = f
     }
   }
   if ("authors" in page) {
-    page.authors = page.authors.filter(a => limitCredit(a, sent));
-    const allowed = (song: Song) => {
-      const local = page.communities.find(c => c.communityId === song.communityId);
-      if (!local || lost.has(song.communityId)) return false;
-      const scope = bindings.get(song.communityId);
-      return !!scope && limitSong(song, time, local.deadlineMs, drawExcluded(scope, song, sent));
+    page.authors = page.authors.filter(a => !lost.has(a.communityId) && limitCredit(a, time));
+    const allowed = (item: FeedItem) => {
+      const local = page.communities.find(c => c.communityId === item.communityId);
+      const scope = bindings.get(item.communityId);
+      if (!local || !scope || lost.has(item.communityId)) return false;
+      if (item.authorId && (owners.get(postKey(item))?.id !== item.authorId ||
+          !page.authors.some(a => creditKey(a) === creditKey(item)))) item.authorId = null;
+      return item.kind === "song" ? limitSong(item, time, local.deadlineMs, drawExcluded(scope, item, sent)) :
+        limitClip(item, time, local.deadlineMs);
     };
-    if ("items" in page) page.items = page.items.filter(allowed);
-    else if (page.item.kind === "song" && !allowed(page.item)) return false;
+    if ("items" in page) {
+      page.items = page.items.filter(allowed);
+      if (page.profile && !page.authors.includes(page.profile)) {
+        // Lists can survive a missing community. A profile is itself a
+        // detail, even when every post still has an independent grant.
+        page.profile.deadlineMs = 0;
+        page.profile.displayName = page.profile.bio = null;
+        return false;
+      }
+    } else if (!allowed(page.item)) return false;
   } else if ("items" in page) {
     page.items = page.items.filter(c => !lost.has(c.communityId) && time < c.deadlineMs);
   } else if (time >= page.item.deadlineMs) return false;
@@ -217,7 +268,7 @@ export function limitTrack(item: Track, time: number, until = Infinity) {
   if (!scope?.web2 || scope.origin !== new URL(item.song.songUrl).origin) return false;
   const bound = Math.min(until, scope.until, deployment.until);
   if (!limitSong(item.song, time, bound, drawExcluded(scope, item.song))) return false;
-  if (item.credit && (item.credit.authorId !== item.song.authorId || !limitCredit(item.credit))) {
+  if (item.credit && (creditKey(item.credit) !== creditKey(item.song) || !limitCredit(item.credit, time))) {
     item.credit = undefined;
   }
   return !!item.song.mediaUrl;

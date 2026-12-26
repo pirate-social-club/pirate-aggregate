@@ -77,7 +77,7 @@ async function overlap(page: Page, { web, api, pool }: Site, suppressed: Reader,
   const withdraw = (value: boolean) => pool.query(`UPDATE community_post_overlays SET withdrawn=$1
     WHERE community_id=$2 AND post_id=$3`, [value, north, post]);
 
-  await page.goto(web);
+  await page.goto(web + "/#/songs");
   const link = page.getByTestId("song").filter({ hasText: title }).getByTestId("song-detail");
   await link.waitFor();
   try {

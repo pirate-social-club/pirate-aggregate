@@ -1,9 +1,9 @@
-import { communityPath, edition, type Page, type Track } from "./library.ts";
+import { communityPath, edition, itemPath, type Page, type Track } from "./library.ts";
 
 type List = Extract<Page, { items: unknown[] }>;
 
 function keys(list: List) {
-  return new Set("authors" in list ? list.items.map(edition) : list.items.map(communityPath));
+  return new Set("authors" in list ? list.items.map(itemPath) : list.items.map(communityPath));
 }
 
 // Only the same ordinal window can prove removal by omission. Remember
@@ -37,10 +37,13 @@ export class WindowMembership {
     if (!prior || prior.expires !== evidence.snapshotExpiresAtMs) return false;
     const current = keys(evidence);
     const missing = (path: string) => prior.paths.has(path) && !current.has(path);
-    if (view && "items" in view && view.pageCursor === evidence.pageCursor) {
-      if ("authors" in view) view.items = view.items.filter(s => !missing(edition(s)));
+    if (view && "items" in view && view.pageCursor === evidence.pageCursor &&
+        view.snapshotExpiresAtMs === prior.expires) {
+      if ("authors" in view) view.items = view.items.filter(item => !missing(itemPath(item)));
       else view.items = view.items.filter(c => !missing(communityPath(c)));
     }
+    // Only an omitted song edition or directory entry can withdraw audio.
+    // A credit, a dependent video or a Live item is never a playback key.
     return !!playing && (missing(edition(playing.song)) || missing(communityPath(playing.song)));
   }
 }

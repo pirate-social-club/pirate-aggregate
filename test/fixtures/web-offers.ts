@@ -19,7 +19,7 @@ function cutoff(site: Site, id: string, at: number) {
 // detail. A retry cannot update the page until the test admits it.
 async function checks(page: Page, { web, api }: Site) {
   const base = api + "/v1/" + deploymentId + "/posts/" + north + "/";
-  await page.goto(web);
+  await page.goto(web + "/#/songs");
   await row(page, title).waitFor();
   const { read: request, release, count } = await gateReads(page);
   const read = (index: number, id: string) => request(index, base + id);

@@ -73,7 +73,7 @@ async function checks(page: Page, base: string) {
 
 async function expiry(page: Page, { web, api, pool }: Site, view: View) {
   const base = api + "/v1/" + deploymentId;
-  const [response] = await Promise.all([page.waitForResponse(base + "/songs?limit=30"), page.goto(web)]);
+  const [response] = await Promise.all([page.waitForResponse(base + "/songs?limit=30"), page.goto(web + "/#/songs")]);
   const list = parseSongs(await browserJson(page, response), context);
   const song = list.items.find(s => s.communityId === south && s.postId === post);
   assert.ok(song?.mediaUrl && song.deadlineMs > start + 20000);

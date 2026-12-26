@@ -1,4 +1,5 @@
-import { edition, songPath, type Song } from "./library.ts";
+import { edition, songPath, title, type Song } from "./library.ts";
+import type { FeedItem, Live, Video } from "../../../../packages/public-api/contract.ts";
 
 // Store ceilings only. A failed read can tighten a ceiling or clear a field,
 // but it can never supply a replacement value to a view or player.
@@ -13,6 +14,75 @@ export type Read = {
 type Stamp = { at: number; seen: number };
 export function intersects(read: Read, old: Stamp) {
   return read.rejected || (read.at === old.at && read.sent < old.seen);
+}
+
+// A clip and its backing song can arrive from different reads in either
+// order. Only a request sent after both can lift a shared restriction.
+export function overlaps(read: Read, old: Stamp) {
+  return read.rejected || read.sent < old.seen;
+}
+
+export function postKey(item: FeedItem) {
+  return item.kind === "live" ? "live/" + songPath(item) : songPath(item);
+}
+
+type ClipGrant = Stamp & { pin: string | null; media: boolean; until: number; changed: number };
+const clips = new Map<string, ClipGrant>();
+
+function backingPath(item: Video) {
+  return songPath({ communityId: item.communityId, postId: item.backingSongPostId });
+}
+
+function backingPin(item: Song | Video) {
+  return JSON.stringify(item.kind === "song"
+    ? [item.displayedRevision, item.manifestSha256, title(item)]
+    : [item.backingSongRev, item.backingSongManifestSha256, item.backingSongTitle]);
+}
+
+function clipPin(item: Live | Video) {
+  return item.kind === "live" ? item.liveVersion + item.liveUrl :
+    JSON.stringify([edition(item), item.videoUrl, backingPath(item), backingPin(item)]);
+}
+
+function record(path: string, pin: string, media: boolean, until: number, read: Read) {
+  const old = clips.get(path);
+  const prior = old && overlaps(read, old) ? old : undefined;
+  if (old && read.at < old.at && !prior) return;
+  const value = prior && prior.pin !== pin ? null : pin;
+  until = Math.min(until, prior?.until ?? Infinity);
+  media &&= !prior || prior.media;
+  const changed = old && (old.pin !== value || until < old.until || (old.media && !media))
+    ? read.seen : old?.changed ?? 0;
+  clips.set(path, { pin: value, media, until, changed, at: Math.max(read.at, old?.at ?? 0), seen: read.seen });
+}
+
+export function observeClip(item: Live | Video, read: Read) {
+  record(postKey(item), clipPin(item), item.kind === "live" || !!item.mediaUrl, read.cap(item.deadlineMs), read);
+  // A video's own suppression or shorter deadline says nothing about
+  // another video using the same song, or the independent audio player.
+  if (item.kind === "video") record(backingPath(item), backingPin(item), true, Infinity, read);
+}
+
+export function limitClip(item: Live | Video, time: number, until: number) {
+  const grant = clips.get(postKey(item));
+  if (!grant || grant.pin !== clipPin(item)) return false;
+  if (item.kind === "video") {
+    const backing = clips.get(backingPath(item));
+    if (!backing || backing.pin !== backingPin(item)) return false;
+    until = Math.min(until, backing.until);
+    if (!grant.media || !backing.media) item.mediaUrl = null;
+  }
+  item.deadlineMs = Math.min(item.deadlineMs, grant.until, until);
+  return time < item.deadlineMs;
+}
+
+export function confirmClip(before: FeedItem, after: Live | Video, sent: number) {
+  if (before.kind === "song" || postKey(before) !== postKey(after) || clipPin(before) !== clipPin(after)) return false;
+  const grant = clips.get(postKey(after));
+  if (!grant || grant.pin !== clipPin(after) || sent < grant.changed) return false;
+  if (after.kind === "live") return true;
+  const backing = clips.get(backingPath(after));
+  return !!backing && backing.pin === backingPin(after) && sent >= backing.changed;
 }
 
 type Edition = Stamp & {
@@ -46,6 +116,7 @@ export function supersededPlayback(song: Song, at: number) {
 
 export function observeSong(song: Song, read: Read) {
   const path = songPath(song);
+  record(path, backingPin(song), !!song.mediaUrl, read.cap(song.deadlineMs), read);
   const old = editions.get(path);
   if (old && read.at < old.at && !read.rejected) return;
   const prior = old && intersects(read, old) ? old : undefined;

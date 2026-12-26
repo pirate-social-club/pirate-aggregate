@@ -1,23 +1,26 @@
+import type { FeedItem } from "../../../../packages/public-api/contract.ts";
 import { button, el, icon, link } from "./elements.ts";
 import {
-  communityPath, edition, listsSong, nextDeadline, pageDeadline, Renewal, route, samePost, songPath, target, track,
+  communityPath, edition, isList, listsSong, livePath, nextDeadline, pageDeadline, Renewal, route, samePost, songPath, target, track,
   type Action, type Page,
 } from "./library.ts";
 import {
-  canConfirm, checkpoint, communitiesOf, limitSnapshot, readExpired, observe, restrict, type Loss,
+  canConfirm, checkpoint, withdrawCredit, communitiesOf, limitSnapshot, readExpired, observe, restrict, type Loss,
 } from "./permissions.ts";
+import { inlinePlayer } from "./inline.ts";
 import { WindowMembership } from "./window-membership.ts";
 import { makePlayer } from "./player.ts";
 import { view } from "./views.ts";
 import { ApiError, ExpiredRead, now, reportUrl, suspend, type Options } from "./transport.ts";
 
 const header = el("header", "masthead");
-const brand = link("#/songs", "brand", "Pirate");
+const brand = link("#/feed", "brand", "Pirate");
 brand.prepend(icon("flag"));
 const nav = el("nav");
+const feed = link("#/feed", "", "For You");
 const songs = link("#/songs", "", "Songs");
 const communities = link("#/communities", "", "Communities");
-nav.append(songs, communities);
+nav.append(feed, songs, communities);
 header.append(brand, nav);
 const main = el("main");
 main.tabIndex = -1;
@@ -48,6 +51,11 @@ let timer = 0;
 let wall = 0;
 let mono = 0;
 
+function actionScope(value: Page) {
+  if ("item" in value) return value.item.communityId;
+  if ("authors" in value) return value.profile?.communityId;
+}
+
 function unchanged(before: Page, after: Page, action: Action, time: number) {
   const old = target(before, action, time);
   const fresh = target(after, action, time);
@@ -72,8 +80,10 @@ function unavailable() {
 function editionChanged() {
   cancelRead();
   clearPage();
-  status("This edition has changed. Return to Songs to find the latest recording.");
-  main.append(link("#/songs", "primary", "Back to Songs"));
+  const isVideo = feed.hasAttribute("aria-current");
+  status(isVideo ? "This video has changed. Return to For You to find the current edition." :
+    "This edition has changed. Return to Songs to find the latest recording.");
+  main.append(isVideo ? link("#/feed", "primary", "Back to For You") : link("#/songs", "primary", "Back to Songs"));
 }
 
 function applyLoss({ evidence, upper, sent, detached }: Loss, time: number) {
@@ -87,7 +97,7 @@ function applyLoss({ evidence, upper, sent, detached }: Loss, time: number) {
   else player.limit(time, deadline);
   if (!page) return;
   page.snapshot.deadlineMs = Math.min(page.snapshot.deadlineMs, deadline);
-  if (time >= page.snapshot.deadlineMs || (!restrict(page, time) && !("items" in page))) {
+  if (time >= page.snapshot.deadlineMs || (!restrict(page, time) && !!actionScope(page))) {
     clearForRenewal(time);
   } else {
     paint(time);
@@ -127,7 +137,7 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
     const valid = restrict(page, time);
     if (!valid) {
       if (request) vetoed.add(request);
-      if ("items" in page) paint(time);
+      if (!actionScope(page)) paint(time);
       else {
         clearPage();
         status("Checking updated community details…");
@@ -171,6 +181,21 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
     return;
   }
 
+  // A withdrawn backing post also withdraws the clip. A concurrent
+  // response that started before the loss cannot reinstate it.
+  if (!detail && result === 404) {
+    const backed = (item: FeedItem) =>
+      item.kind === "video" && item.communityId === song.communityId && item.backingSongPostId === song.postId;
+    if (request && (hash.startsWith(communityPath(song) + "/p/") || listsSong(hash, song))) vetoed.add(request);
+    if (page && "authors" in page) {
+      if ("items" in page) page.items = page.items.filter(item => !backed(item));
+      else if (backed(page.item)) {
+        clearPage();
+        status("This video is no longer available.", true);
+        return;
+      }
+    }
+  }
   if (!listsSong(hash, song)) return;
   // The first page or a successor can still be in flight with no installed rows.
   // On withdrawal, invalidate that read even if the row isn't on screen.
@@ -178,17 +203,19 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
     (!!song.artworkUrl && !fresh.artworkUrl)));
   if (restricted && request) vetoed.add(request);
   if (page && "items" in page && "authors" in page) {
-    const row = page.items.find(s => songPath(s) === songPath(song));
-    if (row && (!fresh || edition(row) !== edition(fresh) || (revoked && detail && detail.snapshot.evaluatedAtMs < floor))) {
+    const row = page.items.find(s => s.kind === "song" && songPath(s) === songPath(song));
+    if (row?.kind === "song" && (!fresh || edition(row) !== edition(fresh) || (revoked && detail && detail.snapshot.evaluatedAtMs < floor))) {
       page.items = page.items.filter(s => s !== row);
     }
-    if (row || (detail && page.communities.some(c => c.communityId === song.communityId))) {
+    if (row || page.communities.some(c => c.communityId === song.communityId)) {
       paint(time);
       renewal.schedule(time, expiry, true);
     }
   }
   if (restricted) floor = Math.max(floor, detail?.snapshot.evaluatedAtMs ?? previousTrack.evaluated);
 });
+const clips = inlinePlayer(main, clock, () => player.pause());
+player.bar.addEventListener("play", () => clips.pause(), true);
 document.getElementById("root")!.replaceChildren(header, notice, main, footer, player.bar);
 
 function status(text: string, retry = false, onRetry: () => void = start) {
@@ -196,10 +223,12 @@ function status(text: string, retry = false, onRetry: () => void = start) {
   box.role = "status";
   box.append(el("p", "", text));
   if (retry) box.append(button("primary", "Retry", onRetry, "retry"));
+  clips.stop();
   main.replaceChildren(box);
 }
 
 function clearPage() {
+  clips.stop();
   page = undefined;
   expiry = Infinity;
   renewal.reset();
@@ -239,6 +268,13 @@ function paint(time: number) {
     play: item => {
       if (clock() !== null && page === source) player.play(item, source.snapshot.deadlineMs);
     },
+    watch: item => {
+      const t = clock();
+      if (t === null || page !== source || t >= item.deadlineMs || !item.mediaUrl) return;
+      clips.stop();
+      paint(t);
+      if (page === source) clips.watch(item, t);
+    },
     open: action => {
       const t = clock();
       if (t !== null && page === source && !pending && target(source, action, t)) void load(action);
@@ -253,7 +289,7 @@ function paint(time: number) {
     },
     checking: !!pending,
   });
-  main.replaceChildren(content);
+  clips.paint(content, page, time);
   player.syncButtons();
   if (key) {
     const options = main.querySelectorAll<HTMLElement>("a, button");
@@ -268,13 +304,26 @@ function reconcilePlayer(value: Page, time: number) {
   if (!playing) return;
   if (!("authors" in value) || playing.evaluated > value.snapshot.evaluatedAtMs) return;
   const path = songPath(playing.song);
-  const match = "items" in value ? value.items.find(s => songPath(s) === path) :
+  const match = "items" in value ? value.items.find(s => s.kind === "song" && songPath(s) === path) :
     value.item.kind === "song" && songPath(value.item) === path ? value.item : null;
-  if (match) player.adopt(track(value, match), time, "items" in value ? "list" : "post");
+  if (match?.kind === "song") player.adopt(track(value, match), time, "items" in value ? "list" : "post");
 }
 
 function accept(value: Page, time: number) {
-  if ("item" in value && value.item.kind === "song") {
+  if ("item" in value && value.item.kind === "live") {
+    const pin = livePath(value.item);
+    if (hash === pin.slice(0, pin.lastIndexOf("/"))) {
+      history.replaceState(null, "", pin);
+      hash = pin;
+    } else if (hash !== pin) {
+      clearPage();
+      status("This Live session changed. Return to For You to see the current listing.");
+      main.append(link("#/feed", "primary", "Back to For You"));
+      return;
+    }
+  }
+  if ("item" in value && (value.item.kind === "video" || value.item.kind === "song")) {
+    if (value.item.kind === "video") selectTab(feed);
     const pin = edition(value.item);
     if (hash === songPath(value.item)) {
       history.replaceState(null, "", pin);
@@ -317,7 +366,7 @@ function refreshConflict(retry: Retry, time: number, options: Options) {
   pending = undefined;
   if (retry.conflict) clearPage();
   else if (page) {
-    if (restrict(page, time) || "items" in page) paint(time);
+    if (restrict(page, time) || !actionScope(page)) paint(time);
     else clearPage();
   }
   // Next and Previous have already moved the history. Replay only the requested
@@ -337,7 +386,8 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
   request = controller;
   const sent = checkpoint();
   const before = page;
-  const completed = action && before && "item" in before ? player.completedChecks(before.item.communityId) : undefined;
+  const scope = action && before && actionScope(before);
+  const completed = scope ? player.completedChecks(scope) : undefined;
   const options: Options = { ...deferredWindow, signal: controller.signal };
   deferredWindow = undefined;
   const playing = player.current();
@@ -380,15 +430,16 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     if (membership.removeMissing(result, page, player.current())) player.stop();
     observe(result, sent);
     player.limit(time, result.snapshot.deadlineMs);
-    if (("items" in result && vetoed.has(controller)) || !restrict(result, time, sent)) {
+    if ((vetoed.has(controller) && ("items" in result || result.item.kind === "video")) ||
+        !restrict(result, time, sent)) {
       return refreshConflict(retry, time, options);
     }
     reconcilePlayer(result, time);
     // Audio may already have stopped on this response. Its outstanding
     // permission check can still withdraw the whole song.
-    const overlap = action && before && "item" in before &&
+    const overlap = action && before && scope &&
       unchanged(before, result, action, time) && canConfirm(before, result, sent, action === "lottery")
-      ? player.pendingChecks(before.item.communityId) : [];
+      ? player.pendingChecks(scope) : [];
     if (overlap.length) {
       // Apply shorter deadlines and lost credits while waiting for the other read.
       if (page) {
@@ -430,9 +481,9 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
       if (controller.signal.aborted || atClick === null || page !== result) return;
       if (readExpired(result, atClick, sent)) return lost(atClick, { evidence: result, upper: atClick });
       const url = unchanged(before, result, action, atClick);
-      if (url && "item" in before && !player.pendingChecks(before.item.communityId).length &&
+      if (url && scope && !player.pendingChecks(scope).length &&
           !vetoed.has(controller) && canConfirm(before, result, sent, action === "lottery")) {
-        if (!overlap.length && completed === player.completedChecks(before.item.communityId)) return handoff(url);
+        if (!overlap.length && completed === player.completedChecks(scope)) return handoff(url);
         // The target could have been withdrawn while another check finished.
         // Fetch it once more. A second wait requires a new deliberate click.
         if (!retry.rechecked) return void load(action, undefined, { rechecked: true });
@@ -450,7 +501,7 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     const code = error instanceof ApiError ? error.status : 0;
     if (!code || code === 503) return unavailable();
     clearPage();
-    if (code === 409 && !retry.invalidated && (hash === "#/communities" || hash.endsWith("/songs"))) {
+    if (code === 409 && !retry.invalidated && isList(hash)) {
       previous = [];
       membership.leave(player.current());
       void load(undefined, undefined, { ...retry, invalidated: true });
@@ -459,7 +510,12 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
     const playingNow = player.current();
     if (playingNow) {
       const community = communityPath(playingNow.song);
-      if (samePost(hash, playingNow.song) || (code === 404 && (hash === community || hash === community + "/songs"))) {
+      if (code === 404 && hash.startsWith(community + "/a/")) {
+        withdrawCredit(playingNow.song.communityId, hash.slice(hash.lastIndexOf("/") + 1));
+        player.limit(clock() ?? Infinity);
+      }
+      if (samePost(hash, playingNow.song) || (code === 404 &&
+          (hash === community || hash === community + "/songs" || hash.startsWith(community + "/feed")))) {
         player.stop();
       }
     }
@@ -528,24 +584,29 @@ function clock(): number | null {
   return time;
 }
 
+function selectTab(selected: HTMLAnchorElement) {
+  for (const tab of [feed, songs, communities]) tab.removeAttribute("aria-current");
+  selected.setAttribute("aria-current", "page");
+  document.title = "Pirate · " + selected.textContent;
+}
+
 function navigate() {
   cancelRead();
   membership.leave(player.current());
   previous = [];
-  if (!location.hash) history.replaceState(null, "", "#/songs");
+  if (!location.hash) history.replaceState(null, "", "#/feed");
   if (hash !== location.hash) floor = 0;
   hash = location.hash;
   clearPage();
-  for (const tab of [songs, communities]) tab.removeAttribute("aria-current");
+  for (const tab of [feed, songs, communities]) tab.removeAttribute("aria-current");
   const read = route(hash);
   if (!read) {
     document.title = "Pirate · Page unavailable";
-    status("Page not found. Choose Songs or Communities.");
+    status("Page not found. Choose For You, Songs or Communities.");
     return;
   }
-  const directory = hash === "#/communities" || (!!hash && !hash.endsWith("/songs") && !hash.includes("/p/"));
-  document.title = directory ? "Pirate · Communities" : "Pirate · Songs";
-  (directory ? communities : songs).setAttribute("aria-current", "page");
+  const directory = hash === "#/communities" || /\/c\/0x[0-9a-f]{64}$/.test(hash);
+  selectTab(directory ? communities : hash.endsWith("/songs") || hash.includes("/p/") ? songs : feed);
   void load();
 }
 

@@ -1,7 +1,7 @@
 import { parseStrictJson } from "../../../../packages/core/wire.ts";
-import type { Page } from "./library.ts";
+import type { Kind, LibraryList, Page } from "./library.ts";
 import {
-  deploymentId, parseCommunities, parseCommunity, parsePost, parseSongs,
+  deploymentId, parseAuthor, parseCommunities, parseCommunity, parseFeed, parseLive, parsePost, parseSongs,
   type ReadContext,
 } from "../../../../packages/public-api/contract.ts";
 
@@ -177,12 +177,30 @@ export function createClient(origin: string, platform = browser) {
       return read("/communities/" + id(communityId), options, (value, ctx) =>
         parseCommunity(value, { ...ctx, communityId }));
     },
-    async post(communityId: string, postId: string, options: Options = {}) {
-      return read("/posts/" + id(communityId) + "/" + id(postId), options, (value, ctx) => {
-        const detail = parsePost(value, { ...ctx, communityId, postId });
-        ensure(detail.item.kind === "song");
-        return detail;
+    async feed(kind: Kind = "all", communityId?: string, options: Options = {}): Promise<LibraryList> {
+      ensure(["all","song","video","live"].includes(kind));
+      const { query, request } = page(30, options, communityId);
+      query.set("kind", kind);
+      return read("/feed?" + query, options, (value, ctx) => ({
+        ...parseFeed(value, { ...ctx, ...request, kind, communityId }),
+        feed: { kind, communityId },
+      }));
+    },
+    async author(communityId: string, authorId: string, options: Options = {}): Promise<LibraryList> {
+      const { query, request } = page(30, options);
+      return read("/authors/" + id(communityId) + "/" + id(authorId) + "?" + query, options, (value, ctx) => {
+        const { community, author, ...list } = parseAuthor(value, { ...ctx, ...request, communityId, authorId });
+        // Share the same credit object so any restriction also reaches the profile.
+        return { ...list, communities: [community], authors: [author], profile: author };
       });
+    },
+    async live(communityId: string, postId: string, options: Options = {}) {
+      return read("/live/" + id(communityId) + "/" + id(postId), options, (value, ctx) =>
+        parseLive(value, { ...ctx, communityId, postId }));
+    },
+    async post(communityId: string, postId: string, options: Options = {}) {
+      return read("/posts/" + id(communityId) + "/" + id(postId), options, (value, ctx) =>
+        parsePost(value, { ...ctx, communityId, postId }));
     },
   };
 }

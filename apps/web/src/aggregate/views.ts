@@ -1,11 +1,13 @@
-import { art, button, el, icon, link, playIcon, record } from "./elements.ts";
+import type { Credit, FeedItem, Live, Video } from "../../../../packages/public-api/contract.ts";
+import { art, button, el, icon, link, playIcon, poster, record } from "./elements.ts";
 import {
-  artist, communityPath, draw, edition, title, track,
-  type Action, type Community, type Page, type Track,
+  artist, authorPath, communityPath, draw, edition, feedPath, itemPath, songPath, title, track,
+  type Action, type Community, type LibraryList, type Page, type Track,
 } from "./library.ts";
 
 export interface Controls {
   play: (item: Track) => void;
+  watch: (item: Video) => void;
   open: (action: Action) => void;
   move: (next: boolean) => void;
   previous: boolean;
@@ -18,8 +20,12 @@ function heading(text: string) {
   return header;
 }
 
+function shortId(id: string) {
+  return id.slice(0, 8) + "…" + id.slice(-6);
+}
+
 function communityName(c: Community) {
-  return c.display?.name ?? c.communityId.slice(0, 8) + "…" + c.communityId.slice(-6);
+  return c.display?.name ?? shortId(c.communityId);
 }
 
 function communityLink(c: Community) {
@@ -70,6 +76,38 @@ function playable(item: Track, controls: Controls) {
 
 const shortDate = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric" });
 
+function published(ms: number) {
+  const date = el("time", "date", shortDate.format(ms));
+  date.dateTime = new Date(ms).toISOString();
+  return date;
+}
+
+function byline(credit: Credit | undefined, time: number, recording?: Track) {
+  const current = credit && time < credit.deadlineMs ? credit : null;
+  const label = recording ? artist(recording, time) : current?.displayName ?? "Unknown author";
+  const line = el("div", "artist");
+  const override = recording?.song.artistOverride;
+  const separate = override && override !== current?.displayName;
+  if (!current || separate) line.append(el("bdi", "clip", label));
+  if (current) {
+    const profile = link(authorPath(current), "credit", "");
+    profile.dataset.testid = "author-detail";
+    if (separate) {
+      profile.append("Posted by ", el("bdi", "", current.displayName ?? "Unknown author"));
+    } else {
+      profile.append(el("bdi", "", label));
+    }
+    line.append(profile);
+  }
+  return line;
+}
+
+// A community or credit may occur on several cards. Restore focus to the same occurrence on renewal.
+function keyLinks(row: HTMLElement, item: FeedItem) {
+  const key = itemPath(item);
+  for (const anchor of row.querySelectorAll("a")) anchor.dataset.key = key + ":" + anchor.getAttribute("href");
+}
+
 function songRow(item: Track, c: Community, time: number, controls: Controls) {
   const song = item.song;
   const row = el("li", "song");
@@ -79,11 +117,10 @@ function songRow(item: Track, c: Community, time: number, controls: Controls) {
   name.append(el("bdi", "clip", title(song)), icon("arrow"));
   name.dataset.testid = "song-detail";
   name.title = title(song);
-  text.append(name, el("bdi", "clip artist", artist(item, time)));
-  const date = el("time", "date", shortDate.format(song.sortTsMs));
-  date.dateTime = new Date(song.sortTsMs).toISOString();
+  text.append(name, byline(item.credit, time, item));
   row.append(song.mediaUrl ? playable(item, controls) : el("span", "mute", "–"),
-    art(song.postId, song.artworkUrl), text, communityLink(c), date);
+    art(song.postId, song.artworkUrl), text, communityLink(c), published(song.sortTsMs));
+  keyLinks(row, song);
   return row;
 }
 
@@ -97,7 +134,7 @@ function destination(c: Community, controls: Controls) {
 }
 
 function outbound(action: Action, label: string, controls: Controls) {
-  const testId = action === "song" || action === "community" ? "open-" + action : action;
+  const testId = ["song", "community", "video", "live", "author"].includes(action) ? "open-" + action : action;
   const node = button("action", label, () => controls.open(action), testId);
   node.dataset.key = action;
   node.disabled = controls.checking;
@@ -113,7 +150,11 @@ function communityView(c: Community, time: number, controls: Controls) {
   body.append(art(c.communityId, c.display?.avatar?.url, "avatar"), proofs(c, time), name, description(c));
   view.append(link("#/communities", "back", "← Communities"), art(c.communityId, c.display?.cover?.url, "banner"), body);
   if (c.communityUrl) {
-    body.append(link(communityPath(c) + "/songs", "primary", "Browse songs"));
+    const browse = link(feedPath("all", c.communityId), "primary", "Browse feed");
+    browse.dataset.testid = "browse-feed";
+    const choices = el("div", "actions");
+    choices.append(browse, link(communityPath(c) + "/songs", "action", "Browse songs"));
+    body.append(choices);
     const box = destination(c, controls);
     box.append(outbound("community", "Open community", controls));
     view.append(box);
@@ -128,7 +169,7 @@ function songView(item: Track, c: Community, lyrics: string | null, time: number
   const text = el("div", "intro");
   const name = el("h1", "", title(song));
   name.dir = "auto";
-  text.append(communityLink(c), name, el("bdi", "artist", artist(item, time)));
+  text.append(communityLink(c), name, byline(item.credit, time, item));
   if (song.recoveryState === "recovered") text.append(el("p", "", "Recovered edition · Revision " + song.displayedRevision));
   if (song.catalogState === "waiting") text.append(el("p", "", "Listen only"));
   if (song.mediaUrl) text.append(playable(item, controls));
@@ -168,38 +209,215 @@ function songView(item: Track, c: Community, lyrics: string | null, time: number
   return view;
 }
 
-export function view(page: Page, time: number, controls: Controls) {
-  if ("item" in page) {
-    if (page.item.kind === "community") return communityView(page.item, time, controls);
-    if ("authors" in page && page.item.kind === "song") {
-      return songView(track(page, page.item), page.communities[0], page.item.lyrics, time, controls);
-    }
-    throw new Error("Unsupported detail");
+function feedHeader(feed: NonNullable<LibraryList["feed"]>, c?: Community) {
+  const header = el("div", "feed-header");
+  const filters = el("div", "filters");
+  filters.role = "group";
+  filters.setAttribute("aria-label", "Filter posts");
+  for (const [kind, label] of [["all", "All"], ["song", "Songs"], ["video", "Videos"], ["live", "Live"]] as const) {
+    const tab = link(feedPath(kind, feed.communityId), "", label);
+    tab.dataset.testid = "filter-" + kind;
+    if (kind === feed.kind) tab.setAttribute("aria-current", "page");
+    filters.append(tab);
   }
+  const scope = el("div", "scope");
+  if (feed.communityId) {
+    const remove = link(feedPath(feed.kind), "remove-scope", "");
+    const name = c ? communityName(c) : shortId(feed.communityId);
+    remove.setAttribute("aria-label", "Remove community filter for " + name);
+    remove.title = "Remove community filter";
+    remove.append(el("bdi", "clip", name), icon("close"));
+    scope.append(remove);
+  }
+  const browse = link("#/communities", "browse", "Browse communities");
+  browse.append(icon("arrow"));
+  scope.append(browse);
+  header.append(filters, scope);
+  return header;
+}
 
-  const section = el("section");
-  const music = "authors" in page;
-  const list = el("ul", music ? "songs" : "directory");
-  if (music && location.hash.endsWith("/songs") && location.hash !== "#/songs") {
-    section.append(link(location.hash.slice(0, -6), "back", "← Community"));
+function videoSlot(item: Video, controls: Controls) {
+  const slot = el("div", "video-slot");
+  slot.dataset.video = edition(item);
+  slot.append(poster("video"));
+  if (item.mediaUrl) {
+    const play = button("play-video", "", () => controls.watch(item), "play-video");
+    play.dataset.key = "watch-" + edition(item);
+    playIcon(play, false, "video · " + item.backingSongTitle);
+    slot.append(play);
+  } else {
+    slot.append(el("span", "unavailable", "Video unavailable"));
   }
-  section.append(heading(music ? "Songs" : "Communities"));
-  if (music) {
-    const labels = el("div", "columns");
-    labels.append(el("span", "", "Song / Artist"), el("span", "", "Community"), el("span", "", "Published"));
-    section.append(labels);
-    for (const song of page.items) {
-      if (time >= song.deadlineMs) continue;
-      const c = page.communities.find(c => c.communityId === song.communityId)!;
-      list.append(songRow(track(page, song), c, time, controls));
+  return slot;
+}
+
+function backingSong(item: Video, compact: boolean) {
+  const path = songPath({ communityId: item.communityId, postId: item.backingSongPostId });
+  const song = link(path + "/r/" + item.backingSongRev + "/" + item.backingSongManifestSha256, "backing", "");
+  song.dataset.testid = "backing-song";
+  song.append(compact ? "Backing song" : el("bdi", "", item.backingSongTitle), icon("arrow"));
+  return song;
+}
+
+function liveState(item: Live) {
+  const onAir = item.state === "live" && !item.interrupted;
+  const status = el("span", onAir ? "on-air" : "");
+  status.append(item.state === "live" ? "Live" : "Live ended");
+  if (item.interrupted) status.append(" · Interrupted");
+  if (item.replayState === "available") status.append(" · Replay available");
+  else if (item.replayState === "preparing") status.append(" · Preparing replay");
+  else if (item.state === "ended") status.append(" · Replay unavailable");
+  return status;
+}
+
+function feedCard(page: LibraryList, item: FeedItem, c: Community, time: number, controls: Controls) {
+  const card = el("li", "feed-card");
+  card.dataset.testid = "feed-" + item.kind;
+  const meta = el("div", "post-meta");
+  const name = link(itemPath(item), "name expand", "");
+  name.dataset.testid = item.kind + "-detail";
+  const footer = el("div", "attribution");
+  footer.append(communityLink(c));
+
+  let credit: Credit | undefined;
+  let recording: Track | undefined;
+  let label: string;
+  if (item.kind === "song") {
+    recording = track(page, item);
+    credit = recording.credit;
+    label = title(item);
+    const sleeve = el("div", "sleeve");
+    sleeve.append(art(item.postId, item.artworkUrl));
+    if (item.mediaUrl) sleeve.append(playable(recording, controls));
+    else sleeve.append(el("span", "unavailable", "Audio unavailable"));
+    card.append(sleeve);
+    meta.append(item.catalogState === "waiting" ? "Song · Listen only" : "Song");
+  } else {
+    credit = page.authors.find(a => a.communityId === item.communityId && a.authorId === item.authorId);
+    if (item.kind === "video") {
+      label = item.backingSongTitle;
+      meta.append("Video");
+      card.append(videoSlot(item, controls));
+      footer.append(backingSong(item, true));
+    } else {
+      label = item.title;
+      meta.append(liveState(item));
+      card.append(poster("live"));
+      footer.append(el("span", "handoff", "On community site"));
+    }
+  }
+  meta.append(published(item.sortTsMs));
+  name.title = label;
+  name.append(el("bdi", "", label), icon("arrow"));
+  const heading = el("h2");
+  heading.append(name);
+  card.append(meta, heading, byline(credit, time, recording), footer);
+  keyLinks(card, item);
+  return card;
+}
+
+function postView(item: Video | Live, c: Community, credit: Credit | undefined, time: number, controls: Controls) {
+  const view = el("article", "post-view");
+  const top = el("div", "feature");
+  const text = el("div", "intro");
+  const meta = el("div", "post-meta");
+  const box = destination(c, controls);
+  const name = el("h1", "", item.kind === "video" ? "Video" : item.title);
+  name.dir = "auto";
+  text.append(communityLink(c), meta, name, byline(credit, time));
+  if (item.kind === "video") {
+    top.append(videoSlot(item, controls));
+    text.append(el("p", "caption", "Backing song"), backingSong(item, false));
+    box.append(outbound("video", "Open video", controls));
+  } else {
+    top.append(poster("live"));
+    meta.append(liveState(item));
+    const label = item.state === "ended" && item.replayState === "available" ? "Open replay"
+      : item.state === "live" && !item.interrupted ? "Open Live" : "Open session";
+    text.append(el("p", "description", "Visit the community site for this session."));
+    box.append(outbound("live", label, controls));
+  }
+  meta.append(published(item.sortTsMs));
+  top.append(text);
+  view.append(link(feedPath(), "back", "← For You"), top, box);
+  return view;
+}
+
+function profileHeader(profile: NonNullable<LibraryList["profile"]>, c: Community, controls: Controls) {
+  const header = el("header", "profile");
+  const body = el("div", "intro");
+  const name = el("h1", "", profile.displayName ?? "Unknown author");
+  name.dir = "auto";
+  body.append(communityLink(c), name);
+  if (profile.bio) {
+    const bio = el("p", "description", profile.bio);
+    bio.dir = "auto";
+    body.append(bio);
+  }
+  const box = destination(c, controls);
+  box.append(outbound("author", "Open profile", controls));
+  header.append(body, box);
+  return header;
+}
+
+export function view(page: Page, time: number, controls: Controls) {
+  const section = el("section");
+  const list = el("ul");
+  let empty: string;
+  if ("authors" in page) {
+    if (!("items" in page)) {
+      const item = page.item;
+      const c = page.communities[0];
+      if (!c?.canonicalOrigin || !c.proofs.web2 || time >= c.deadlineMs || time >= item.deadlineMs) {
+        return el("p", "empty", "This post is no longer available.");
+      }
+      if (item.kind === "song") return songView(track(page, item), c, item.lyrics, time, controls);
+      const credit = page.authors.find(a => a.communityId === item.communityId && a.authorId === item.authorId);
+      return postView(item, c, credit, time, controls);
+    }
+
+    if (page.profile) {
+      const c = page.communities[0];
+      if (!c?.canonicalOrigin || !c.proofs.web2 || c.communityId !== page.profile.communityId ||
+          time >= c.deadlineMs || time >= page.profile.deadlineMs || page.profile !== page.authors[0]) {
+        return el("p", "empty", "This profile is no longer available.");
+      }
+      section.append(link(feedPath("all", c.communityId), "back", "← Community feed"),
+        profileHeader(page.profile, c, controls), el("h2", "posts", "Posts"));
+      empty = "No posts from this author right now.";
+    } else if (page.feed) {
+      section.className = "for-you";
+      const c = page.communities.find(c => c.communityId === page.feed?.communityId && time < c.deadlineMs &&
+        page.items.some(item => item.communityId === c.communityId && time < item.deadlineMs));
+      section.append(heading("For You"), feedHeader(page.feed, c));
+      empty = "No posts match these filters right now.";
+    } else {
+      if (location.hash.endsWith("/songs") && location.hash !== "#/songs") {
+        section.append(link(location.hash.slice(0, -6), "back", "← Community"));
+      }
+      const labels = el("div", "columns");
+      labels.append(el("span", "", "Song / Artist"), el("span", "", "Community"), el("span", "", "Published"));
+      section.append(heading("Songs"), labels);
+      empty = "No songs available right now.";
+    }
+    list.className = page.feed || page.profile ? "feed" : "songs";
+    for (const item of page.items) {
+      if (time >= item.deadlineMs) continue;
+      const c = page.communities.find(c => c.communityId === item.communityId);
+      if (!c || time >= c.deadlineMs) continue;
+      if (page.feed || page.profile) list.append(feedCard(page, item, c, time, controls));
+      else if (item.kind === "song") list.append(songRow(track(page, item), c, time, controls));
     }
   } else {
+    if (!("items" in page)) return communityView(page.item, time, controls);
+    section.append(heading("Communities"));
+    empty = "No communities available right now.";
+    list.className = "directory";
     for (const c of page.items) if (time < c.deadlineMs) list.append(communityRow(c, time));
   }
   section.append(list);
   if (!list.childElementCount) {
-    section.append(el("p", "empty", page.hasMore ? "Nothing here right now. Try the next page."
-      : music ? "No songs available right now." : "No communities available right now."));
+    section.append(el("p", "empty", page.hasMore ? "Nothing here right now. Try the next page." : empty));
   }
   const pager = el("div", "pager");
   if (controls.previous) pager.append(button("action", "← Previous", () => controls.move(false)));

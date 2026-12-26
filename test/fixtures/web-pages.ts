@@ -14,7 +14,7 @@ export async function checkPages(page: Page, { pool, api, web }: Site) {
   let removed = false;
   try {
     await credit(start + 5500);
-    const [response] = await Promise.all([page.waitForResponse(list), page.goto(web)]);
+    const [response] = await Promise.all([page.waitForResponse(list), page.goto(web + "/#/songs")]);
     const first = parseSongs(await browserJson(page, response), { deploymentId, nowMs: start });
     assert.equal(first.items.length, 30);
     assert.ok(first.nextCursor);
