@@ -9,7 +9,7 @@ import { selectBacking, video } from "./fixtures/mixed-projection.ts";
 import { north, post, start } from "./fixtures/public-projection.ts";
 import { artist, community } from "./fixtures/web-catalog.ts";
 import { installClock } from "./fixtures/web-clicks.ts";
-import { browserJson, observeJson, withSite, type Site } from "./fixtures/web-site.ts";
+import { withSite, type Site } from "./fixtures/web-site.ts";
 
 const screens = { desktop: { width: 1440, height: 960 }, phone: { width: 390, height: 844 } };
 type Size = keyof typeof screens;
@@ -23,6 +23,7 @@ const preview = 'meta[property^="og:"], link[rel="canonical"], [data-initial-rou
 // A same-document navigation can discard a body from Chromium's network
 // inspector. Save the exact bytes the isolated router hands to the browser.
 const documents = new WeakMap<Page, string>();
+const firstDetails = new WeakMap<Page, { url: string; body: unknown }>();
 
 async function isolated(browser: Browser, site: Site, size: Size, run: (page: Page) => Promise<void>,
   afterHtml?: () => Promise<void>, mirrorEntry = false) {
@@ -38,7 +39,6 @@ async function isolated(browser: Browser, site: Site, size: Size, run: (page: Pa
     const page = await context.newPage();
     await page.addInitScript(() => Object.defineProperty(window, "entryLength", { value: history.length }));
     await installClock(page);
-    await observeJson(page, web);
     const errors: Error[] = [];
     page.on("pageerror", error => errors.push(error));
     let blocked = 0;
@@ -64,6 +64,12 @@ async function isolated(browser: Browser, site: Site, size: Size, run: (page: Pa
       const response = await route.fetch({ url: api + url.pathname + url.search, maxRedirects: 0 });
       assert.equal(response.headers()["set-cookie"], undefined);
       if (req.isNavigationRequest()) documents.set(page, await response.text());
+      // Rejecting a superseded edition cancels the fetch and its clones.
+      // Capture the first actual JSON response before handing it to the app.
+      if (url.pathname.startsWith(base + "/") && !firstDetails.has(page) &&
+          response.headers()["content-type"]?.startsWith("application/json")) {
+        firstDetails.set(page, { url: req.url(), body: await response.json() });
+      }
       await route.fulfill({ response });
     });
     await run(page);
@@ -118,7 +124,11 @@ async function open(page: Page, web: string, path: string, detail: string, suffi
   // The application must replace the entry even if the browser retained
   // an earlier about:blank document in the tab.
   assert.ok(await page.evaluate(() => history.length === Reflect.get(window, "entryLength")));
-  return { tags, canonical, data: await browserJson(page, response) };
+  const first = firstDetails.get(page);
+  assert.ok(first);
+  assert.equal(response.status(), 200);
+  assert.equal(first.url, response.url());
+  return { tags, canonical, data: first.body };
 }
 
 async function capture(page: Page, name: string) {
