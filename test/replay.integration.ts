@@ -18,19 +18,7 @@ import { fixtureService } from "./fixtures/journey-service.ts";
 import { start } from "./fixtures/public-projection.ts";
 import { readWorker } from "./fixtures/replay-worker.ts";
 import { listen, withDatabase } from "./fixtures/web-site.ts";
-
-// Fixed 64x64 frame from the ingestion image tests. No browser or encoder needed.
-const progressive = Buffer.from(
-    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAx" +
-    "NDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy" +
-    "MjIyMjIyMjL/wgARCABAAEADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/9oA" +
-    "DAMBAAIQAxAAAAGfgAAAAAAAAAAAAAAA/8QAFBABAAAAAAAAAAAAAAAAAAAAYP/aAAgBAQABBQIB/8QAFBEBAAAAAAAAAAAAAAAA" +
-    "AAAAQP/aAAgBAwEBPwEH/8QAFBEBAAAAAAAAAAAAAAAAAAAAQP/aAAgBAgEBPwEH/8QAFBABAAAAAAAAAAAAAAAAAAAAYP/aAAgB" +
-    "AQAGPwIB/8QAFBABAAAAAAAAAAAAAAAAAAAAYP/aAAgBAQABPyEB/9oADAMBAAIAAwAAABAAAAAAAAAAAAAAAAD/xAAUEQEAAAAA" +
-    "AAAAAAAAAAAAAABA/9oACAEDAQE/EAf/xAAUEQEAAAAAAAAAAAAAAAAAAABA/9oACAECAQE/EAf/xAAUEAEAAAAAAAAAAAAAAAAA" +
-    "AABg/9oACAEBAAE/EAH/2Q==",
-    "base64",
-  );
+import { progressive } from "./fixtures/frame.ts";
 
 function json(data: unknown) {
   return JSON.stringify(data, (_, value) => typeof value === "bigint" ? String(value) : value, 2) + "\n";

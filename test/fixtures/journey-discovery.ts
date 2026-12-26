@@ -9,12 +9,25 @@ import { createDiscoveryPoller, pollCommunityAuthors, pollSongArtwork } from "..
 import type { BlobStorageAdapter } from "../../packages/worker/hydrator.ts";
 import type { Publication } from "./journey-inputs.ts";
 
+export async function atReceipt<T>(schema: string, ms: number, run: (pool: PgPool) => Promise<T>) {
+  assert.match(schema, /^test_run_[0-9a-f]{32}$/);
+  assert.ok(Number.isSafeInteger(ms));
+  const pool = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    options: `-c search_path=${schema},pg_catalog -c journey.ms=${ms}`,
+  });
+  try {
+    return await run(pool);
+  } finally {
+    await pool.end();
+  }
+}
+
 export async function discover(setup: PgPool, schema: string, blobStore: BlobStorageAdapter, pins: AdmittedDeploymentConfig,
   publications: Publication[], clock: () => number,
-  capture?: (response: { origin: string; atMs: number; body: string }) => void): Promise<() => Promise<number>> {
+  capture?: (response: { origin: string; atMs: number; body: string }) => void, firstGrantMs = 26_000): Promise<() => Promise<number>> {
   assert.equal(publications.length, 2);
   const start = clock();
-  const expiresAtMs = start + 26_000;
   const songExpiry = start + 18_000;
 
   // The poller takes an injected clock but its SQL stamps receipts and credits
@@ -30,22 +43,13 @@ export async function discover(setup: PgPool, schema: string, blobStore: BlobSto
   `);
 
   async function poll(publication: Publication, removing: boolean) {
-    const ms = clock();
-    assert.ok(Number.isSafeInteger(ms));
-    const pool = new pg.Pool({
-      connectionString: process.env.DATABASE_URL,
-      options: `-c search_path=${schema},pg_catalog -c journey.ms=${ms}`,
-    });
-    try {
-      return await promote(pool, publication, removing);
-    } finally {
-      await pool.end();
-    }
+    return atReceipt(schema, clock(), pool => promote(pool, publication, removing));
   }
 
   async function promote(pool: PgPool, publication: Publication, removing: boolean) {
     const { communityId, installationId, origin, name, generation, postId, authorId, artwork } = publication;
     const first = publication === publications[0];
+    const expiresAtMs = start + (first ? firstGrantMs : 26_000);
     const songKey = songKeyOf({ chainId: 6343, posts: pins.posts.address, communityId, postId });
     const activities = { study: false, karaoke: true, dance: false };
     const seq = removing ? "2" : "1";
