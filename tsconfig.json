@@ -11,6 +11,7 @@
     "types": ["node"]
   },
   "include": [
+    "apps/web/**/*.ts",
     "packages/**/*.ts",
     "services/**/*.ts",
     "test/**/*.ts"

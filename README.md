@@ -13,6 +13,18 @@ The frozen Phase 0 specification (Revision 4, independently reviewed and signed 
 - Repository split: this repository owns the aggregate backend, PostgreSQL schema, cold replay verifier, read API, and aggregate web client (`apps/web/src/aggregate/`). Individual communities remain in `pirate-operators`, where the additive `GET /api/public/discovery/v1` endpoint is scheduled for Phase 2 after launch and Update 1 coordination.
 - Rollout safety: all changes to `main` after initial bootstrap advance exclusively through independently reviewed pull requests with green current-base `release-ready` CI.
 
+## Browser client
+
+The standalone client in `apps/web/src/aggregate/` opens on Songs. Choose a song to read lyrics and see available activities. Play or seek while browsing other songs and communities. Community pages show independent Web2 and HNS proofs and link to the community's songs when discovery is current. Before leaving the site, check the displayed host. Every community or practice action requests current detail again. A changed destination requires another click.
+
+The Node 24 build command is `npm run build:web`. Set `AGGREGATE_API_ORIGIN` to the exact trusted HTTPS DNS origin without a trailing slash. Set `AGGREGATE_REPORT_URL` to the approved aggregate reporting destination on HTTPS with a simple path. The link stays hidden while that setting is absent. No public destinations are built in. The build writes `index.html`, `app.js` and `styles.css` to `apps/web/dist/`. Configuration is public and fixed at build time. Never put credentials there.
+
+Use a dedicated cookie-free origin, serve the three files together and keep the API free of redirects. JSON requests omit credentials and reject redirects. Native images and audio use anonymous CORS with no referrer. Browsers can include same-origin cookies on these native requests. The page policy restricts images, media and API connections to the configured origin. At hosting time also send a restrictive `frame-ancestors` policy as an HTTP header.
+
+For review, open the CI run for the exact commit in GitHub Actions. Download the `aggregate-browser` artifact and open its PNG files. They show synthetic desktop and phone views from Chromium. The artifact expires after 14 days. The browser suite uses a temporary build, loopback listeners, PostgreSQL and the actual public read service after the existing tests release their database roles. Only the isolated test harness can supply a loopback HTTP origin. No preview, credentials, database dump or browser trace is published.
+
+The client currently covers the enabled testnet's song and community routes. Mixed feeds, profiles, video, Live, HTML share previews and mirror publication remain separate work.
+
 ## Anonymous JSON and media reads
 
 After the initial schema and worker migrations, apply `sql/0003_public_reads.sql` once in a transaction as the schema administrator with the aggregate schema first on the search path. This separate privileged step invalidates old cursors and creates two non-login group roles. Both role names must be unused in the cluster. A collision aborts the migration before it changes snapshot data. Use separate unprivileged logins with membership only in `aggregate_reader` and `aggregate_snapshot_writer` respectively. Keep schema ownership and all projection writes outside both logins. The reader can select public projection inputs and window membership. The writer can select, insert and delete snapshot headers and insert members. Header deletion cascades to members.
