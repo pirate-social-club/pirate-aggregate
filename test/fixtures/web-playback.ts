@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import type { Page } from "playwright";
 import { deploymentId, parsePost, parseSongs } from "../../packages/public-api/contract.ts";
 import { north, post } from "./public-projection.ts";
-import { title } from "./web-catalog.ts";
+import { sourceText, title } from "./web-catalog.ts";
+import { gateReads } from "./web-checks.ts";
 import { browserJson, type Site } from "./web-site.ts";
 
 type Scenario = (name: string, run: (page: Page) => Promise<void>) => Promise<void>;
@@ -22,6 +23,65 @@ export async function refreshGrants({ pool }: Site, now: number) {
 export async function checkRenewals(site: Site, clock: () => number, scenario: Scenario,
   play: (page: Page) => Promise<void>) {
   const { api, pool, web } = site;
+  await scenario("opening the playing song retries a detail older than the player check", async page => {
+    await refreshGrants(site, clock());
+    await page.goto(web);
+    await row(page).waitFor();
+    const { read, release, count } = await gateReads(page);
+    const url = api + detail;
+    async function check(index: number, minEvaluatedAtMs?: number) {
+      const response = await read(index, url);
+      return parsePost(await browserJson(page, response), {
+        deploymentId, communityId: north, postId: post, minEvaluatedAtMs,
+        nowMs: Number(response.headers()["x-pirate-evaluated-at"]),
+      });
+    }
+
+    // Play queues the first check. Dispatch the route first, then evaluate
+    // the player against the same grants on a later service clock tick.
+    await play(page);
+    assert.equal(await count(), 1);
+    const audio = await page.evaluateHandle(() => window.playedMedia!);
+    try {
+      const link = page.getByTestId("player").getByRole("link").filter({ hasText: title });
+      const path = await link.getAttribute("href");
+      assert.ok(path?.includes("/r/"));
+      await link.click();
+      const route = await check(1);
+      if (clock() <= route.snapshot.evaluatedAtMs) await new Promise(resolve => setTimeout(resolve, 1));
+      const player = await check(0);
+      const floor = player.snapshot.evaluatedAtMs;
+      assert.ok(floor > route.snapshot.evaluatedAtMs);
+      assert.ok(player.item.kind === "song" && player.item.mediaUrl && player.item.lyrics === sourceText);
+      assert.ok(player.item.deadlineMs > floor + 15000);
+      assert.deepEqual(player.item, route.item);
+      assert.deepEqual(player.communities, route.communities);
+      assert.deepEqual(player.authors, route.authors);
+      assert.equal(player.snapshot.deadlineMs, route.snapshot.deadlineMs);
+      await release(0);
+      assert.equal(await count(), 2);
+      await release(1);
+
+      // Only an automatic third read can resolve the route. Hold its body
+      // until the response has been validated against the player's floor.
+      const fresh = await check(2, floor);
+      assert.deepEqual(fresh.item, player.item);
+      assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused));
+      const main = page.getByRole("main");
+      assert.equal(await main.getByTestId("lyrics").count(), 0);
+      await release(2);
+      await main.getByTestId("open-song").waitFor();
+      assert.equal(await main.getByTestId("lyrics").textContent(), sourceText);
+      assert.equal(await main.getByTestId("retry").count(), 0);
+      assert.equal(new URL(page.url()).hash, path);
+      const position = await audio.evaluate(a => a.currentTime);
+      await page.waitForFunction(at => window.playedMedia!.currentTime > at, position);
+      assert.ok(await audio.evaluate(a => a === window.playedMedia && !a.paused && !a.ended));
+    } finally {
+      await audio.dispose();
+    }
+  });
+
   await scenario("playback renews after a page extends its grant and the listener leaves", async page => {
     await refreshGrants(site, clock());
     const until = (deadline: number | null) => pool.query(`UPDATE community_post_overlays SET item_expires_at_ms=$1

@@ -227,7 +227,52 @@ async function clickAtExpiry(page: Page, { web, pool }: Site, group: boolean) {
   }
 }
 
+async function expiresBeforeHandoff(page: Page, { api, web, pool }: Site) {
+  await installClock(page);
+  const item = (value: number | null) => pool.query(`UPDATE community_post_overlays SET item_expires_at_ms=$1
+    WHERE community_id=$2 AND post_id=$3`, [value, north, post]);
+  await page.goto(web + "/#/d/" + deploymentId + "/c/" + north + "/p/" + post);
+  const open = page.getByTestId("open-song");
+  await open.waitFor();
+  const location = page.url();
+  const { read, release } = await gateReads(page);
+  const url = api + song(post);
+  await open.click();
+  try {
+    await item(start + 100);
+    const response = parsePost(await browserJson(page, await read(0, url)), { ...context, postId: post });
+    assert.equal(response.item.deadlineMs, start + 100);
+  } finally {
+    await item(null);
+  }
+  // Move time forward when the accepted detail is rendered, immediately
+  // before the final navigation check. The renewed detail must not navigate.
+  await page.evaluate(() => {
+    const main = document.querySelector("main")!;
+    const replace = main.replaceChildren.bind(main);
+    main.replaceChildren = (...nodes) => {
+      replace(...nodes);
+      if (main.querySelector('[data-testid="open-song"]:enabled')) {
+        main.replaceChildren = replace;
+        window.clickClock.elapse(100);
+      }
+    };
+  });
+  await release(0);
+  await page.getByRole("main").getByText("Refreshing…").waitFor();
+  assert.equal(await page.getByTestId("lyrics").count(), 0);
+  await page.evaluate(() => window.clickClock.advance(1100));
+  assert.equal((await read(1, url)).status(), 200);
+  await release(1);
+  await open.waitFor();
+  assert.ok(await open.isEnabled());
+  assert.equal(await page.getByTestId("lyrics").textContent(), sourceText);
+  assert.equal(page.url(), location);
+}
+
 export async function checkClicks(site: Site, scenario: Scenario) {
+  await scenario("an accepted detail expiring just before handoff refreshes without leaving",
+    page => expiresBeforeHandoff(page, site));
   for (const group of [true, false]) {
     await scenario((group ? "community" : "song") + " redraw clears a detail expiring during the click",
       page => clickAtExpiry(page, site, group));

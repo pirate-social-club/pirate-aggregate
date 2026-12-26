@@ -226,7 +226,9 @@ function paint(time: number) {
   if (!page) return;
   if (time >= pageDeadline(page)) {
     clearForRenewal(time);
-    if (!request) renewal.defer();
+    // A request can still be settling after its last deadline check.
+    // The clock waits for it, and accepting a replacement cancels this retry.
+    renewal.defer();
     return;
   }
   const source = page;
@@ -414,7 +416,11 @@ async function load(action?: Action, cursor?: string, retry: Retry = {}): Promis
       if (page) {
         paint(time);
         if (action) notice.textContent = "The song was refreshed. Check the details and try again.";
-      } else status("Couldn’t refresh this page.", true);
+      } else {
+        // A newer player result advanced the minimum while the route was
+        // loading. Retry the route with that minimum, never the action.
+        deferRead(!!action, options);
+      }
       return;
     }
     pending = undefined;
