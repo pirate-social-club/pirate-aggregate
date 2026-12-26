@@ -58,3 +58,38 @@ changes, reorgs, publisher rotation and revocation recovery, overlapping
 holds, verifier changes and proof loss, pending policy, cross-deployment
 isolation, outages, moderation, video and Live dependencies, profile and
 picture removal, clock jumps and browser suppression measurements.
+
+## History windows
+
+In the same job, run `node --test test/history-ranges.integration.ts` after
+the song comparison. It reuses withdrawal/inputs.json from that tree.
+Both sides receive the same two histories and one-block log responses.
+The independent reader validates the complete fixture receipts and checks
+each response against its peer and the receipts. The worker uses the real
+scanner, database, recovery path, tip watcher and restricted loopback feed.
+
+First commit block 98 with a one-block backfill limit. Its cursor cannot
+serve. Then scan 99 and 100 together. The posts window at 99 and directory
+window at 100 are legitimately empty. Both require persisted boundary
+hashes. Reversing one response must yield the same ordered logs. Omitting
+a log or a populated block, adding a duplicate or changing data on one
+source must freeze the batch. Matching bad responses exercise duplicate,
+missing sibling and receipt mismatch checks.
+
+A frozen deployment must retain only the committed prefix and return 503.
+An ordinary retry on clean sources must stay frozen. Explicit recovery
+must verify the prefix and resume at 99. Only the complete history after
+a fresh watcher pass can return a readable feed at block 100. This tests
+history admission before hydration. The song comparison separately proves
+what the hydrated feed actually shows.
+
+Each history-*.json binds to the raw input by digest. The requested and
+repaired arrays index the offered windows and clean responses respectively.
+Checkpoints include the call result, both observations and exact differences.
+They compare both range bounds and all reconciliation and hydration jobs.
+On a failed call the stage, request trace and available results are retained.
+The cases cover the stated one-block windows only. They do not establish
+completeness if both sources omit an entire transaction, or test arbitrary
+range splitting or reordering across windows, archive failover, an already
+served deployment freezing, provider independence in deployment,
+reorgs or concurrent writers.
