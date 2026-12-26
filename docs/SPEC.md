@@ -984,7 +984,7 @@ Outbound link builder (always one clean top-level HTTPS navigation per action, `
 | Study | `httpsVerified`, `features.study`, `activities.study`, `catalogState = 'published'` | `https://<host>/?study=<postId>` |
 | Dance | `httpsVerified`, `features.dance`, `activities.dance`, `catalogState = 'published'`, derived `songKey` | `https://<host>/dance/<communityId>/songs/<songKey>` |
 
-Reward pill copy: `Lottery · Testnet practice` plus closing time (`cutoffAtMs`). Hide automatically at `cutoffAtMs`, on resume, and on click recheck. Show no odds, ticket counts, or prize amounts in v1. Never relabel a testnet offer for mainnet.
+Reward pill copy: `Lottery · Testnet practice` plus closing time (`cutoffAtMs`). Show it directly on eligible song cards in mixed, filtered and author feeds and on song detail. Show the community name and exact HTTPS host beside the offer. Hide automatically at `cutoffAtMs`, on resume, and on click recheck. One click on a card rechecks post detail and opens the verified practice destination without navigating through the aggregate detail page. Do not carry a click across a change in edition, host, offer or permission. Show no odds, ticket counts, or prize amounts in v1. Never relabel a testnet offer for mainnet.
 
 Static mirror (`piratex.eth` / `piratex.eth.limo`): separate checked immutable CID archive pinned to the aggregate's fixed HTTPS API origin, hash routing, meta-tag CSP (`connect-src`, `media-src`, and `img-src` explicitly restricted to the aggregate API origin), no credentials, and its own IPNS renewal monitor (168 h validity pattern). Hash fragments never reach servers, so Open Graph previews belong solely to the canonical HTTPS origin.
 

@@ -52,6 +52,8 @@ footer { margin-top: 60px; padding-block: 26px; border-top: 1px solid var(--rule
 footer a, .source:hover, .playing:hover .name, .back:hover { text-decoration: underline; text-underline-offset: 3px }
 .notice:not(:empty), .status, .empty { padding: 48px 0; text-align: center; color: var(--muted) }
 .notice:not(:empty) { padding: 16px; color: var(--red) }
+.notice:has(.practice-message) { position: sticky; top: 0; z-index: 3; background: #ffede2; padding-block: 6px }
+.practice-message + button { min-height: 44px; margin-left: 12px; font-weight: 600; text-decoration: underline }
 .status { padding-block: 12vh }
 .status button { margin-top: 20px }
 
@@ -91,7 +93,7 @@ ul { list-style: none; padding: 0 }
 .pager:not(:empty) { margin-top: 32px; justify-content: center }
 .primary, .action { display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 44px; border-radius: 30px; padding: 10px 20px; font-size: .92rem; font-weight: 640 }
 .action { border: 1px solid #aea99c }
-.action:hover { color: var(--paper); background: var(--ink); border-color: var(--ink) }
+.action:where(:not([aria-disabled="true"], :disabled)):hover { color: var(--paper); background: var(--ink); border-color: var(--ink) }
 .primary:hover, .toggle:hover, .intro .play:hover { background: #ff7858 }
 .action .icon { width: 1em }
 
@@ -174,6 +176,13 @@ h2 { font-size: 1.4rem; line-height: 1.25; letter-spacing: -.035em }
 .attribution { margin-top: auto; flex-wrap: nowrap }
 .attribution .source { min-width: 0 }
 .attribution .backing, .handoff { flex: none; font-size: .8rem; font-weight: 550 }
+.feed-offer { flex-direction: column; align-items: stretch; gap: 0; overflow-wrap: anywhere }
+.feed-offer .source .clip { white-space: normal }
+.feed-offer .host { margin: 0 0 12px; margin-inline-start: 35px; font-size: .83rem }
+.feed-offer .checking { position: relative; z-index: 2; cursor: wait; margin-block: 31px 32px; color: var(--muted) }
+.feed-offer .lottery { position: relative; z-index: 2; margin: 0; padding-inline: 12px }
+.feed-offer .lottery:not(:hover) { background: #ffede2 }
+.feed-offer time { margin-block: 8px 4px; color: var(--muted); font-size: .83rem; text-align: center }
 .handoff { color: var(--muted) }
 .backing { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; font-weight: 650 }
 .backing .icon { width: 1.12em }

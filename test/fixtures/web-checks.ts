@@ -41,8 +41,12 @@ export async function gateReads(page: Page) {
     return response;
   }
 
+  // Navigation can suspend the old document immediately after delivery.
+  // In that case observe the destination rather than waiting in the old page.
+  const deliver = (index: number) => calls.evaluate((r, i) => r[i].deliver(), index);
+
   async function release(index: number) {
-    await calls.evaluate((r, i) => r[i].deliver(), index);
+    await deliver(index);
     // The client reads the original successful body and releases its lock.
     // Merely receiving headers or finishing the observer clone is too early.
     await page.waitForFunction(({ calls, index }) => {
@@ -52,5 +56,5 @@ export async function gateReads(page: Page) {
   }
 
   const count = () => calls.evaluate(r => r.length);
-  return { read, release, count };
+  return { read, release, deliver, count };
 }
