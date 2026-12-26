@@ -76,6 +76,7 @@ export interface CommunityDiscoveryPoller {
 }
 
 interface ActivePollContext {
+  readonly checkedAtMs: number;
   readonly httpsDeadlineMs: number;
   readonly binding: ExpectedDiscoveryBinding;
   readonly existingState: {
@@ -230,6 +231,7 @@ async function loadEligibleCommunityPollContext(
 
   const originRev = BigInt(comm.origin_revision);
   const ctrlRev = BigInt(comm.controller_revision);
+  const checkedAtMs = clock();
   const elig = evaluateCommunityEligibility({
     deployment: {
       enabled: dep.enabled,
@@ -270,7 +272,7 @@ async function loadEligibleCommunityPollContext(
       activeHold: hasHnsHold,
       registryValid: comm.hns_registry_valid,
     },
-    nowMs: clock(),
+    nowMs: checkedAtMs,
   });
 
   if (elig.status !== "eligible_https" || elig.httpsDeadlineMs === null) {
@@ -322,6 +324,7 @@ async function loadEligibleCommunityPollContext(
   return {
     ok: true,
     ctx: {
+      checkedAtMs,
       httpsDeadlineMs: elig.httpsDeadlineMs,
       binding,
       existingState: existingRow
@@ -1091,11 +1094,12 @@ export async function pollSongArtwork(
   const postId = requireBytes32(input.postId, "postId");
   const nowFn = input.clock ?? Date.now;
 
+  const checkedAtMs = nowFn();
   const pre = await checkSongArtworkEligible(pool, {
     deploymentId: input.deploymentId,
     communityId: input.communityId,
     postId,
-    nowMs: nowFn(),
+    nowMs: checkedAtMs,
   });
   if (
     !pre.eligible ||
@@ -1109,16 +1113,21 @@ export async function pollSongArtwork(
     return { updated: false, reason: pre.reason };
   }
 
-  // The artwork check may have waited on the database. Recheck the same
-  // discovery response and the HTTPS deadline immediately before dispatch.
+  // Keep the original item deadline even if the live HTTPS or discovery
+  // grant was extended while the artwork check waited on the database.
   const live = await loadEligibleCommunityPollContext(pool, input.deploymentId, input.communityId, nowFn);
   if (!live.ok) return { updated: false, reason: live.reason };
   const { binding, existingState } = live.ctx;
+  const dispatchAtMs = nowFn();
+  if (!(checkedAtMs <= live.ctx.checkedAtMs && live.ctx.checkedAtMs <= dispatchAtMs)) {
+    return { updated: false, reason: "discovery_clock_regressed" };
+  }
   if (
     existingState === null || existingState.resyncRequired || !stateBindingMatches(existingState, binding) ||
     binding.reconciliationVersion !== pre.expectedReconciliationVersion || binding.canonicalOrigin !== pre.canonicalOrigin ||
     existingState.generation !== pre.expectedGeneration || existingState.responseVersion !== pre.expectedResponseVersion ||
-    Math.min(live.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs) <= nowFn()
+    pre.deadlineMs === undefined || !Number.isFinite(pre.deadlineMs) ||
+    !(dispatchAtMs < Math.min(pre.deadlineMs, live.ctx.httpsDeadlineMs, existingState.grantExpiresAtMs))
   ) {
     return { updated: false, reason: "eligibility_lost" };
   }

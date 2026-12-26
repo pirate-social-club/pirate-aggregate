@@ -4295,6 +4295,28 @@ test("Phase 1 PR #2: Round 2 numeric 11-rev config repair, video offset isolatio
   const expiredItemArt = await pollSongArtwork(pool, { deploymentId: dep.deploymentId, communityId: COMMUNITY_C, postId: SONG_POST_B, egress: discEgress, blobStore, clock: () => fakeNowMs });
   assert.equal(expiredItemArt.updated, false);
   assert.equal(expiredItemArt.reason, "artwork_not_approved");
+
+  // Only the item expires between the initial decision and dispatch.
+  // Moving the clock back after the live check must not revive it either.
+  await pool.query(
+    `UPDATE community_post_overlays SET item_expires_at_ms = $4 WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
+    [dep.deploymentId, COMMUNITY_C, SONG_POST_B, fakeNowMs + 1],
+  );
+  for (const [dispatchOffset, reason] of [[2, "eligibility_lost"], [0, "discovery_clock_regressed"]] as const) {
+    let requests = 0;
+    let reads = 0;
+    const result = await pollSongArtwork(pool, {
+      deploymentId: dep.deploymentId, communityId: COMMUNITY_C, postId: SONG_POST_B, blobStore,
+      clock: () => fakeNowMs + ([0, 2][reads++] ?? dispatchOffset),
+      egress: { async fetch(input) {
+        requests++;
+        return discEgress.fetch(input);
+      } },
+    });
+    assert.equal(requests, 0);
+    assert.deepEqual(result, { updated: false, reason });
+  }
+
   await pool.query(
     `UPDATE community_post_overlays SET item_expires_at_ms = NULL WHERE deployment_id = $1 AND community_id = $2 AND post_id = $3`,
     [dep.deploymentId, COMMUNITY_C, SONG_POST_B],

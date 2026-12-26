@@ -10612,6 +10612,7 @@ export async function clearCommunityImageBlob(
 
 export interface SongArtworkEligibilitySnapshot {
   readonly eligible: boolean;
+  readonly deadlineMs?: number;
   readonly reason: string;
   readonly displayedRev?: bigint;
   readonly expectedArtworkSha256?: Hex;
@@ -10884,12 +10885,13 @@ async function evaluateSongArtworkEligibilityInTx(
     nowMs: input.nowMs,
   });
 
-  if (!decision.artworkAllowed || ov.artwork_sha256 === null) {
+  if (!decision.artworkAllowed || decision.deadlineMs === null || ov.artwork_sha256 === null) {
     return { eligible: false, reason: "artwork_not_approved" };
   }
   return {
     eligible: true,
     reason: "ok",
+    deadlineMs: decision.deadlineMs,
     displayedRev,
     expectedArtworkSha256: ov.artwork_sha256,
     expectedGeneration: s.generation,
