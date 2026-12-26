@@ -19,6 +19,10 @@ export class ApiError extends Error {
   }
 }
 
+// A valid server response lost a grant in transit. Nothing from it may be
+// displayed, but it does not invalidate independently checked permissions.
+export class ExpiredRead extends ApiError {}
+
 const maxBytes = 1024 * 1024;
 const timeoutMs = 12_000;
 
@@ -112,9 +116,22 @@ export function createClient(origin: string, platform = browser) {
       // The device clock can signal a sleep gap but never grants time.
       ensure(elapsed < timeoutMs && Math.abs(platform.wall() - wall - elapsed) < 1000);
       const upper = Math.max(evaluated + Math.ceil(elapsed), estimate(tick));
-      const result = parse(data, {
-        deploymentId, nowMs: upper, minEvaluatedAtMs: options.minEvaluatedAtMs,
-      });
+      // A cursor can expire after the server's final check. This invalidates
+      // only the ordinal window. It says nothing about the player's grant.
+      if (options.cursor && options.snapshotExpiresAtMs !== undefined &&
+          upper >= options.snapshotExpiresAtMs) throw new ApiError(409);
+      ensure(Number.isSafeInteger(upper));
+      const context = { deploymentId, nowMs: upper, minEvaluatedAtMs: options.minEvaluatedAtMs };
+      let result: T;
+      try {
+        result = parse(data, context);
+      } catch (error) {
+        if (upper === evaluated) throw error;
+        // Distinguish elapsed deadlines from malformed or regressing data.
+        // This diagnostic read cannot authorize data or advance the clock.
+        parse(data, { ...context, nowMs: evaluated });
+        throw new ExpiredRead();
+      }
       signal.throwIfAborted();
       // The parser must have verified the entire response before advancing time.
       accepted = { upper, tick };

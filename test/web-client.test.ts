@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { publicSettings } from "../apps/web/build.ts";
-import { ApiError, createClient } from "../apps/web/src/aggregate/client.ts";
+import { ApiError, ExpiredRead, createClient } from "../apps/web/src/aggregate/client.ts";
 import { deploymentId } from "../packages/public-api/contract.ts";
 import { publicApiFixtures } from "./public-api-fixtures.ts";
 
@@ -128,7 +128,9 @@ test("server time includes full elapsed time and never moves back or trusts an i
   assert.throws(() => client.now(), ApiError);
   const slow = setup();
   slow.state.latency = 5000;
-  await assert.rejects(slow.client.songs(), ApiError);
+  await assert.rejects(slow.client.songs(), ExpiredRead);
+  slow.state.body = JSON.stringify({ ...fixtures.songs, unexpected: true });
+  await assert.rejects(slow.client.songs(), e => e instanceof ApiError && !(e instanceof ExpiredRead));
   assert.equal(slow.client.now(), 0);
 });
 
@@ -145,4 +147,17 @@ test("a request spanning suspension, sleep or route cancellation cannot advance 
     await client.songs();
     assert.ok(client.now() >= start);
   }
+});
+
+test("a cursor expiring in transit restarts only the window and cannot change accepted time", async () => {
+  const { client, state } = setup();
+  const first = await client.songs();
+  const upper = client.now();
+  const { pageCursor: cursor, snapshotExpiresAtMs } = first;
+  const next = publicApiFixtures(snapshotExpiresAtMs - 80).songs;
+  state.body = JSON.stringify({ ...next, snapshotExpiresAtMs });
+  state.latency = 80;
+  await assert.rejects(client.songs(undefined, { cursor, snapshotExpiresAtMs,
+    minEvaluatedAtMs: first.snapshot.evaluatedAtMs }), { status: 409 });
+  assert.equal(client.now(), upper + state.latency);
 });

@@ -1,13 +1,13 @@
 import { art, button, el, icon, link, playIcon } from "./elements.ts";
-import { artist, edition, renewAt, songPath, title, track, type Track } from "./library.ts";
-import { origin, post } from "./transport.ts";
+import { artist, edition, Renewal, title, track, trackDeadline, type Track } from "./library.ts";
+import { ApiError, ExpiredRead, origin, post } from "./transport.ts";
 import type { PostDetail } from "../../../../packages/public-api/contract.ts";
 
 function timestamp(seconds: number) {
   return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
 }
 
-export function makePlayer(clock: () => number | null, changed: (path: string, time: number, detail?: PostDetail) => void) {
+export function makePlayer(clock: () => number | null, changed: (previous: Track, time: number, result: PostDetail | number | ExpiredRead) => void) {
   const bar = el("aside", "player");
   bar.hidden = true;
   bar.dataset.testid = "player";
@@ -40,7 +40,9 @@ export function makePlayer(clock: () => number | null, changed: (path: string, t
   let current: Track | undefined;
   let audio: HTMLAudioElement | undefined;
   let request: AbortController | undefined;
-  let refresh = Infinity;
+  let inFlight: Promise<void> | undefined;
+  const renewal = new Renewal();
+  let expiry = Infinity;
   let attempt = 0;
 
   function syncButtons() {
@@ -93,7 +95,8 @@ export function makePlayer(clock: () => number | null, changed: (path: string, t
   function stop(reason = "") {
     request?.abort();
     request = undefined;
-    refresh = Infinity;
+    renewal.reset();
+    expiry = Infinity;
     attempt++;
     if (audio) {
       const old = audio;
@@ -131,9 +134,9 @@ export function makePlayer(clock: () => number | null, changed: (path: string, t
     current = item;
     name.textContent = title(s);
     performer.textContent = artist(item, time);
-    label.href = songPath(s);
-    const next = renewAt(time, Math.min(s.deadlineMs, item.credit?.deadlineMs ?? Infinity));
-    refresh = fromPage ? Math.min(next, refresh) : next;
+    label.href = edition(s);
+    expiry = trackDeadline(item, time);
+    renewal.schedule(time, expiry, fromPage);
     syncButtons();
   }
 
@@ -165,7 +168,7 @@ export function makePlayer(clock: () => number | null, changed: (path: string, t
     position();
     media.src = origin + item.song.mediaUrl;
     void toggleAudio();
-    if (current && !request) void renew(current);
+    if (current && !request) inFlight = renew(current);
   }
 
   async function renew(previous: Track) {
@@ -176,17 +179,36 @@ export function makePlayer(clock: () => number | null, changed: (path: string, t
       const detail = await post(communityId, postId, {
         signal: controller.signal, minEvaluatedAtMs: previous.evaluated,
       });
+      if (controller.signal.aborted) return;
       const time = clock();
-      if (controller.signal.aborted || time === null || !current) return;
-      if (detail.snapshot.evaluatedAtMs < current.evaluated) return;
-      if (detail.item.kind !== "song" || time >= detail.item.deadlineMs) throw new Error("Unavailable song");
-      adopt(track(detail, detail.item), time);
-      changed(songPath(previous.song), time, detail);
-    } catch {
+      if (time === null) return;
+      if (detail.item.kind !== "song") throw new ApiError(404);
+      if (time >= detail.item.deadlineMs) {
+        if (current && !controller.signal.aborted) renewal.defer(true);
+        return;
+      }
+      const revoked = !detail.item.mediaUrl || edition(previous.song) !== edition(detail.item);
+      if (revoked) stop("This recording is no longer available.");
+      else {
+        if (!current || controller.signal.aborted) return;
+        if (detail.snapshot.evaluatedAtMs < current.evaluated) {
+          renewal.schedule(time, expiry);
+          return;
+        }
+        adopt(track(detail, detail.item), time);
+      }
+      changed(previous, time, detail);
+    } catch (error) {
+      if (controller.signal.aborted) return;
       const time = clock();
-      if (!controller.signal.aborted && time !== null) {
+      if (time !== null) {
+        if (error instanceof ExpiredRead) {
+          if (current && !controller.signal.aborted) renewal.defer(true);
+          changed(previous, time, error);
+          return;
+        }
         stop("Playback stopped. Try the song again.");
-        changed(songPath(previous.song), time);
+        changed(previous, time, error instanceof ApiError ? error.status : 0);
       }
     } finally {
       if (request === controller) request = undefined;
@@ -204,9 +226,14 @@ export function makePlayer(clock: () => number | null, changed: (path: string, t
       current.credit = undefined;
       performer.textContent = artist(current, time);
     }
-    if (!request && time >= refresh) void renew(current);
-    return Math.min(current.song.deadlineMs, current.credit?.deadlineMs ?? Infinity, request ? Infinity : refresh);
+    if (time >= expiry) {
+      expiry = trackDeadline(current, time);
+      if (!request) renewal.defer();
+    }
+    if (!request && renewal.due(time, expiry)) inFlight = renew(current);
+    return Math.min(expiry, request ? Infinity : renewal.wake(time));
   }
 
-  return { bar, play, stop, tick, syncButtons, adopt, current: () => current };
+  return { bar, play, stop, tick, syncButtons, adopt, current: () => current,
+    checking: () => request ? inFlight : undefined };
 }

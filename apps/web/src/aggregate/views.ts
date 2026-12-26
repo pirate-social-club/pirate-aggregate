@@ -1,6 +1,6 @@
 import { art, button, el, icon, link, playIcon, record } from "./elements.ts";
 import {
-  artist, communityPath, draw, edition, songPath, title, track,
+  artist, communityPath, draw, edition, title, track,
   type Action, type Community, type Page, type Track,
 } from "./library.ts";
 
@@ -75,7 +75,7 @@ function songRow(item: Track, c: Community, time: number, controls: Controls) {
   const row = el("li", "song");
   row.dataset.testid = "song";
   const text = el("div", "byline");
-  const name = link(songPath(song), "name expand", "");
+  const name = link(edition(song), "name expand", "");
   name.append(el("bdi", "clip", title(song)), icon("arrow"));
   name.dataset.testid = "song-detail";
   name.title = title(song);

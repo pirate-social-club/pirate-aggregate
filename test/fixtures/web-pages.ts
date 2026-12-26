@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { Page } from "playwright";
 import { deploymentId, parseSongs } from "../../packages/public-api/contract.ts";
 import { addCatalogRows, north, start } from "./public-projection.ts";
-import type { Site } from "./web-site.ts";
+import { browserJson, type Site } from "./web-site.ts";
 
 // Remove the entire first page during its grant. Its successor must still be
 // reachable by the original ordinals. Then invalidate the snapshot itself.
@@ -15,7 +15,7 @@ export async function checkPages(page: Page, { pool, api, web }: Site) {
   try {
     await credit(start + 5500);
     const [response] = await Promise.all([page.waitForResponse(list), page.goto(web)]);
-    const first = parseSongs(await response.json(), { deploymentId, nowMs: start });
+    const first = parseSongs(await browserJson(page, response), { deploymentId, nowMs: start });
     assert.equal(first.items.length, 30);
     assert.ok(first.nextCursor);
     const renewal = page.waitForResponse(list + "&cursor=" + first.pageCursor);
@@ -25,7 +25,7 @@ export async function checkPages(page: Page, { pool, api, web }: Site) {
     await remove();
     removed = true;
     await credit(start + 26000);
-    const empty = parseSongs(await (await renewal).json(), {
+    const empty = parseSongs(await browserJson(page, await renewal), {
       deploymentId, nowMs: start, cursor: first.pageCursor, snapshotExpiresAtMs: first.snapshotExpiresAtMs,
     });
     assert.equal(empty.items.length, 0);
@@ -38,6 +38,9 @@ export async function checkPages(page: Page, { pool, api, web }: Site) {
     assert.equal(next.status(), 200);
     await rows.first().waitFor();
     assert.equal(await rows.count(), 6);
+    await rows.first().getByTestId("play").click();
+    await page.waitForFunction(() => window.playedMedia && window.playedMedia.currentTime > 0);
+    const audio = await page.evaluateHandle(() => window.playedMedia!);
     await pool.query("DELETE FROM feed_snapshots");
     const [invalid, restart] = await Promise.all([
       page.waitForResponse(list + "&cursor=" + first.pageCursor),
@@ -49,6 +52,8 @@ export async function checkPages(page: Page, { pool, api, web }: Site) {
     await rows.first().waitFor();
     assert.equal(await rows.count(), 6);
     assert.equal(await page.getByRole("button", { name: /previous|next page/i }).count(), 0);
+    assert.equal(await audio.evaluate(a => a === window.playedMedia && !a.paused), true);
+    await audio.dispose();
   } finally {
     if (!removed) await remove();
     await credit(start + 26000);

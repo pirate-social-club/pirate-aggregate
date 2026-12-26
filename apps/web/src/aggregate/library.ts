@@ -6,14 +6,24 @@ import { communities, community, post, songs, type Options } from "./transport.t
 
 export type { Community, Song };
 export type Page = SongPage | CommunityPage | CommunityDetail | PostDetail;
-export type Track = { song: Song; credit?: Credit; evaluated: number };
+export type Track = { song: Song; credit?: Credit; countDeadlineMs?: number | null; evaluated: number };
 export type Action = "community" | "song" | "karaoke" | "study" | "dance" | "lottery";
 
 const prefix = "#/d/" + deploymentId + "/c/";
 const id = /^0x[0-9a-f]{64}$/;
-export const communityPath = (c: Community) => prefix + c.communityId;
+export const communityPath = (c: Community | Song) => prefix + c.communityId;
 export const songPath = (s: Song) => prefix + s.communityId + "/p/" + s.postId;
-export const edition = (s: Song) => songPath(s) + "/" + s.displayedRevision + "/" + s.manifestSha256;
+export const edition = (s: Song) => songPath(s) + "/r/" + s.displayedRevision + "/" + s.manifestSha256;
+
+// Match withdrawals by post even when the route pins a different edition.
+export function samePost(hash: string, song: Song) {
+  const path = songPath(song);
+  return hash === path || hash.startsWith(path + "/r/");
+}
+
+export function listsSong(hash: string, song: Song) {
+  return hash === "#/songs" || hash === communityPath(song) + "/songs";
+}
 
 export function route(hash: string): ((options: Options) => Promise<Page>) | null {
   if (!hash || hash === "#/songs") return options => songs(undefined, options);
@@ -24,13 +34,20 @@ export function route(hash: string): ((options: Options) => Promise<Page>) | nul
   if (!id.test(scope)) return null;
   if (parts.length === 1) return options => community(scope, options);
   if (parts.length === 2 && kind === "songs") return options => songs(scope, options);
-  if (parts.length === 3 && kind === "p" && id.test(item)) return options => post(scope, item, options);
+  if (kind !== "p" || !id.test(item)) return null;
+  if (parts.length === 3) return options => post(scope, item, options);
+  const [, , , tag, revision, digest] = parts;
+  if (parts.length === 6 && tag === "r" && /^[1-9][0-9]{0,19}$/.test(revision) &&
+      BigInt(revision) <= 18446744073709551615n && id.test(digest) && !/^0x0+$/.test(digest)) {
+    return options => post(scope, item, options);
+  }
   return null;
 }
 
 export function track(page: SongPage | PostDetail, song: Song): Track {
   const credit = page.authors.find(a => a.communityId === song.communityId && a.authorId === song.authorId);
-  return { song, credit, evaluated: page.snapshot.evaluatedAtMs };
+  const countDeadlineMs = page.communities.find(c => c.communityId === song.communityId)?.countDeadlineMs;
+  return { song, credit, countDeadlineMs, evaluated: page.snapshot.evaluatedAtMs };
 }
 
 export const title = (s: Song) => s.titleOverride ?? s.originalTitle;
@@ -84,12 +101,65 @@ export function nextDeadline(page: Page, time: number) {
   }
   if ("authors" in page) {
     for (const author of page.authors) include(author.deadlineMs);
+    for (const community of page.communities) include(community.countDeadlineMs);
   }
   return end;
 }
 
-export function renewAt(time: number, deadline: number) {
-  const remaining = deadline - time;
-  // Avoid a tight polling loop on a grant approaching its fixed cutoff.
-  return time + Math.max(Math.min(1000, remaining * 0.9), remaining - Math.min(5000, remaining / 3));
+export function trackDeadline(item: Track, time: number) {
+  let end = item.song.deadlineMs;
+  for (const expiry of [item.credit?.deadlineMs, item.song.openDraw?.deadlineMs, item.countDeadlineMs]) {
+    if (expiry && expiry > time) end = Math.min(end, expiry);
+  }
+  return end;
+}
+
+// Each reader gets one early check per fixed deadline. Retries use the monotonic
+// clock because the first response can expire before server time is established.
+export class Renewal {
+  private checked = 0;
+  private early = Infinity;
+  private retryAt = Infinity;
+  private delay = 750;
+
+  reset() {
+    this.checked = 0;
+    this.early = this.retryAt = Infinity;
+    this.delay = 750;
+  }
+
+  schedule(time: number, deadline: number, keepEarlier = false) {
+    if (keepEarlier && this.retryAt !== Infinity) return;
+    if (!keepEarlier) {
+      this.retryAt = Infinity;
+      this.delay = 750;
+    }
+    if (deadline === this.checked) {
+      this.early = Infinity;
+      return;
+    }
+    const next = deadline - Math.min(5000, (deadline - time) / 2);
+    this.early = keepEarlier ? Math.min(this.early, next) : next;
+  }
+
+  defer(expiredRead = false) {
+    this.early = Infinity;
+    this.retryAt = Math.min(this.retryAt, performance.now() + (expiredRead ? this.delay : 500));
+    if (expiredRead) this.delay = Math.min(this.delay * 2, 3000);
+  }
+
+  due(time: number, deadline: number) {
+    if (performance.now() >= this.retryAt) {
+      this.retryAt = this.early = Infinity;
+      return true;
+    }
+    if (time < this.early || time >= deadline) return false;
+    this.checked = deadline;
+    this.early = Infinity;
+    return true;
+  }
+
+  wake(time: number) {
+    return Math.min(this.early, time + Math.max(0, this.retryAt - performance.now()));
+  }
 }

@@ -1,10 +1,11 @@
 import { button, el, icon, link } from "./elements.ts";
 import {
-  edition, nextDeadline, renewAt, route, songPath, target, track, type Action, type Page,
+  communityPath, edition, listsSong, nextDeadline, Renewal, route, samePost, songPath, target, track,
+  type Action, type Page,
 } from "./library.ts";
 import { makePlayer } from "./player.ts";
 import { view } from "./views.ts";
-import { ApiError, now, reportUrl, suspend, type Options } from "./transport.ts";
+import { ApiError, ExpiredRead, now, reportUrl, suspend, type Options } from "./transport.ts";
 
 const header = el("header", "masthead");
 const brand = link("#/songs", "brand", "Pirate");
@@ -32,7 +33,9 @@ let page: Page | undefined;
 let request: AbortController | undefined;
 let pending: Action | undefined;
 let previous: string[] = [];
-let refresh = Infinity;
+const renewal = new Renewal();
+let deferredWindow: Pick<Options, "cursor" | "snapshotExpiresAtMs"> | undefined;
+let membership: { cursor: string; paths: Set<string> } | undefined;
 let expiry = Infinity;
 let floor = 0;
 let active = false;
@@ -46,34 +49,86 @@ function unchanged(before: Page, after: Page, action: Action, time: number) {
   return old && fresh && old.url === fresh.url && old.key === fresh.key ? fresh.url : null;
 }
 
-const player = makePlayer(clock, (path, time, detail) => {
-  if (!page || (detail && detail.snapshot.evaluatedAtMs < floor)) return;
-  if (hash === path) {
-    // A concurrent playback check can revoke an intent, but cannot authorize navigation.
-    if (detail && pending && unchanged(page, detail, pending, time)) {
-      accept(detail, time);
+function cancelRead() {
+  request?.abort();
+  request = undefined;
+  pending = undefined;
+}
+
+function unavailable() {
+  cancelRead();
+  membership = undefined;
+  player.stop();
+  suspend();
+  clearPage();
+  status("Couldn’t refresh the library. Check your connection and retry.", true);
+}
+
+function editionChanged() {
+  cancelRead();
+  clearPage();
+  status("This edition has changed. Return to Songs to find the latest recording.");
+  main.append(link("#/songs", "primary", "Back to Songs"));
+}
+
+const player = makePlayer(clock, (previousTrack, time, result) => {
+  if (result === 503 || result === 0) return unavailable();
+  const song = previousTrack.song;
+  if (result instanceof ExpiredRead) {
+    if (pending && samePost(hash, song)) {
+      cancelRead();
+      deferRead(time, true);
+    }
+    return;
+  }
+  const detail = typeof result === "number" ? undefined : result;
+  const fresh = detail?.item.kind === "song" ? detail.item : undefined;
+  const replaced = !!fresh && edition(fresh) !== edition(song);
+  const revoked = !fresh?.mediaUrl || replaced;
+  if (samePost(hash, song) && route(hash)) {
+    if (!detail || !fresh) {
+      cancelRead();
+      clearPage();
+      status("This song is no longer available.", true);
       return;
     }
-    request?.abort();
-    request = undefined;
-    pending = undefined;
-    if (detail) accept(detail, time);
-    else {
+    if (hash !== songPath(song) && hash !== edition(fresh)) return editionChanged();
+    if (detail.snapshot.evaluatedAtMs < floor && !revoked) return;
+    if (revoked && (!page || replaced || detail.snapshot.evaluatedAtMs < floor)) {
+      cancelRead();
       clearPage();
-      status("Couldn’t refresh this song.", true);
+      floor = Math.max(floor, detail.snapshot.evaluatedAtMs);
+      void load();
+      return;
     }
-  } else if ("items" in page && "authors" in page) {
-    const row = page.items.find(s => songPath(s) === path);
-    if (!row) return;
-    const fresh = detail?.item;
-    if (!fresh || fresh.kind !== "song" || edition(row) !== edition(fresh)) {
+    // A successful player read must not cancel a detail read that could reveal
+    // a withdrawal. It can veto an action, but can never authorize one.
+    if (!page) {
+      floor = Math.max(floor, detail.snapshot.evaluatedAtMs);
+      return;
+    }
+    if (revoked || (pending && !unchanged(page, detail, pending, time))) cancelRead();
+    accept(detail, time);
+    return;
+  }
+
+  if (!listsSong(hash, song)) return;
+  // The first page or a successor can still be in flight with no installed rows.
+  // On withdrawal, invalidate that read even if the row isn't on screen.
+  const restricted = revoked || (!!fresh && (fresh.deadlineMs < song.deadlineMs ||
+    (!!song.artworkUrl && !fresh.artworkUrl) || (!!song.authorId && fresh.authorId !== song.authorId)));
+  const restart = restricted && !!request;
+  if (restart) cancelRead();
+  if (page && "items" in page && "authors" in page) {
+    const row = page.items.find(s => songPath(s) === songPath(song));
+    if (row && (!fresh || edition(row) !== edition(fresh) || (revoked && detail && detail.snapshot.evaluatedAtMs < floor))) {
       page.items = page.items.filter(s => s !== row);
-    } else {
-      // Apply new restrictions immediately. Only the page reader can extend this row.
+    } else if (row && fresh && detail && detail.snapshot.evaluatedAtMs >= floor) {
+      // Only the page reader can extend this row.
       row.deadlineMs = Math.min(row.deadlineMs, fresh.deadlineMs);
       if (!fresh.mediaUrl) row.mediaUrl = null;
       if (!fresh.artworkUrl) row.artworkUrl = null;
-      const credit = detail?.authors.find(a => a.communityId === row.communityId && a.authorId === row.authorId);
+      const credit = detail.authors.find(a => a.communityId === row.communityId && a.authorId === row.authorId);
       if (!credit || fresh.authorId !== row.authorId) row.authorId = null;
       else {
         const prior = page.authors.find(a => a.communityId === row.communityId && a.authorId === row.authorId);
@@ -83,8 +138,15 @@ const player = makePlayer(clock, (path, time, detail) => {
         }
       }
     }
-    paint(time);
-    refresh = Math.min(refresh, renewAt(time, expiry));
+    if (row) {
+      paint(time);
+      renewal.schedule(time, expiry, true);
+    }
+  }
+  if (restricted) floor = Math.max(floor, detail?.snapshot.evaluatedAtMs ?? previousTrack.evaluated);
+  if (restart) {
+    if (!page) previous = [];
+    void load();
   }
 });
 document.getElementById("root")!.replaceChildren(header, notice, main, footer, player.bar);
@@ -99,7 +161,9 @@ function status(text: string, retry = false) {
 
 function clearPage() {
   page = undefined;
-  expiry = refresh = Infinity;
+  expiry = Infinity;
+  renewal.reset();
+  deferredWindow = undefined;
   notice.textContent = "";
   main.replaceChildren();
 }
@@ -138,28 +202,48 @@ function paint(time: number) {
   expiry = nextDeadline(page, time);
 }
 
-function accept(value: Page, time: number) {
+// Omission is evidence of withdrawal only in a renewal of the same window.
+// Keep just scoped paths across expiry until the next window is validated.
+function reconcilePlayer(value: Page, time: number) {
   const playing = player.current();
-  if (playing && playing.evaluated <= value.snapshot.evaluatedAtMs) {
-    const path = songPath(playing.song);
-    if ("authors" in value) {
-      const match = "items" in value ? value.items.find(s => songPath(s) === path) :
-        value.item.kind === "song" && songPath(value.item) === path ? value.item : null;
-      if (match) player.adopt(track(value, match), time, true);
-      else if ("items" in value && page && "items" in page && "authors" in page &&
-          page.pageCursor === value.pageCursor && page.items.some(s => songPath(s) === path)) {
-        player.stop("This recording is no longer available.");
-      }
-    } else {
-      const id = playing.song.communityId;
-      const community = "items" in value ? value.items.find(c => c.communityId === id) : value.item;
-      if (community?.communityId === id && !community.discoveryFresh) player.stop();
+  if (!playing) return;
+  const song = playing.song;
+  const prior = "items" in value && membership?.cursor === value.pageCursor ? membership.paths : undefined;
+  if ("authors" in value) {
+    const match = "items" in value ? value.items.find(s => songPath(s) === songPath(song)) :
+      value.item.kind === "song" && songPath(value.item) === songPath(song) ? value.item : null;
+    if (match) {
+      if (edition(match) !== edition(song) || !match.mediaUrl) player.stop();
+      else if (playing.evaluated <= value.snapshot.evaluatedAtMs) player.adopt(track(value, match), time, true);
+    } else if (prior?.has(songPath(song))) {
+      player.stop("This recording is no longer available.");
     }
+  } else {
+    const id = song.communityId;
+    const community = "items" in value ? value.items.find(c => c.communityId === id) : value.item;
+    if (community?.communityId === id && !community.discoveryFresh) player.stop();
+    if (!community && prior?.has(communityPath(song))) player.stop();
+  }
+}
+
+function accept(value: Page, time: number) {
+  if ("item" in value && value.item.kind === "song") {
+    const pin = edition(value.item);
+    if (hash === songPath(value.item)) {
+      history.replaceState(null, "", pin);
+      hash = pin;
+    } else if (hash !== pin) {
+      return editionChanged();
+    }
+  }
+  if ("items" in value) {
+    const paths = "authors" in value ? value.items.map(songPath) : value.items.map(communityPath);
+    membership = { cursor: value.pageCursor, paths: new Set(paths) };
   }
   floor = value.snapshot.evaluatedAtMs;
   page = value;
   paint(time);
-  refresh = renewAt(time, expiry);
+  renewal.schedule(time, expiry);
 }
 
 function handoff(url: string) {
@@ -170,16 +254,30 @@ function handoff(url: string) {
   anchor.click();
 }
 
-async function load(action?: Action, cursor?: string) {
+function deferRead(time: number, action: boolean, options?: Options) {
+  pending = undefined;
+  if (page) paint(time);
+  else {
+    if (options?.cursor) {
+      deferredWindow = { cursor: options.cursor, snapshotExpiresAtMs: options.snapshotExpiresAtMs };
+    }
+    status("Refreshing…", true);
+  }
+  if (action) notice.textContent = "The check expired. Review the details and try again.";
+  renewal.defer(true);
+}
+
+async function load(action?: Action, cursor?: string, restarted = false) {
   const read = route(hash);
   if (!active || !read || hash !== location.hash) return;
   request?.abort();
   const controller = new AbortController();
   request = controller;
   const before = page;
-  const options: Options = { signal: controller.signal };
+  const options: Options = { ...deferredWindow, signal: controller.signal };
+  deferredWindow = undefined;
   const playing = player.current();
-  const minimum = playing && hash === songPath(playing.song) ? Math.max(floor, playing.evaluated) : floor;
+  const minimum = playing && samePost(hash, playing.song) ? Math.max(floor, playing.evaluated) : floor;
   if (minimum) options.minEvaluatedAtMs = minimum;
   if (before && "items" in before) {
     options.cursor = cursor ?? before.pageCursor;
@@ -188,7 +286,7 @@ async function load(action?: Action, cursor?: string) {
   pending = action;
   try {
     if (!before || cursor) {
-      clearPage();
+      if (cursor) clearPage();
       status("Loading…");
       main.focus({ preventScroll: true });
       window.scrollTo(0, 0);
@@ -197,11 +295,41 @@ async function load(action?: Action, cursor?: string) {
       paint(now());
     }
     const result = await read(options);
-    const time = clock();
+    let time = clock();
     if (controller.signal.aborted || time === null) return;
-    if (result.snapshot.evaluatedAtMs < floor || time >= result.snapshot.deadlineMs ||
-        ("items" in result && time >= result.snapshotExpiresAtMs) ||
-        ("item" in result && time >= result.item.deadlineMs)) throw new Error("Expired page");
+    if ("items" in result && time >= result.snapshotExpiresAtMs) throw new ApiError(409);
+    if (time >= result.snapshot.deadlineMs || ("item" in result && time >= result.item.deadlineMs)) {
+      return deferRead(time, !!action, options);
+    }
+    reconcilePlayer(result, time);
+    // A concurrent player check may return a withdrawal after this click read.
+    // Wait for that one check, without chaining more requests or retrying an action.
+    const current = player.current();
+    const overlap = action && before && current && samePost(hash, current.song) &&
+      unchanged(before, result, action, time) && player.checking();
+    if (overlap) {
+      await overlap;
+      time = clock();
+      if (controller.signal.aborted || time === null) return;
+      if (!page) {
+        status("This song needs a fresh check.", true);
+        return;
+      }
+    }
+    if (time >= result.snapshot.deadlineMs || ("item" in result && time >= result.item.deadlineMs)) {
+      return deferRead(time, !!action, options);
+    }
+    if (result.snapshot.evaluatedAtMs < floor) {
+      // An overlapping post check advanced the detail while we were waiting.
+      if ("item" in result && result.item.kind === "song" && hash !== songPath(result.item) &&
+          hash !== edition(result.item)) return editionChanged();
+      pending = undefined;
+      if (page) {
+        paint(time);
+        if (action) notice.textContent = "The song was refreshed. Check the details and try again.";
+      } else status("Couldn’t refresh this page.", true);
+      return;
+    }
     pending = undefined;
     accept(result, time);
     if (action && before) {
@@ -213,15 +341,27 @@ async function load(action?: Action, cursor?: string) {
     }
   } catch (error) {
     if (controller.signal.aborted || hash !== location.hash) return;
+    if (error instanceof ExpiredRead) {
+      const time = clock();
+      if (!controller.signal.aborted && time !== null) deferRead(time, !!action, options);
+      return;
+    }
     const code = error instanceof ApiError ? error.status : 0;
+    if (!code || code === 503) return unavailable();
     clearPage();
-    if (code === 409 && options.cursor) {
+    if (code === 409 && !restarted && (hash === "#/communities" || hash.endsWith("/songs"))) {
       previous = [];
-      void load();
+      membership = undefined;
+      void load(undefined, undefined, true);
       return;
     }
     const playingNow = player.current();
-    if (!code || code === 503 || (playingNow && hash === songPath(playingNow.song))) player.stop();
+    if (playingNow) {
+      const community = communityPath(playingNow.song);
+      if (samePost(hash, playingNow.song) || (code === 404 && (hash === community || hash === community + "/songs"))) {
+        player.stop();
+      }
+    }
     status(code === 404 ? "This page is no longer available." : code === 429 ?
       "The library is busy. Try again shortly." : "Couldn’t load this page. Check your connection and retry.", true);
   } finally {
@@ -235,11 +375,10 @@ async function load(action?: Action, cursor?: string) {
 
 function pause() {
   active = false;
+  membership = undefined;
   window.clearTimeout(timer);
   suspend();
-  request?.abort();
-  request = undefined;
-  pending = undefined;
+  cancelRead();
   player.stop();
   clearPage();
   status(navigator.onLine ? "Listening paused." : "You’re offline.", true);
@@ -261,8 +400,7 @@ function clock(): number | null {
   mono = m;
   if (location.hash !== hash) {
     navigate();
-    clock();
-    return null;
+    return clock();
   }
   let time: number;
   try {
@@ -276,25 +414,31 @@ function clock(): number | null {
     const invalid = time >= page.snapshot.deadlineMs || ("item" in page && time >= page.item.deadlineMs);
     const restart = "items" in page && time >= page.snapshotExpiresAtMs;
     if (invalid || restart) {
-      if (restart) previous = [];
+      const retained = !restart && "items" in page ? {
+        cursor: page.pageCursor, snapshotExpiresAtMs: page.snapshotExpiresAtMs,
+      } : undefined;
+      if (restart) {
+        previous = [];
+        membership = undefined;
+      }
       clearPage();
+      if (!request) deferredWindow = retained;
       status("Refreshing…");
-      if (!request) void load();
     } else {
       paint(time);
     }
+    if (!request) renewal.defer();
   }
-  if (page && !request && time >= refresh) void load();
-  const wake = Math.min(time + 500, expiry, nextPlayer, request ? Infinity : refresh);
+  if (!request && renewal.due(time, expiry)) void load();
+  const wake = Math.min(time + 500, expiry, nextPlayer, request ? Infinity : renewal.wake(time));
   window.clearTimeout(timer);
   timer = window.setTimeout(clock, Math.max(0, wake - time));
   return time;
 }
 
 function navigate() {
-  request?.abort();
-  request = undefined;
-  pending = undefined;
+  cancelRead();
+  membership = undefined;
   previous = [];
   if (!location.hash) history.replaceState(null, "", "#/songs");
   if (hash !== location.hash) floor = 0;

@@ -958,7 +958,7 @@ Error precedence: `400` malformed/unknown/mismatched request or ID syntax (never
 
 ## 8. Web client specification and outbound links
 
-The first browser entry implements Songs and Communities only, including filtered song pages, song and community detail, verified images, lyrics, a persistent player and current community actions. Hide pending routes until their API and client support are available. Resolve detail hashes under the enabled deployment and bind playback and handoff to the returned displayed edition. Leave the aggregate report link out until its HTTPS destination is configured.
+The first browser entry implements Songs and Communities only, including filtered song pages, song and community detail, verified images, lyrics, a persistent player and current community actions. Hide pending routes until their API and client support are available. Pin internal song links to `#/d/<deploymentId>/c/<communityId>/p/<postId>/r/<displayedRevision>/<manifestSha256>`. Resolve a bare post route once and bind playback and handoff to the returned displayed edition. Leave the aggregate report link out until its HTTPS destination is configured.
 
 Build the trusted API origin into the entry. Ignore page query parameters and never derive the origin from a fragment or API data. Enforce the public readers on each response after limiting the JSON stream to 1 MiB, decoding strict UTF-8 and rejecting duplicate keys. Keep application state in memory. Use anonymous media requests with the exact approved paths. Clear the player and visible grants on suspension and revalidate before showing data again. See the browser build and review instructions in the repository README.
 

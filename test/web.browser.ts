@@ -6,8 +6,9 @@ import { chromium, type Page } from "playwright";
 import { deploymentId, parsePost, parseSongs } from "../packages/public-api/contract.ts";
 import { north, post, start } from "./fixtures/public-projection.ts";
 import { artist, bindHost, community, host, newHost, sourceText, title } from "./fixtures/web-catalog.ts";
-import { withSite, type Site } from "./fixtures/web-site.ts";
+import { browserJson, observeJson, withSite, type Site } from "./fixtures/web-site.ts";
 import { checkPages } from "./fixtures/web-pages.ts";
+import { checkRaces } from "./fixtures/web-races.ts";
 
 const base = "/v1/" + deploymentId;
 const detail = base + "/posts/" + north + "/" + post;
@@ -23,7 +24,7 @@ declare global {
   interface Window { playedMedia?: HTMLMediaElement }
 }
 
-async function capture(page: Page, name: string) {
+async function capture(page: Page, name: string, fullPage = false) {
   const width = page.viewportSize()!.width;
   assert.equal(await page.evaluate(() => innerWidth), width);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name);
@@ -37,7 +38,7 @@ async function capture(page: Page, name: string) {
       return rect.width && rect.bottom > 0 && rect.top < innerHeight;
     }).map(img => img.decode()));
   });
-  await page.screenshot({ path: join(output, name + ".png"), animations: "disabled" });
+  await page.screenshot({ path: join(output, name + ".png"), animations: "disabled", fullPage });
 }
 
 async function play(page: Page) {
@@ -54,14 +55,17 @@ async function openDetail(page: Page, site: Site) {
   const link = row(page).getByTestId("song-detail");
   const path = await link.getAttribute("href");
   assert.ok(path?.startsWith("#/") && path.includes(deploymentId) && path.includes(north) && path.includes(post));
+  await page.evaluate(url => { window.observedJson.delete(url); }, site.api + detail);
   const [response] = await Promise.all([page.waitForResponse(site.api + detail), link.click()]);
-  const result = parsePost(await response.json(), {
+  const result = parsePost(await browserJson(page, response), {
     deploymentId, communityId: north, postId: post, nowMs: Number(response.headers()["x-pirate-evaluated-at"]),
   });
   assert.ok(result.item.kind === "song" && result.item.lyrics === sourceText);
+  assert.ok(path?.endsWith("/r/" + result.item.displayedRevision + "/" + result.item.manifestSha256));
   await page.getByTestId("open-song").waitFor();
   assert.equal(new URL(page.url()).hash, path);
   await page.getByTestId("lyrics").filter({ hasText: sourceText }).waitFor();
+  assert.equal(await page.getByTestId("lyrics").textContent(), sourceText);
   await page.getByText(title, { exact: true }).first().waitFor();
   await page.getByText(host, { exact: false }).first().waitFor();
   await page.getByTestId("lottery").waitFor();
@@ -73,7 +77,7 @@ async function browse(page: Page, site: Site, size: keyof typeof screens) {
     page.waitForResponse(r => r.url().split("?")[0] === site.api + base + "/songs"),
     page.goto(site.web),
   ]);
-  const catalog = parseSongs(await response.json(), {
+  const catalog = parseSongs(await browserJson(page, response), {
     deploymentId, nowMs: Number(response.headers()["x-pirate-evaluated-at"]),
   });
   assert.equal(catalog.items.length, 6);
@@ -142,13 +146,14 @@ async function browse(page: Page, site: Site, size: keyof typeof screens) {
   ]);
   assert.equal(fresh.status(), 200);
   await page.getByTestId("lyrics").waitFor();
+  await capture(page, size + "-lyrics", true);
   await audio.dispose();
 }
 
 test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
   const browser = await chromium.launch({ args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] });
-  // Keep the service at a known instant between cases. Only the final case
-  // advances it continuously to exercise the player's real renewal timer.
+  // Start advancing the service clock for the last two scenarios. Its
+  // monotonicity guard spans all requests, including those between cases.
   let epoch: number | undefined;
   const clock = () => start + (epoch === undefined ? 0 : Math.floor(performance.now() - epoch));
   try {
@@ -164,6 +169,7 @@ test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
           try {
             context.setDefaultTimeout(9_000);
             const page = await context.newPage();
+            await observeJson(page, api);
             let unexpected = 0, errors = 0, handoffs = 0;
             page.on("pageerror", () => errors++);
             await context.route("**/*", async route => {
@@ -213,6 +219,7 @@ test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
 
       await scenario("renew an empty page, follow its successor and recover from invalidation",
         page => checkPages(page, site));
+      await checkRaces(site, scenario);
 
       async function enter(page: Page) {
         await page.goto(web + "/?from=library#/songs");
@@ -225,6 +232,24 @@ test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
         ]);
         assert.equal(response.status(), 200);
       }
+
+      await scenario("an old edition link cannot silently open the current recording", async page => {
+        await page.goto(web);
+        const href = await row(page).getByTestId("song-detail").getAttribute("href");
+        assert.ok(href?.includes("/r/2/"));
+        const stale = href!.replace("/r/2/", "/r/1/");
+        const [response] = await Promise.all([
+          page.waitForResponse(api + detail),
+          page.evaluate(value => { location.hash = value; }, stale),
+        ]);
+        assert.equal(response.status(), 200);
+        await page.getByRole("main").filter({ hasText: /edition|version/i }).waitFor();
+        for (const id of ["lyrics", "play", "open-song", "lottery"]) {
+          assert.equal(await page.getByTestId(id).count(), 0);
+        }
+        await page.goBack();
+        await row(page).waitFor();
+      });
 
       const practice = "https://" + host + "/?sing=" + post;
       await scenario("practice opens the exact destination after a new read", async page => {
@@ -240,6 +265,7 @@ test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
         await pool.query("UPDATE community_open_draws SET cutoff_at_ms=$1 WHERE community_id=$2 AND post_id=$3",
           [start,north,post]);
         await clickCheck(page, "lottery");
+        await page.getByText(/destination or availability changed/i).waitFor();
         await page.getByTestId("lottery").waitFor({ state: "hidden" });
         assert.equal(new URL(page.url()).origin, web);
       });
@@ -258,6 +284,48 @@ test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
         await page.waitForURL(changed);
       }, "desktop", changed);
 
+      await scenario("a draw and credit expire in flight while the song remains authorized", async page => {
+        const cutoff = start + 5500;
+        await pool.query("UPDATE community_authors SET expires_at_ms=$1 WHERE community_id=$2", [cutoff, north]);
+        await pool.query("UPDATE community_post_overlays SET artist_override=NULL WHERE community_id=$1", [north]);
+        await pool.query("UPDATE community_open_draws SET cutoff_at_ms=$1 WHERE community_id=$2 AND post_id=$3",
+          [cutoff, north, post]);
+        epoch = performance.now();
+        await page.goto(web + "/#/d/" + deploymentId + "/c/" + north + "/p/" + post);
+        const credit = page.getByText("Harbor Tapes", { exact: true });
+        await credit.waitFor();
+        await page.getByTestId("lottery").waitFor();
+        // Hold only successful pre-cutoff post responses until both grants
+        // expire. The media element continues on its separate authorization.
+        const delayed = await page.evaluateHandle(({ url, cutoff }) => {
+          const state = { count: 0 };
+          const send = window.fetch.bind(window);
+          window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+            const response = await send(input, init);
+            const at = Number(response.headers.get("x-pirate-evaluated-at"));
+            if (response.url === url && response.ok && at > 0 && at < cutoff) {
+              await response.clone().arrayBuffer();
+              state.count++;
+              await new Promise(resolve => setTimeout(resolve, cutoff - at + 250));
+            }
+            return response;
+          };
+          return state;
+        }, { url: api + detail, cutoff });
+        const renewed = page.waitForResponse(r => r.url() === api + detail &&
+          Number(r.headers()["x-pirate-evaluated-at"]) >= cutoff);
+        await page.getByTestId("play").click();
+        await page.waitForFunction(() => window.playedMedia && window.playedMedia.currentTime > 0);
+        const audio = await page.evaluateHandle(() => window.playedMedia!);
+        await page.getByTestId("lottery").waitFor({ state: "hidden" });
+        assert.equal((await renewed).status(), 200);
+        await credit.first().waitFor({ state: "hidden" });
+        assert.ok(await delayed.evaluate(state => state.count > 0));
+        await page.getByTestId("lyrics").waitFor();
+        assert.equal(await audio.evaluate(a => a === window.playedMedia && !a.paused), true);
+        await audio.dispose();
+      });
+
       await scenario("retry after loss of authority and stop independently on withdrawal", async page => {
         await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)", [start / 1000 - 60]);
         await page.goto(web);
@@ -265,8 +333,7 @@ test("anonymous listening in the built site", { timeout: 120_000 }, async t => {
         assert.equal(await page.getByTestId("song").count(), 0);
         await pool.query("UPDATE tip_watcher_state SET last_ok_at=to_timestamp($1)", [start / 1000]);
         await pool.query(`UPDATE community_post_overlays SET item_expires_at_ms=$1
-          WHERE community_id=$2 AND post_id=$3`, [start + 7500,north,post]);
-        epoch = performance.now();
+          WHERE community_id=$2 AND post_id=$3`, [clock() + 7500,north,post]);
         await page.getByTestId("retry").first().click();
         await play(page);
         const audio = await page.evaluateHandle(() => window.playedMedia!);

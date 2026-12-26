@@ -1,5 +1,5 @@
 import { createClient } from "./client.ts";
-export { ApiError, type Options } from "./client.ts";
+export { ApiError, ExpiredRead, type Options } from "./client.ts";
 
 declare const __AGGREGATE_API__: string;
 declare const __AGGREGATE_REPORT__: string | null;

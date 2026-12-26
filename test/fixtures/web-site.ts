@@ -5,7 +5,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Browser } from "playwright";
+import type { Browser, Page, Response as BrowserResponse } from "playwright";
 import { buildWeb } from "../../apps/web/build.ts";
 import { withTransaction, type PgPool } from "../../packages/db/store.ts";
 import { createReadService } from "../../services/public-api.ts";
@@ -22,6 +22,33 @@ export interface Site {
   pool: PgPool;
   web: string;
   api: string;
+}
+
+declare global {
+  interface Window { observedJson: Map<string, Promise<unknown>> }
+}
+
+// Network.getResponseBody can lose an intercepted response during hash
+// navigation. Read a clone of the actual browser response while it is live.
+export async function observeJson(page: Page, api: string) {
+  await page.addInitScript(origin => {
+    const realFetch = window.fetch.bind(window);
+    window.observedJson = new Map();
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await realFetch(input, init);
+      if (response.ok && response.url.startsWith(origin + "/v1/") &&
+          response.headers.get("content-type")?.startsWith("application/json")) {
+        window.observedJson.set(response.url, response.clone().json().catch(() => undefined));
+      }
+      return response;
+    };
+  }, api);
+}
+
+export async function browserJson(page: Page, response: BrowserResponse) {
+  if (response.status() !== 200) throw new Error("Expected a public JSON response");
+  await page.waitForFunction(url => window.observedJson.has(url), response.url());
+  return page.evaluate(url => window.observedJson.get(url), response.url());
 }
 
 // Run after the HTTP suites. Migration 0003 reserves cluster-wide roles.
