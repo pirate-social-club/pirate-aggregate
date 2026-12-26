@@ -29,7 +29,8 @@ export async function replay(input: Evidence, nowMs: number) {
   assert.equal(pins.maxWatcherStaleSeconds, 30);
   assert.equal(pins.maxLocalGrantAgeSeconds, 30);
   assert.equal(pins.maxSafeBlockAgeSeconds, 600);
-  assert(Number.isSafeInteger(watcherAtMs) && watcherAtMs <= nowMs && nowMs < watcherAtMs + 30_000);
+  assert(Number.isSafeInteger(watcherAtMs) && watcherAtMs <= nowMs);
+  assert(nowMs < watcherAtMs + pins.maxWatcherStaleSeconds * 1000, "Watcher expired");
   const editions = reduceHistory(pins, histories, nowMs);
   const { safe, blocks } = histories[0];
   const anchor = blocks.find(b => b.number === safe)!;
@@ -47,14 +48,19 @@ export async function replay(input: Evidence, nowMs: number) {
     const bytes = pictures.get(song.origin);
     assert(bytes && digest(bytes) === snapshot.posts[0].artworkSha256, "Artwork binding");
     // Reject inputs outside the supported timeline rather than extending a grant.
-    assert(local.expiresAtMs <= Math.min(limit, song.proofUntilMs) && nowMs < local.expiresAtMs);
+    assert(local.expiresAtMs <= Math.min(limit, song.proofUntilMs));
     return local;
   });
-  const directory = songs.map(({ communityId, origin }, i) => ({
-    communityId, canonicalOrigin: origin, policyState: "ok", proofs: { web2: true, hns: false },
-    httpsVerified: true, discoveryFresh: true, deadlineMs: locals[i].expiresAtMs,
-    openDrawCount: locals[i].card?.draw ? 1 : 0,
-  }));
+  const directory = songs.map(({ communityId, origin, proofUntilMs }, i) => {
+    const local = locals[i];
+    const discoveryFresh = nowMs < local.expiresAtMs;
+    return {
+      communityId, policyState: "ok", proofs: { web2: true, hns: false }, httpsVerified: true, discoveryFresh,
+      canonicalOrigin: discoveryFresh ? origin : null, communityUrl: discoveryFresh ? origin + "/#/" : null,
+      deadlineMs: discoveryFresh ? local.expiresAtMs : Math.min(limit, proofUntilMs),
+      openDrawCount: discoveryFresh ? Number(Boolean(local.card?.draw)) : null,
+    };
+  });
   const feed = songs.map((song, i) => ({ song, card: locals[i].card }))
     .sort(({ song: a }, { song: b }) => b.publishedAt - a.publishedAt || b.txIndex - a.txIndex || b.logIndex - a.logIndex)
     .flatMap(({ card }) => card ? [card] : []);

@@ -18,19 +18,25 @@ ranges. Only the harness sees both sides.
 
 The reader in `packages/replay` uses raw receipts, its own event signatures,
 file schema checks, policy pin and discovery reduction. It shares low-level
-ABI and UnixFS libraries. It starts over at each clock value. The supported
-history has an empty parent, three populated blocks ending at safe block
+ABI and UnixFS libraries. It starts over at each clock value. The synthetic block hashes, start heights and runtime code are fixed.
+The supported history has an empty parent, three populated blocks ending at safe block
 100 and an empty tip. It admits only initial listed communities with a
 generation-one Web2 proof, one unregistered song apiece, no revocations,
 no active holds or overrides and a complete snapshot with empty catch-up.
 The verifier checks artwork digest binding only. It supports the fixture's
 silent audio and single lyric line. Unsupported histories or expired authority
-abort verification.
+abort verification. All admitted revisions are eligible with recovery state
+ok before the local overlay. Other recovery states are outside this slice.
+It omits author credits, profile links, display text, feature and activity
+flags, catalog state, title and artist overrides and individual sort times.
 
 The withdrawal timeline removes one song after one second and checks the
 other a millisecond before and exactly at its 18-second deadline. The second
 timeline keeps both songs through the practice cutoff at ten seconds.
 An empty feed must still account for both revisions and both local decisions.
+At 26 seconds discovery expires. Both proofs remain but the community links
+vanish. At 30 seconds the watcher expires. The cold reader rejects the input
+and the restricted feed must return 503. See watcher-expiry.json.
 
 ## Reading the evidence
 

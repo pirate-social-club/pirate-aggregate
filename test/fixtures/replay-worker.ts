@@ -122,9 +122,9 @@ export async function readWorker(pool: PgPool, api: string, nowMs: number) {
   const communities = parseCommunities(await (await get(base + "/communities")).json(), { deploymentId, nowMs });
   assert.equal(communities.hasMore, false);
   assert.deepEqual(communities.snapshot, page.snapshot);
-  const directory = communities.items.map(({ communityId, canonicalOrigin, policyState, proofs, httpsVerified,
+  const directory = communities.items.map(({ communityId, canonicalOrigin, communityUrl, policyState, proofs, httpsVerified,
     discoveryFresh, deadlineMs, openDrawCount }) => ({
-    communityId, canonicalOrigin, policyState, proofs, httpsVerified, discoveryFresh, deadlineMs, openDrawCount,
+    communityId, canonicalOrigin, communityUrl, policyState, proofs, httpsVerified, discoveryFresh, deadlineMs, openDrawCount,
   }));
   const locals: Local[] = discovery.map(({ communityId, postId, generation, seq, removed, grantMs }) => ({
     communityId, generation, seq, removed, expiresAtMs: Number(grantMs),

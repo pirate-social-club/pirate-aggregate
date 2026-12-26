@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { UNREGISTERED_OWNER_POLICY_HASH } from "../packages/core/manifests.ts";
+import { deploymentId, parseHealth } from "../packages/public-api/contract.ts";
+import { computeIpfsUnixfsUri, UNREGISTERED_OWNER_POLICY_HASH } from "../packages/core/manifests.ts";
 import { createFileBlobStorage } from "../packages/worker/hydrator.ts";
 import { digest, replay, type Evidence } from "../packages/replay/cold.ts";
 import { differences } from "../packages/replay/differences.ts";
+import { verifyFiles } from "../packages/replay/files.ts";
 import { reduceHistory } from "../packages/replay/history.ts";
 import type { Page } from "../packages/replay/types.ts";
 import { ingest } from "./fixtures/journey-chain.ts";
@@ -50,6 +52,19 @@ async function rejectFaults(input: Evidence) {
   second.splice(2, 1);
   assert.throws(() => reduceHistory(pins, wrong, start), /coverage/);
   const [edition] = reduceHistory(pins, histories, start);
+  const original = files.get(edition.configUri)!;
+  const origin = JSON.parse(original.toString()).app.origin;
+  const custom = origin + ":8443";
+  const config = Buffer.from(original.toString().replaceAll(origin, custom));
+  const { uri, sha256 } = await computeIpfsUnixfsUri(config);
+  await assert.rejects(verifyFiles(pins, { ...edition, configUri: uri, configSha256: sha256,
+    originSha256: digest(custom) }, new Map(files).set(uri, config), input.policy), /Invalid replay origin/);
+  const wrongRoot = new Map(files).set(edition.manifestUri, original);
+  await assert.rejects(verifyFiles(pins, { ...edition, configUri: edition.manifestUri },
+    wrongRoot, input.policy), /UnixFS root/);
+  await assert.rejects(replay({ ...input, policy: digest("unsupported") }, start));
+  const wrongDraw = pages.map(p => ({ ...p, body: p.body.replace('"practiceOnly":true', '"practiceOnly":false') }));
+  await assert.rejects(replay({ ...input, pages: wrongDraw }, start), /discovery/);
   const corrupt = new Map(files);
   corrupt.delete(edition.configUri);
   await assert.rejects(replay({ ...input, files: corrupt }, start), /Missing/);
@@ -60,7 +75,6 @@ async function rejectFaults(input: Evidence) {
   await assert.rejects(replay({ ...input, pictures: new Map() }, start), /Artwork/);
   await assert.rejects(replay({ ...input, holds: [{}] }, start));
   await assert.rejects(replay({ ...input, overrides: [{}] }, start));
-  await assert.rejects(replay(input, start + 30_000));
 }
 
 for (const scenario of ["withdrawal", "cutoff"]) {
@@ -121,7 +135,8 @@ for (const scenario of ["withdrawal", "cutoff"]) {
           const altered = structuredClone(worker);
           altered.evaluatedAtMs++;
           altered.revisions[0].eligible = false;
-          altered.feed[0].media = false;
+          // Mutate one path without changing the same card in the local observation.
+          altered.feed[0] = { ...altered.feed[0], media: false };
           altered.locals[1].removed = true;
           const mismatch = differences(cold, altered);
           assert.deepEqual(mismatch, [
@@ -144,6 +159,24 @@ for (const scenario of ["withdrawal", "cutoff"]) {
           await compare(9999, 2, 1);
           await compare(10_000, 2, 0);
           await compare(18_000, 0, 0);
+          const stale = await compare(26_000, 0, 0);
+          assert.equal(stale.worker.directory.length, 2);
+          assert(stale.worker.directory.every(c => c.proofs.web2 && !c.discoveryFresh && !c.communityUrl));
+          await compare(29_999, 0, 0);
+
+          // At equality the watcher closes reads even though the safe head is still young.
+          now = start + 30_000;
+          await assert.rejects(replay(evidence, now), /Watcher expired/);
+          const base = api + "/v1/" + deploymentId;
+          const health = parseHealth(await (await fetch(base + "/health", { redirect: "error" })).json(), deploymentId);
+          const feed = await fetch(base + "/feed", { redirect: "error" });
+          await feed.arrayBuffer();
+          await save("watcher-expiry", { now, cold: "Watcher expired", health, status: feed.status });
+          assert.equal(health.servedBlockHash, cold.blockHash);
+          assert.equal(health.watcherAgeSeconds, 30);
+          assert.equal(health.blockAgeSeconds, 40);
+          assert.equal(health.freezeReason, "freshness");
+          assert.equal(feed.status, 503);
         }
       } finally {
         await service.close();

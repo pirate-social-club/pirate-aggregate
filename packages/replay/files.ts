@@ -91,7 +91,7 @@ export async function verifyFiles(
   const origin = text(app.origin, 256);
   const url = new URL(origin);
   const labels = url.hostname.split(".");
-  assert(url.protocol === "https:" && url.origin === origin && labels.length >= 2 &&
+  assert(url.protocol === "https:" && url.port === "" && url.origin === origin && labels.length >= 2 &&
     /^[a-z]/.test(labels.at(-1)!) && labels.every(s => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s)) &&
     sha256(origin) === edition.originSha256, "Invalid replay origin");
   match(config, {
