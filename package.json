@@ -8,6 +8,8 @@
   },
   "scripts": {
     "build:web": "node apps/web/build.ts",
+    "build:mirror": "node apps/web/mirror-cli.ts build",
+    "check:mirror": "node apps/web/mirror-cli.ts check",
     "test:web": "node --test test/web.browser.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
