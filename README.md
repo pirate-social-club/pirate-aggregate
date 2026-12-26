@@ -25,7 +25,13 @@ Use a dedicated cookie-free origin, serve the three files together and keep the 
 
 For review, open the CI run for the exact commit in GitHub Actions. Download the `aggregate-browser` artifact and open its PNG files. They show synthetic desktop and phone views from Chromium. The artifact expires after 14 days. The browser suite uses a temporary build, loopback listeners, PostgreSQL and the actual public read service after the existing tests release their database roles. Only the isolated test harness can supply a loopback HTTP origin. No preview, credentials, database dump or browser trace is published.
 
-For You uses the current testnet feed in publication order. There is no account or listening history. Scoped profiles and Live summaries come from the same public API. HTML share previews and mirror publication remain separate work.
+For You uses the current testnet feed in publication order. There is no account or listening history. Scoped profiles and Live summaries come from the same public API. Choose Copy link on a community, song or video page to share its canonical HTTPS address. If clipboard access is unavailable, select the address in the field that appears. A shared post opens the current approved edition. Once opened, the browser keeps that edition pinned through refresh and history navigation. Mirrors use local fragments for browsing and copy the same canonical links. Mirror publication remains separate work.
+
+## Canonical pages
+
+Set `aggregateOrigin` in `createReadService` to the same dedicated HTTPS origin as `AGGREGATE_API_ORIGIN`. Supply `webRoot` pointing to the matching trusted `apps/web/dist/` build. The service loads just the index, script and stylesheet at startup and checks the origin in the index policy. Replace the whole build together. If a separate static host serves those files at the same origin, omit `webRoot` and serve them at `/`, `/app.js` and `/styles.css`. Keep TLS termination and host enforcement at the trusted front end. Pass `/d/` and `/v1/` through to the service without redirects or shared caching. Leaving `aggregateOrigin` unset keeps the API available and disables share pages.
+
+Both `/d/<deploymentId>/c/<communityId>` and its `/p/<postId>` extension check the current public detail and render escaped Open Graph tags. The document and any image each require fresh permission. A withdrawn item yields a generic unavailable page. The service cannot recall a copy already retained by a third-party preview cache.
 
 ## Anonymous JSON and media reads
 

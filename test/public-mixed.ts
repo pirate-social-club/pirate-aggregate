@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { withTransaction } from "../packages/db/store.ts";
 import { deploymentId, parseAuthor, parseFeed, parseLive, parsePost, type FeedItem } from "../packages/public-api/contract.ts";
+import { publicShare } from "./public-share.ts";
 import { videoHttp } from "./video-http.ts";
 import { videoRace } from "./video-race.ts";
 import { createReadService } from "../services/public-api.ts";
@@ -50,9 +51,13 @@ export async function publicMixed(t: TestContext) {
   });
   created = true;
   const data = await mixedProjection(pool,root);
+  const config = { schema, readerUrl: urls[0].href, snapshotWriterUrl: urls[1].href, blobRoot: root };
+  assert.deepEqual(await data.pictures(), { avatarUpdated: true, coverUpdated: true });
+  assert.equal((await data.artwork()).updated, true);
+  await t.test("canonical HTML checks current grants and independent artwork, escaping and expiry",
+    () => publicShare(pool, config));
   let now = start;
-  service = createReadService({ schema, readerUrl: urls[0].href, snapshotWriterUrl: urls[1].href,
-    blobRoot: root, clock: () => now });
+  service = createReadService({ ...config, clock: () => now });
   service.server.listen(0,"localhost");
   await once(service.server,"listening");
   const base = "http://localhost:" + (service.server.address() as AddressInfo).port + "/v1/" + deploymentId;

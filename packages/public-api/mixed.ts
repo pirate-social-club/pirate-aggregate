@@ -114,7 +114,7 @@ async function collect(client: PgClient, head: Authority, request: MixedPage | D
   return { items, references };
 }
 
-export async function mixedDetail(client: PgClient, head: Authority, request: Detail, blobs: BlobReader) {
+export async function mixedDetail(client: PgClient, head: Authority, request: Detail, blobs: BlobReader | null) {
   const { communityId, postId, endpoint } = request;
   const result = await collect(client, head, request,
     [{ community_id: communityId, post_id: postId, item_kind: endpoint }]);
@@ -123,10 +123,11 @@ export async function mixedDetail(client: PgClient, head: Authority, request: De
   const { snapshot } = head;
   const ctx = { deploymentId, communityId, postId, nowMs: snapshot.evaluatedAtMs };
   const envelope = { ...scope, snapshot, ...result.references([item]) };
-  if (item.kind === "live") return { snapshot, body: parseLive({ ...envelope, item }, ctx) };
+  if (item.kind === "live") return { kind: "live" as const, snapshot, body: parseLive({ ...envelope, item }, ctx) };
+  // A share document has no lyrics. Avoid unrelated file I/O during its grant.
   const post = item.kind === "song"
-    ? { ...await withMediaLinks(client, item), lyrics: await lyrics(client, blobs, item) } : item;
-  return { snapshot, body: parsePost({ ...envelope, item: post }, ctx) };
+    ? { ...await withMediaLinks(client, item), lyrics: blobs && await lyrics(client, blobs, item) } : item;
+  return { kind: "post" as const, snapshot, body: parsePost({ ...envelope, item: post }, ctx) };
 }
 
 export async function mixedPage(client: PgClient, head: Authority, request: MixedPage, method: string, writer: PgPool) {

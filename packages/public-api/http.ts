@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { RequestListener, ServerResponse } from "node:http";
-import { HEX_BYTES32_RE } from "../core/identity.ts";
+import { documentPolicy, renderShare, renderUnavailable } from "./html.ts";
+import { HEX_BYTES32_RE, requireCanonicalHttpsOrigin } from "../core/identity.ts";
 import { guardPool, transaction } from "./database.ts";
 import type { PgPool, PgClient } from "../db/store.ts";
 import { authority, countCommunities, deployments, directory, frozenHealth, scope } from "./authority.ts";
@@ -15,6 +18,18 @@ import { Capacity, InvalidCursor, resume, windowOf, type Page } from "./windows.
 type Route = Page | { endpoint: "deployments" | "health" }
   | { endpoint: "community"; communityId: string }
   | Detail;
+
+function shareRoute(raw: string): Route | undefined {
+  const prefix = "/d/" + deploymentId + "/c/";
+  if (raw.length > 256 || !raw.startsWith(prefix)) return;
+  const parts = raw.slice(prefix.length).split("/");
+  const [communityId, kind, postId] = parts;
+  if (!HEX_BYTES32_RE.test(communityId)) return;
+  if (parts.length === 1) return { endpoint: "community", communityId };
+  if (parts.length === 3 && kind === "p" && HEX_BYTES32_RE.test(postId)) {
+    return { endpoint: "post", communityId, postId };
+  }
+}
 
 function route(raw: string): Route | MediaRoute | undefined {
   if (raw.length > 1024 || /[^a-zA-Z0-9_?=&/.-]/.test(raw)) return;
@@ -68,6 +83,25 @@ export interface ReadService {
   writer: PgPool;
   blobs: BlobReader;
   clock?: () => number;
+  aggregateOrigin?: string;
+  webRoot?: string;
+}
+
+// Load a single trusted build at startup. Never resolve a request as a file path.
+function webFiles(root: string | undefined, origin: string | undefined) {
+  const files = new Map<string, { data: Buffer; type: string }>();
+  if (root === undefined) return files;
+  if (!origin || !root) throw new Error("Web assets require an aggregate origin and build directory");
+  const index = readFileSync(join(root, "index.html"));
+  if (!index.toString("utf8").includes("connect-src " + origin + ";")) {
+    throw new Error("Build and aggregate origins must agree");
+  }
+  const home = { data: index, type: "text/html" };
+  files.set("/", home);
+  files.set("/index.html", home);
+  files.set("/app.js", { data: readFileSync(join(root, "app.js")), type: "text/javascript" });
+  files.set("/styles.css", { data: readFileSync(join(root, "styles.css")), type: "text/css" });
+  return files;
 }
 
 class Unavailable extends Error {}
@@ -75,7 +109,7 @@ class Unavailable extends Error {}
 type Reply = { body: unknown; snapshot?: Snapshot; deadline?: number; expires?: number };
 
 async function read(client: PgClient, service: ReadService, request: Route,
-  nowMs: number, method: string): Promise<Reply> {
+  nowMs: number, method: string, preview?: string): Promise<Reply | ReturnType<typeof renderShare>> {
   const { head, health } = await authority(client, nowMs);
   if (!head) {
     if (request.endpoint === "health") return { body: health };
@@ -90,7 +124,10 @@ async function read(client: PgClient, service: ReadService, request: Route,
     return mixedPage(client, head, request, method, service.writer);
   }
   if (request.endpoint === "post" || request.endpoint === "live") {
-    return mixedDetail(client, head, request, service.blobs);
+    const detail = await mixedDetail(client, head, request, preview ? null : service.blobs);
+    if (!preview) return detail;
+    if (detail.kind !== "post") throw new Missing();
+    return renderShare(preview, detail.body);
   }
   const renewed = "cursor" in request && request.cursor ? await resume(client, request, head) : undefined;
   const filter = "communityId" in request ? request.communityId : undefined;
@@ -112,7 +149,8 @@ async function read(client: PgClient, service: ReadService, request: Route,
     case "community": {
       const item = communities.get(request.communityId);
       if (!item) throw new Missing();
-      return { snapshot, body: parseCommunity({ ...envelope, item }, { ...ctx, communityId: request.communityId }) };
+      const body = parseCommunity({ ...envelope, item }, { ...ctx, communityId: request.communityId });
+      return preview ? renderShare(preview, body) : { snapshot, body };
     }
     case "songs":
     case "communities": {
@@ -140,17 +178,20 @@ const errors = {
   503: ["unavailable", "Discovery unavailable.", true],
 } as const;
 
-function send(res: ServerResponse, method: string, status: number, data: string) {
+function send(res: ServerResponse, method: string, status: number, data: string | Buffer, type = "application/json") {
   if (method === "OPTIONS" && status === 200) {
     res.writeHead(204);
     res.end();
     return;
   }
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(data) });
+  res.writeHead(status, { "Content-Type": type + "; charset=utf-8", "Content-Length": Buffer.byteLength(data) });
   res.end(method === "HEAD" ? undefined : data);
 }
 
 export function createReadHandler(service: ReadService): RequestListener {
+  const origin = service.aggregateOrigin === undefined ? undefined :
+    requireCanonicalHttpsOrigin(service.aggregateOrigin, "aggregate origin");
+  const files = webFiles(service.webRoot, origin);
   guardPool(service.reader);
   guardPool(service.writer);
   let last = 0;
@@ -170,14 +211,26 @@ export function createReadHandler(service: ReadService): RequestListener {
     res.setHeader("Access-Control-Allow-Headers", "Range, If-Range");
     res.setHeader("Access-Control-Expose-Headers",
       "Content-Range, Accept-Ranges, ETag, X-Pirate-Snapshot-Block, X-Pirate-Evaluated-At, X-Pirate-Deadline-Ms");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const raw = req.url ?? "";
+    const share = raw.startsWith("/d/");
+    const file = files.get(raw);
+    if (share || file?.type === "text/html") {
+      res.setHeader("Content-Security-Policy", origin ? documentPolicy(origin) : "default-src 'none'; frame-ancestors 'none'");
+    }
     const fail = (status: keyof typeof errors) => {
+      if (share) return send(res, method, status, renderUnavailable(), "text/html");
       const [error, message, retryable] = errors[status];
       send(res, method, status, JSON.stringify({ error, message, retryable }));
     };
-    const request = route(req.url ?? "");
-    if (!request || !["GET","HEAD","OPTIONS"].includes(method) || req.headers.authorization !== undefined ||
+    if (!["GET","HEAD","OPTIONS"].includes(method) || req.headers.authorization !== undefined ||
         req.headers.cookie !== undefined || req.headers["transfer-encoding"] !== undefined ||
         (req.headers["content-length"] ?? "0") !== "0") return fail(400);
+    if (file) return send(res, method, 200, file.data, file.type);
+    const request = share ? shareRoute(raw) : route(raw);
+    if (!request) return fail(400);
+    if (share && !origin) return fail(503);
     if (request.endpoint === "deployments") return send(res, method, 200, JSON.stringify(deployments));
     try {
       if (request.endpoint === "bytes") {
@@ -185,7 +238,12 @@ export function createReadHandler(service: ReadService): RequestListener {
         return sendMedia(req, res, media, sample);
       }
       const result = await transaction(service.reader, "reader",
-        client => read(client, service, request, sample(), method));
+        client => read(client, service, request, sample(), method, share ? origin : undefined));
+      if ("html" in result) {
+        if (sample() >= result.deadline) throw new Unavailable();
+        res.setHeader("X-Pirate-Deadline-Ms", result.deadline);
+        return send(res, method, 200, result.html, "text/html");
+      }
       let deadline = result.deadline ?? result.snapshot?.deadlineMs ?? Infinity;
       // Include off-page count cutoffs and separately expiring credits and draws.
       const data = JSON.stringify(result.body, (key, value) => {

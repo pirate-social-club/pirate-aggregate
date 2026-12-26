@@ -157,7 +157,7 @@ export async function mixedProjection(pool: PgPool, root: string, options?: { ba
         card.startedAtMs,card.endedAtMs,card.replayUntilMs,card.replayLostAtMs,card.replayState,start+21000]);
     return version;
   }
-  return { frame, audio: data.audio, blobStore: data.blobStore, videoHash: clip.sha256, audioHash: data.content.sha256,
+  return { frame, pictures: data.pictures, artwork: data.artwork, audio: data.audio, blobStore: data.blobStore, videoHash: clip.sha256, audioHash: data.content.sha256,
     digest, backing: data.digest, session, version: await session(false),
     stageHide: () => stage(2), hydrate };
 }

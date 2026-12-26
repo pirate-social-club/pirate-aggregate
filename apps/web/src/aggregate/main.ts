@@ -12,8 +12,25 @@ import { WindowMembership } from "./window-membership.ts";
 import { makePlayer } from "./player.ts";
 import { practiceClick } from "./practice.ts";
 import { view } from "./views.ts";
-import { ApiError, ExpiredRead, now, post, reportUrl, suspend, type Options } from "./transport.ts";
+import { ApiError, ExpiredRead, now, origin, post, reportUrl, suspend, type Options } from "./transport.ts";
 
+// Read the server pin before handling any fragment. A shared page never
+// carries preview text into the interactive client or its history entries.
+function enterSharedPage(root: HTMLElement) {
+  const initial = root.dataset.initialRoute;
+  if (initial === undefined) return;
+  delete root.dataset.initialRoute;
+  for (const tag of document.head.querySelectorAll('meta[property^="og:"], link[rel="canonical"]')) tag.remove();
+  const path = "#" + location.pathname;
+  const matches = path.includes("/p/") ? initial.startsWith(path + "/r/") : initial === path;
+  // Only a matching pin is an entry point. The ordinary hash router then
+  // validates every response against that edition, including after reload.
+  const valid = location.origin === origin && matches && route(initial);
+  history.replaceState(null, "", valid ? "/" + initial : "/#/unavailable");
+}
+
+const root = document.getElementById("root")!;
+enterSharedPage(root);
 const header = el("header", "masthead");
 const brand = link("#/feed", "brand", "Pirate");
 brand.prepend(icon("flag"));
@@ -231,7 +248,7 @@ const player = makePlayer(clock, (previousTrack, time, result) => {
 }, (value, time, upper) => cardCheck?.observe(value, time, upper));
 const clips = inlinePlayer(main, clock, () => player.pause());
 player.bar.addEventListener("play", () => clips.pause(), true);
-document.getElementById("root")!.replaceChildren(header, notice, main, footer, player.bar);
+root.replaceChildren(header, notice, main, footer, player.bar);
 
 function status(text: string, retry = false, onRetry: () => void = start) {
   const box = el("section", "status");
@@ -282,6 +299,7 @@ function paint(time: number) {
   const key = focus instanceof HTMLElement && main.contains(focus)
     ? focus.dataset.key ?? focus.getAttribute("href") : null;
   const content = view(page, time, {
+    canShare: () => clock() !== null && page === source,
     play: item => {
       if (clock() !== null && page === source) player.play(item, source.snapshot.deadlineMs);
     },

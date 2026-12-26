@@ -954,6 +954,10 @@ After full verification, repeat authorization in a fresh read transaction. Keep 
 
 Canonical HTTPS share routes `/d/<deploymentId>/c/<communityId>/p/<postId>` and `/d/<deploymentId>/c/<communityId>` serve the human page with server-rendered, context-escaped Open Graph tags. Use the configured canonical aggregate origin and absolute URLs for currently authorized edition-pinned artwork. Apply expiry independently to HTML and image. Return 404 or 410 with generic metadata when hidden or withdrawn. Mirror fragments are local navigation only.
 
+Read the same scoped public detail as the JSON route. Reject queries on these two paths. Generate canonical links and image URLs from the trusted build and service configuration, ignoring request host and forwarding headers. Serve no-store HTML and use the root script and stylesheet. For songs include only the verified edition artwork URL when permitted. For a community prefer the current cover, then avatar. Omit the image for video. Never include lyrics, actions, Live cards or private error details. Check the deadline of every included field at send time. Authorize a later image fetch from scratch.
+
+Offer Copy link on the community, song and video detail pages. Copy only the canonical bare HTTPS path, with a manual copy option if clipboard access fails. The interactive browser removes preview tags and changes the current history entry to a local root fragment before loading any data. The server selects the initial route, ignoring appended fragments. Pin a post to the displayed revision and manifest selected for that document. An edition mismatch on the first JSON read requires a new choice. Keep normal local fragment navigation after entry.
+
 ### 7.5 Errors
 
 Bounded error body (`<= 4 KiB`, `Cache-Control: no-store`): `{ "error": "<coarse_code>", "message": "<safe_summary>", "retryable": <boolean> }`.

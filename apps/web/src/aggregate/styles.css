@@ -113,6 +113,14 @@ ul { list-style: none; padding: 0 }
 .card-body .description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: .92rem }
 .back { display: inline-block; padding: 26px 0; font-weight: 580 }
 .back + .heading { padding-top: 0 }
+.share-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding-block: 15px; overflow-wrap: anywhere }
+.share-bar .back { margin-right: auto; padding-block: 11px }
+.share-bar .action[aria-disabled="true"] { cursor: wait; color: var(--muted) }
+.share-status { color: var(--muted); font-size: .92rem }
+.share-bar input {
+  width: 100%; min-width: 0; min-height: 44px; padding: 8px 12px; border: 1px solid #aea99c;
+  border-radius: 6px; color: var(--ink); background: white; font: 1rem/1.5 ui-monospace, monospace;
+}
 .community-view .banner { border-radius: 12px; max-height: 260px; width: 100% }
 .community-view .intro { padding-inline: 4% }
 .community-view .avatar { width: clamp(92px, 13vw, 144px); margin-top: -6% }
@@ -228,6 +236,8 @@ h2 { font-size: 1.4rem; line-height: 1.25; letter-spacing: -.035em }
 }
 
 @media (max-width: 650px) {
+  .share-status:not(:empty) { order: 1; width: 100%; text-align: right }
+  .share-bar input { order: 2 }
   .masthead { height: 66px }
   .brand { font-size: 1.42rem; gap: 4px }
   nav { font-size: .88rem; gap: 16px }
